@@ -46,16 +46,27 @@ import {
   type VehicleId,
 } from '../lib/vehicles.ts';
 import { createOffroadRig, type OffroadRigVisual } from '../scene/offroadRig.ts';
+import {
+  applyRelaxedStandingPose,
+  applySeatedHumanoidPose,
+  captureHumanoidRigBones,
+  configureHumanoidBodyForSeat,
+  type HumanoidRigBones,
+} from '../scene/cabinOccupant.ts';
 import type { OnFootState } from '../scene/playerOnFoot.ts';
 
 export const MAX_ROOM_PLAYERS = 4;
-/** Quota-friendly write throttle: ~4 Hz while moving, 4s heartbeat when stationary */
-const ACTIVE_WRITE_INTERVAL_S = 0.25;
-const IDLE_HEARTBEAT_INTERVAL_S = 4.0;
+/** Responsive Firestore sync: ~9 Hz while moving/steering, immediate on stop/mode change, 3.5s idle heartbeat */
+const ACTIVE_WRITE_INTERVAL_S = 0.11;
+const IDLE_HEARTBEAT_INTERVAL_S = 3.5;
 const HEARTBEAT_STALE_MS = 20_000;
 const RIDE_PROMPT_RANGE_M = 5.6;
 const PLAYER_MODEL_URL = '/models/player.glb';
 const NAME_STORAGE_KEY = 'desert-offroad-web:player-name:v1';
+
+function round3(v: number): number {
+  return Number.isFinite(v) ? Math.round(v * 1000) / 1000 : 0;
+}
 
 /**
  * Default Firebase project configuration for "كاشت" (`kasht-game`), overridden cleanly
@@ -183,30 +194,29 @@ interface RemotePeerRuntime {
   isHost: boolean;
   joinedAt: number;
   latest: MultiplayerPlayerState | null;
-  // Smoothed visual transforms
+  lastSnapshotMs: number;
+  // Smoothed 60 FPS interpolated transforms
   playerPos: THREE.Vector3;
   playerYaw: number;
+  playerVel: THREE.Vector3;
+  walkPhase: number;
   vehiclePos: THREE.Vector3;
+  vehicleQuat: THREE.Quaternion;
   vehicleRot: THREE.Euler;
   vehicleVel: THREE.Vector3;
   vehicleSteer: number;
   wheelSpin: number;
-  // 3D visuals
+  // 3D visuals (playerRoot holds seated/standing avatarGroup; nameSprite stays upright in world space above roof)
   playerRoot: THREE.Group;
+  avatarGroup: THREE.Group;
+  glbAvatarWrap: THREE.Group | null;
+  rigBones: HumanoidRigBones | null;
   nameSprite: THREE.Sprite;
   nameTex: THREE.CanvasTexture;
   vehicleRig: OffroadRigVisual;
   mountedVehicleKey: string;
   playerGlbLoaded: boolean;
 }
-
-/** Local seat offsets inside vehicle space (-Z forward, +X right, left-hand drive) */
-const SEAT_LOCAL_OFFSETS: readonly [number, number, number][] = [
-  [-0.42, 0.34, -0.12], // 0: Driver
-  [0.42, 0.34, -0.12], // 1: Front Passenger
-  [-0.42, 0.36, 0.62], // 2: Rear Left Passenger
-  [0.42, 0.36, 0.62], // 3: Rear Right Passenger
-];
 
 export function generateRoomCode(): string {
   const num = 100 + Math.floor(Math.random() * 900);
@@ -375,6 +385,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, errMsg: string): Promis
 export class MultiplayerManager {
   private readonly scene: THREE.Scene;
   private readonly progress: PlayerProgress;
+  private readonly localVehicleRig: OffroadRigVisual | null;
   private readonly db: Firestore | null;
   private readonly backendConfigured: boolean;
 
@@ -404,13 +415,16 @@ export class MultiplayerManager {
   private lastObservedCashSar: number;
   private lastAppliedRoomUpdatedAt = 0;
 
-  // Quota-friendly write throttle state
+  // Responsive Firestore write throttle state (~9 Hz moving, immediate on stop/steer/mode change)
   private writeAccum = 0;
   private timeSinceLastWrite = 0;
   private lastSentSig = '';
   private lastSentPos = new THREE.Vector3();
   private lastSentYaw = 0;
+  private lastSentSteer = 0;
+  private lastSentMoving = false;
   private writeInFlight = false;
+  private writeStartedMs = 0;
 
   private readonly peers = new Map<string, RemotePeerRuntime>();
   private toastMessage: string | null = null;
@@ -419,7 +433,8 @@ export class MultiplayerManager {
 
   private readonly tmpSeatWorld = new THREE.Vector3();
   private readonly tmpSeatQuat = new THREE.Quaternion();
-  private readonly tmpSeatEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly tmpTargetQuat = new THREE.Quaternion();
+  private readonly tmpTargetEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
   private readonly handleUnloadCleanup = (): void => {
     if (this.localPlayerDocRef) {
@@ -427,9 +442,10 @@ export class MultiplayerManager {
     }
   };
 
-  constructor(scene: THREE.Scene, progress: PlayerProgress) {
+  constructor(scene: THREE.Scene, progress: PlayerProgress, localVehicleRig: OffroadRigVisual | null = null) {
     this.scene = scene;
     this.progress = progress;
+    this.localVehicleRig = localVehicleRig;
     this.lastObservedCashSar = progress.cashSar;
     this.localPlayerName = loadSavedPlayerName();
     this.localPlayerId =
@@ -858,15 +874,22 @@ export class MultiplayerManager {
     const isPeerHost = entry.id === this.roomHostId;
     const playerRoot = new THREE.Group();
     playerRoot.name = `remote_player_${entry.id}`;
-    const fallbackBody = buildRemotePlayerFallback();
-    playerRoot.add(fallbackBody);
 
+    // Dedicated avatar container posed either standing (on foot) or seated inside the vehicle cabin
+    const avatarGroup = new THREE.Group();
+    avatarGroup.name = `remote_avatar_${entry.id}`;
+    const fallbackBody = buildRemotePlayerFallback();
+    avatarGroup.add(fallbackBody);
+    playerRoot.add(avatarGroup);
+    this.scene.add(playerRoot);
+
+    // Mount nameSprite directly in scene space so it stays upright above the vehicle roof without pitch/roll tilt
     const { sprite: nameSprite, texture: nameTex } = createNameTagSprite(
       entry.name || 'لاعب',
       isPeerHost,
     );
-    playerRoot.add(nameSprite);
-    this.scene.add(playerRoot);
+    nameSprite.visible = false;
+    this.scene.add(nameSprite);
 
     const vehicleRig = createOffroadRig(DEFAULT_VEHICLE_CONFIG);
     vehicleRig.root.visible = false;
@@ -878,14 +901,21 @@ export class MultiplayerManager {
       isHost: isPeerHost,
       joinedAt: entry.joinedAt || Date.now(),
       latest: null,
+      lastSnapshotMs: performance.now(),
       playerPos: new THREE.Vector3(0, 1, 0),
       playerYaw: 0,
+      playerVel: new THREE.Vector3(0, 0, 0),
+      walkPhase: 0,
       vehiclePos: new THREE.Vector3(0, 1, 0),
+      vehicleQuat: new THREE.Quaternion(),
       vehicleRot: new THREE.Euler(0, 0, 0, 'YXZ'),
       vehicleVel: new THREE.Vector3(0, 0, 0),
       vehicleSteer: 0,
       wheelSpin: 0,
       playerRoot,
+      avatarGroup,
+      glbAvatarWrap: null,
+      rigBones: null,
       nameSprite,
       nameTex,
       vehicleRig,
@@ -894,7 +924,7 @@ export class MultiplayerManager {
     };
     this.peers.set(entry.id, peer);
 
-    // Load /models/player.glb for remote player cleanly
+    // Load /models/player.glb for remote player cleanly & capture bones for seated/standing posing
     void loadCachedGltf(PLAYER_MODEL_URL).then((asset) => {
       if (this.isDisposed || !this.peers.has(entry.id) || !asset) return;
       try {
@@ -919,8 +949,12 @@ export class MultiplayerManager {
           wrap.scale.setScalar(sc);
           wrap.position.set(-c.x * sc, -b.min.y * sc, -c.z * sc);
         }
+        wrap.updateMatrixWorld(true);
         fallbackBody.visible = false;
-        playerRoot.add(wrap);
+        avatarGroup.add(wrap);
+        peer.glbAvatarWrap = wrap;
+        peer.rigBones = captureHumanoidRigBones(model, wrap);
+        applyRelaxedStandingPose(wrap, peer.rigBones, 0, 0);
         peer.playerGlbLoaded = true;
       } catch {
         // Keep capsule fallback cleanly
@@ -939,6 +973,7 @@ export class MultiplayerManager {
       this.showToast('غادر السائق الغرفة — نزلت من المركبة بأمان', 3.4);
     }
     this.scene.remove(peer.playerRoot);
+    this.scene.remove(peer.nameSprite);
     peer.nameTex.dispose();
     (peer.nameSprite.material as THREE.SpriteMaterial).dispose();
     this.scene.remove(peer.vehicleRig.root);
@@ -956,7 +991,11 @@ export class MultiplayerManager {
     }
 
     const isFirstSnapshot = peer.latest === null;
+    const prevSnapshot = peer.latest;
+    const prevSnapshotMs = peer.lastSnapshotMs;
+    const nowMs = performance.now();
     peer.latest = snapshot;
+    peer.lastSnapshotMs = nowMs;
     peer.name = snapshot.name || peer.name;
     peer.isHost = snapshot.id === this.roomHostId;
 
@@ -967,11 +1006,25 @@ export class MultiplayerManager {
     const vRot = Array.isArray(snapshot.vehicleRot) ? snapshot.vehicleRot : rot;
     peer.vehicleVel.set(vel[0] || 0, vel[1] || 0, vel[2] || 0);
 
+    // Estimate on-foot velocity from consecutive snapshots for smooth walking glide
+    if (prevSnapshot && snapshot.mode === 'foot' && prevSnapshot.mode === 'foot') {
+      const dtSnap = clamp((nowMs - prevSnapshotMs) / 1000, 0.05, 1.0);
+      const prevP = Array.isArray(prevSnapshot.pos) ? prevSnapshot.pos : pos;
+      peer.playerVel.set(
+        clamp(((pos[0] || 0) - (prevP[0] || 0)) / dtSnap, -8, 8),
+        0,
+        clamp(((pos[2] || 0) - (prevP[2] || 0)) / dtSnap, -8, 8),
+      );
+    } else {
+      peer.playerVel.set(0, 0, 0);
+    }
+
     if (isFirstSnapshot) {
       peer.playerPos.set(pos[0] || 0, pos[1] || 1, pos[2] || 0);
       peer.playerYaw = rot[1] || 0;
       peer.vehiclePos.set(vPos[0] || 0, vPos[1] || 1, vPos[2] || 0);
       peer.vehicleRot.set(vRot[0] || 0, vRot[1] || 0, vRot[2] || 0, 'YXZ');
+      peer.vehicleQuat.setFromEuler(peer.vehicleRot);
     }
 
     // Mount or update remote vehicle GLB & saved exterior/interior/rim/plate customization
@@ -1070,27 +1123,27 @@ export class MultiplayerManager {
     return { action: 'boarded' };
   }
 
-  /** Returns the current driver's world vehicle transform when local player is riding as passenger */
+  /** Returns the current driver's world vehicle & interior cabin seat transform when local player rides as passenger */
   public getRidingVehiclePose(): {
     vehiclePos: THREE.Vector3;
+    vehicleQuat: THREE.Quaternion;
     vehicleYaw: number;
     seatPos: THREE.Vector3;
+    seatScale: number;
   } | null {
     if (!this.ridingDriverId) return null;
     const driver = this.peers.get(this.ridingDriverId);
     if (!driver || driver.latest?.mode !== 'driver') return null;
 
-    const offset = SEAT_LOCAL_OFFSETS[clamp(this.ridingSeatIndex, 1, 3)];
-    this.tmpSeatQuat.setFromEuler(driver.vehicleRot);
-    this.tmpSeatWorld
-      .set(offset[0], offset[1], offset[2])
-      .applyQuaternion(this.tmpSeatQuat)
-      .add(driver.vehiclePos);
+    const seatIdx = clamp(this.ridingSeatIndex, 1, 3);
+    const seatInfo = driver.vehicleRig.getSeatWorldTransform(seatIdx, this.tmpSeatWorld, this.tmpSeatQuat);
 
     return {
       vehiclePos: driver.vehiclePos,
+      vehicleQuat: this.tmpSeatQuat,
       vehicleYaw: driver.vehicleRot.y,
       seatPos: this.tmpSeatWorld,
+      seatScale: seatInfo.scale,
     };
   }
 
@@ -1144,130 +1197,186 @@ export class MultiplayerManager {
       }
     }
 
-    // 3. Smoothly interpolate (+ light velocity prediction) all remote peers & customized GLB vehicles
-    const lerpAlpha = Math.min(1, safeDt * 10.0);
+    // 3. Smooth 60 FPS frame-by-frame interpolation (Pass A: drivers & on-foot; Pass B: passengers locked to host matrix)
+    const nowMs = performance.now();
+    const vehiclePosAlpha = 1 - Math.exp(-12.5 * safeDt);
+    const vehicleRotAlpha = 1 - Math.exp(-13.0 * safeDt);
+    const footPosAlpha = 1 - Math.exp(-14.0 * safeDt);
     let bestOffer: NearbyRideOffer | null = null;
+    const passengerPeers: RemotePeerRuntime[] = [];
 
     for (const peer of this.peers.values()) {
       const snap = peer.latest;
       if (!snap) {
         peer.playerRoot.visible = false;
+        peer.avatarGroup.visible = false;
+        peer.nameSprite.visible = false;
         peer.vehicleRig.root.visible = false;
+        continue;
+      }
+
+      if (snap.mode === 'passenger' && snap.ridingWithId) {
+        passengerPeers.push(peer);
         continue;
       }
 
       const vPos = Array.isArray(snap.vehiclePos) ? snap.vehiclePos : snap.pos;
       const vRot = Array.isArray(snap.vehicleRot) ? snap.vehicleRot : snap.rot;
+      const extrapT = clamp((nowMs - peer.lastSnapshotMs) / 1000, 0, 0.28);
 
       const prevVx = peer.vehiclePos.x;
       const prevVz = peer.vehiclePos.z;
-      // Gentle dead-reckoning + spring correction makes 4 Hz Firestore snapshots glide smoothly at 60 FPS
-      const targetVx = (vPos?.[0] ?? 0) + clamp(peer.vehicleVel.x * 0.08, -1.2, 1.2);
-      const targetVy = vPos?.[1] ?? 1;
-      const targetVz = (vPos?.[2] ?? 0) + clamp(peer.vehicleVel.z * 0.08, -1.2, 1.2);
+      const targetVx = (vPos?.[0] ?? 0) + clamp(peer.vehicleVel.x * extrapT, -4.5, 4.5);
+      const targetVz = (vPos?.[2] ?? 0) + clamp(peer.vehicleVel.z * extrapT, -4.5, 4.5);
+      const sampledGroundY = sampleDriveableHeight(targetVx, targetVz);
+      const rawVy = vPos?.[1] ?? sampledGroundY + 0.9;
+      const targetVy = Math.max(rawVy, sampledGroundY + 0.68);
 
-      peer.vehiclePos.x += (targetVx - peer.vehiclePos.x) * lerpAlpha;
-      peer.vehiclePos.y += (targetVy - peer.vehiclePos.y) * lerpAlpha;
-      peer.vehiclePos.z += (targetVz - peer.vehiclePos.z) * lerpAlpha;
+      peer.vehiclePos.x += (targetVx - peer.vehiclePos.x) * vehiclePosAlpha;
+      peer.vehiclePos.y += (targetVy - peer.vehiclePos.y) * vehiclePosAlpha;
+      peer.vehiclePos.z += (targetVz - peer.vehiclePos.z) * vehiclePosAlpha;
 
-      const targetYaw = vRot?.[1] ?? 0;
-      const yawDiff = Math.atan2(
-        Math.sin(targetYaw - peer.vehicleRot.y),
-        Math.cos(targetYaw - peer.vehicleRot.y),
-      );
-      peer.vehicleRot.x += ((vRot?.[0] ?? 0) - peer.vehicleRot.x) * lerpAlpha;
-      peer.vehicleRot.y += yawDiff * lerpAlpha;
-      peer.vehicleRot.z += ((vRot?.[2] ?? 0) - peer.vehicleRot.z) * lerpAlpha;
-      peer.vehicleSteer += ((snap.steer ?? 0) - peer.vehicleSteer) * lerpAlpha;
+      // Smooth quaternion slerp eliminates rotation jitter/snapping
+      this.tmpTargetEuler.set(vRot?.[0] ?? 0, vRot?.[1] ?? 0, vRot?.[2] ?? 0, 'YXZ');
+      this.tmpTargetQuat.setFromEuler(this.tmpTargetEuler);
+      peer.vehicleQuat.slerp(this.tmpTargetQuat, vehicleRotAlpha);
+      peer.vehicleRot.setFromQuaternion(peer.vehicleQuat, 'YXZ');
+      peer.vehicleSteer += ((snap.steer ?? 0) - peer.vehicleSteer) * vehicleRotAlpha;
 
       const movedDist = Math.hypot(peer.vehiclePos.x - prevVx, peer.vehiclePos.z - prevVz);
       peer.wheelSpin += movedDist / 0.44;
 
-      if (snap.mode === 'passenger' && snap.ridingWithId) {
-        peer.vehicleRig.root.visible = false;
-        const hostVehiclePos =
-          snap.ridingWithId === this.localPlayerId
-            ? new THREE.Vector3(vehicleState.position.x, vehicleState.position.y, vehicleState.position.z)
-            : this.peers.get(snap.ridingWithId)?.vehiclePos ?? null;
-        const hostVehicleEuler =
-          snap.ridingWithId === this.localPlayerId
-            ? this.tmpSeatEuler.set(vehicleState.pitch, vehicleState.heading, vehicleState.roll, 'YXZ')
-            : this.peers.get(snap.ridingWithId)?.vehicleRot ?? null;
+      peer.vehicleRig.root.visible = true;
+      peer.vehicleRig.update(
+        makeSyntheticVehicleState(peer.vehiclePos, peer.vehicleRot, peer.vehicleSteer, peer.wheelSpin),
+      );
 
-        if (hostVehiclePos && hostVehicleEuler) {
-          const seatOff = SEAT_LOCAL_OFFSETS[clamp(snap.seatIndex, 1, 3)];
-          this.tmpSeatQuat.setFromEuler(hostVehicleEuler);
-          this.tmpSeatWorld
-            .set(seatOff[0], seatOff[1] - 0.55, seatOff[2])
-            .applyQuaternion(this.tmpSeatQuat)
-            .add(hostVehiclePos);
-          peer.playerRoot.visible = true;
-          peer.playerRoot.position.copy(this.tmpSeatWorld);
-          peer.playerRoot.rotation.y = hostVehicleEuler.y;
-          peer.nameSprite.position.y = 1.95;
-        } else {
-          peer.playerRoot.visible = false;
-        }
-      } else {
-        peer.vehicleRig.root.visible = true;
-        peer.vehicleRig.update(
-          makeSyntheticVehicleState(peer.vehiclePos, peer.vehicleRot, peer.vehicleSteer, peer.wheelSpin),
+      if (snap.mode === 'foot') {
+        const pPos = Array.isArray(snap.pos) ? snap.pos : vPos;
+        const pRot = Array.isArray(snap.rot) ? snap.rot : vRot;
+        const prevPx = peer.playerPos.x;
+        const prevPz = peer.playerPos.z;
+        const targetPx = (pPos?.[0] ?? 0) + clamp(peer.playerVel.x * extrapT * 0.65, -1.2, 1.2);
+        const targetPz = (pPos?.[2] ?? 0) + clamp(peer.playerVel.z * extrapT * 0.65, -1.2, 1.2);
+        const targetPy = sampleDriveableHeight(targetPx, targetPz);
+
+        peer.playerPos.x += (targetPx - peer.playerPos.x) * footPosAlpha;
+        peer.playerPos.y += (targetPy - peer.playerPos.y) * footPosAlpha;
+        peer.playerPos.z += (targetPz - peer.playerPos.z) * footPosAlpha;
+
+        const targetPYaw = pRot?.[1] ?? 0;
+        const pYawDiff = Math.atan2(
+          Math.sin(targetPYaw - peer.playerYaw),
+          Math.cos(targetPYaw - peer.playerYaw),
         );
+        peer.playerYaw += pYawDiff * footPosAlpha;
 
-        if (snap.mode === 'foot') {
-          const pPos = Array.isArray(snap.pos) ? snap.pos : vPos;
-          const pRot = Array.isArray(snap.rot) ? snap.rot : vRot;
-          peer.playerPos.x += ((pPos?.[0] ?? 0) - peer.playerPos.x) * lerpAlpha;
-          peer.playerPos.y += ((pPos?.[1] ?? 1) - peer.playerPos.y) * lerpAlpha;
-          peer.playerPos.z += ((pPos?.[2] ?? 0) - peer.playerPos.z) * lerpAlpha;
-          const targetPYaw = pRot?.[1] ?? 0;
-          const pYawDiff = Math.atan2(
-            Math.sin(targetPYaw - peer.playerYaw),
-            Math.cos(targetPYaw - peer.playerYaw),
-          );
-          peer.playerYaw += pYawDiff * lerpAlpha;
-          peer.playerRoot.visible = true;
-          peer.playerRoot.position.copy(peer.playerPos);
-          peer.playerRoot.rotation.y = peer.playerYaw;
-          peer.nameSprite.position.y = 2.25;
+        const footSpeed =
+          safeDt > 1e-4 ? Math.hypot(peer.playerPos.x - prevPx, peer.playerPos.z - prevPz) / safeDt : 0;
+        const speedRatio = clamp(footSpeed / 4.6, 0, 1);
+        if (speedRatio > 0.08) {
+          peer.walkPhase += safeDt * (7.2 + speedRatio * 3.8);
         } else {
-          peer.playerRoot.visible = true;
-          const seatOff = SEAT_LOCAL_OFFSETS[0];
-          this.tmpSeatQuat.setFromEuler(peer.vehicleRot);
-          this.tmpSeatWorld
-            .set(seatOff[0], seatOff[1] - 0.55, seatOff[2])
-            .applyQuaternion(this.tmpSeatQuat)
-            .add(peer.vehiclePos);
-          peer.playerRoot.position.copy(this.tmpSeatWorld);
-          peer.playerRoot.rotation.y = peer.vehicleRot.y;
-          peer.nameSprite.position.y = 2.15;
+          peer.walkPhase *= Math.exp(-8 * safeDt);
+        }
 
-          if (onFoot.active && !this.ridingDriverId) {
-            const dist = Math.hypot(onFoot.x - peer.vehiclePos.x, onFoot.z - peer.vehiclePos.z);
-            if (dist <= RIDE_PROMPT_RANGE_M) {
-              const openSeat = this.findFirstOpenSeat(peer.id);
-              if (openSeat !== null && (!bestOffer || dist < bestOffer.distanceM)) {
-                bestOffer = {
-                  driverId: peer.id,
-                  driverName: peer.name,
-                  vehicleNameAr: getVehicleSpec(snap.vehicleId).nameAr,
-                  seatIndex: openSeat,
-                  distanceM: dist,
-                };
-              }
+        configureHumanoidBodyForSeat(peer.avatarGroup, peer.rigBones, false, 1);
+        if (peer.glbAvatarWrap && peer.rigBones) {
+          applyRelaxedStandingPose(peer.glbAvatarWrap, peer.rigBones, speedRatio, peer.walkPhase);
+        }
+        peer.avatarGroup.position.y = speedRatio > 0.08 ? Math.abs(Math.sin(peer.walkPhase)) * 0.045 : 0;
+
+        peer.playerRoot.visible = true;
+        peer.avatarGroup.visible = true;
+        peer.playerRoot.quaternion.identity();
+        peer.playerRoot.position.copy(peer.playerPos);
+        peer.playerRoot.rotation.set(0, peer.playerYaw, 0);
+
+        peer.nameSprite.visible = true;
+        peer.nameSprite.position.set(peer.playerPos.x, peer.playerPos.y + 2.22, peer.playerPos.z);
+      } else {
+        // Remote driver visibly SEATED inside the cabin (seat 0 behind steering wheel, never on roof / never T-pose!)
+        const seatInfo = peer.vehicleRig.getSeatWorldTransform(0, this.tmpSeatWorld, this.tmpSeatQuat);
+        peer.playerRoot.visible = true;
+        peer.avatarGroup.visible = true;
+        peer.playerRoot.position.copy(this.tmpSeatWorld);
+        peer.playerRoot.quaternion.copy(this.tmpSeatQuat);
+        configureHumanoidBodyForSeat(peer.avatarGroup, peer.rigBones, true, seatInfo.scale);
+        if (peer.glbAvatarWrap && peer.rigBones) {
+          applySeatedHumanoidPose(peer.glbAvatarWrap, peer.rigBones, true, peer.vehicleSteer);
+        }
+
+        const roofWorldY = peer.vehiclePos.y + peer.vehicleRig.getRoofTopLocalY();
+        peer.nameSprite.visible = true;
+        peer.nameSprite.position.set(peer.vehiclePos.x, roofWorldY + 0.76, peer.vehiclePos.z);
+
+        if (onFoot.active && !this.ridingDriverId) {
+          const dist = Math.hypot(onFoot.x - peer.vehiclePos.x, onFoot.z - peer.vehiclePos.z);
+          if (dist <= RIDE_PROMPT_RANGE_M) {
+            const openSeat = this.findFirstOpenSeat(peer.id);
+            if (openSeat !== null && (!bestOffer || dist < bestOffer.distanceM)) {
+              bestOffer = {
+                driverId: peer.id,
+                driverName: peer.name,
+                vehicleNameAr: getVehicleSpec(snap.vehicleId).nameAr,
+                seatIndex: openSeat,
+                distanceM: dist,
+              };
             }
           }
         }
       }
     }
+
+    // Pass B: Remote passengers locked directly to their host driver's freshly interpolated vehicle matrix
+    for (const peer of passengerPeers) {
+      const snap = peer.latest;
+      if (!snap || !snap.ridingWithId) continue;
+
+      peer.vehicleRig.root.visible = false;
+      const seatIdx = clamp(snap.seatIndex || 1, 1, 3);
+      const isRidingWithLocal = snap.ridingWithId === this.localPlayerId;
+      const hostPeer = isRidingWithLocal ? null : this.peers.get(snap.ridingWithId) ?? null;
+      const hostRig = isRidingWithLocal ? this.localVehicleRig : hostPeer?.vehicleRig ?? null;
+
+      if (hostRig) {
+        const seatInfo = hostRig.getSeatWorldTransform(seatIdx, this.tmpSeatWorld, this.tmpSeatQuat);
+        peer.playerRoot.visible = true;
+        peer.avatarGroup.visible = true;
+        peer.playerRoot.position.copy(this.tmpSeatWorld);
+        peer.playerRoot.quaternion.copy(this.tmpSeatQuat);
+        configureHumanoidBodyForSeat(peer.avatarGroup, peer.rigBones, true, seatInfo.scale);
+        if (peer.glbAvatarWrap && peer.rigBones) {
+          applySeatedHumanoidPose(peer.glbAvatarWrap, peer.rigBones, false, 0);
+        }
+
+        const hostCenterX = isRidingWithLocal ? vehicleState.position.x : hostPeer!.vehiclePos.x;
+        const hostCenterY = isRidingWithLocal ? vehicleState.position.y : hostPeer!.vehiclePos.y;
+        const hostCenterZ = isRidingWithLocal ? vehicleState.position.z : hostPeer!.vehiclePos.z;
+        const roofWorldY = hostCenterY + hostRig.getRoofTopLocalY();
+
+        // Cleanly stacked multi-occupant nameplates above roof (0.56m step prevents any badge overlap)
+        peer.nameSprite.visible = true;
+        peer.nameSprite.position.set(hostCenterX, roofWorldY + 0.76 + seatIdx * 0.56, hostCenterZ);
+      } else {
+        peer.playerRoot.visible = false;
+        peer.avatarGroup.visible = false;
+        peer.nameSprite.visible = false;
+      }
+    }
     this.nearbyRideOffer = bestOffer;
 
-    // 4. Quota-friendly Firestore state writes (~4 Hz while moving, 4s heartbeat when stationary)
+    // 4. Responsive Firestore state writes (~9 Hz moving, immediate on stop/direction/mode change, 3.5s idle heartbeat)
     const localMode: PlayerMode = this.ridingDriverId
       ? 'passenger'
       : onFoot.active
         ? 'foot'
         : 'driver';
+
+    // Safety release if an earlier Firestore write stalled > 1.2s on flaky mobile network
+    if (this.writeInFlight && nowMs - this.writeStartedMs > 1200) {
+      this.writeInFlight = false;
+    }
 
     if (this.connected && this.localPlayerDocRef && !this.writeInFlight) {
       this.writeAccum += safeDt;
@@ -1284,16 +1393,22 @@ export class MultiplayerManager {
       const curY = ridePose ? ridePose.seatPos.y : onFoot.active ? onFoot.y : vehicleState.position.y;
       const curZ = ridePose ? ridePose.seatPos.z : onFoot.active ? onFoot.z : vehicleState.position.z;
       const curYaw = ridePose ? ridePose.vehicleYaw : onFoot.active ? onFoot.heading : vehicleState.heading;
+      const curSteer = vehicleState.steerAngle;
+      const isMovingNow =
+        Math.hypot(vehicleState.velocity.x, vehicleState.velocity.z) > 0.25 ||
+        Math.hypot(curX - this.lastSentPos.x, curZ - this.lastSentPos.z) > 0.04;
 
       const sig = `${localMode}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}`;
       const movedEnough =
-        Math.hypot(curX - this.lastSentPos.x, curY - this.lastSentPos.y, curZ - this.lastSentPos.z) > 0.05 ||
-        Math.abs(Math.atan2(Math.sin(curYaw - this.lastSentYaw), Math.cos(curYaw - this.lastSentYaw))) > 0.03;
-      const discreteChanged = sig !== this.lastSentSig;
+        Math.hypot(curX - this.lastSentPos.x, curY - this.lastSentPos.y, curZ - this.lastSentPos.z) > 0.035 ||
+        Math.abs(Math.atan2(Math.sin(curYaw - this.lastSentYaw), Math.cos(curYaw - this.lastSentYaw))) > 0.025 ||
+        Math.abs(curSteer - this.lastSentSteer) > 0.1;
+      const discreteChanged =
+        sig !== this.lastSentSig || (this.lastSentMoving && !isMovingNow);
 
       const shouldWrite =
         discreteChanged ||
-        (movedEnough && this.writeAccum >= ACTIVE_WRITE_INTERVAL_S) ||
+        ((movedEnough || isMovingNow) && this.writeAccum >= ACTIVE_WRITE_INTERVAL_S) ||
         this.timeSinceLastWrite >= IDLE_HEARTBEAT_INTERVAL_S;
 
       if (shouldWrite) {
@@ -1302,7 +1417,10 @@ export class MultiplayerManager {
         this.lastSentSig = sig;
         this.lastSentPos.set(curX, curY, curZ);
         this.lastSentYaw = curYaw;
+        this.lastSentSteer = curSteer;
+        this.lastSentMoving = isMovingNow;
         this.writeInFlight = true;
+        this.writeStartedMs = nowMs;
 
         const payload: MultiplayerPlayerState = {
           id: this.localPlayerId,
@@ -1312,14 +1430,18 @@ export class MultiplayerManager {
           vehicleId: vid,
           seatIndex: this.ridingDriverId ? this.ridingSeatIndex : 0,
           ridingWithId: this.ridingDriverId,
-          pos: [curX, curY, curZ],
+          pos: [round3(curX), round3(curY), round3(curZ)],
           rot: ridePose
-            ? [0, ridePose.vehicleYaw, 0]
+            ? [0, round3(ridePose.vehicleYaw), 0]
             : onFoot.active
-              ? [0, onFoot.heading, 0]
-              : [vehicleState.pitch, vehicleState.heading, vehicleState.roll],
-          vel: [vehicleState.velocity.x, vehicleState.velocity.y, vehicleState.velocity.z],
-          steer: vehicleState.steerAngle,
+              ? [0, round3(onFoot.heading), 0]
+              : [round3(vehicleState.pitch), round3(vehicleState.heading), round3(vehicleState.roll)],
+          vel: [
+            round3(vehicleState.velocity.x),
+            round3(vehicleState.velocity.y),
+            round3(vehicleState.velocity.z),
+          ],
+          steer: round3(curSteer),
           weaponId: activeWeaponId,
           isScoped,
           customization: {
@@ -1328,14 +1450,22 @@ export class MultiplayerManager {
             rimId,
             plate,
           },
-          vehiclePos: [vehicleState.position.x, vehicleState.position.y, vehicleState.position.z],
-          vehicleRot: [vehicleState.pitch, vehicleState.heading, vehicleState.roll],
+          vehiclePos: [
+            round3(vehicleState.position.x),
+            round3(vehicleState.position.y),
+            round3(vehicleState.position.z),
+          ],
+          vehicleRot: [
+            round3(vehicleState.pitch),
+            round3(vehicleState.heading),
+            round3(vehicleState.roll),
+          ],
           lastSeen: Date.now(),
         };
 
         void setDoc(this.localPlayerDocRef, payload, { merge: true })
           .catch(() => {
-            // Ignore transient write errors; next heartbeat retries cleanly
+            // Ignore transient write errors; next tick retries cleanly
           })
           .finally(() => {
             this.writeInFlight = false;

@@ -783,7 +783,7 @@ function bootstrap(): void {
     huntingShop = null;
   }
   try {
-    multiplayer = new MultiplayerManager(scene, progress);
+    multiplayer = new MultiplayerManager(scene, progress, rig);
     mpModal = new MultiplayerModalController(multiplayer);
   } catch (err) {
     logSubsystemError('init-multiplayer', 'Failed to initialize MultiplayerManager:', err);
@@ -861,7 +861,12 @@ function bootstrap(): void {
 
     const ridingPose = multiplayer?.getRidingVehiclePose() ?? null;
     if (ridingPose) {
-      onFoot.setSeatedInRemoteVehicle(ridingPose.seatPos, ridingPose.vehicleYaw);
+      onFoot.setSeatedInRemoteVehicle(
+        ridingPose.seatPos,
+        ridingPose.vehicleQuat,
+        ridingPose.vehicleYaw,
+        ridingPose.seatScale,
+      );
     } else if (onFoot.state.active) {
       try {
         onFoot.setAimYaw(footYaw);
@@ -927,7 +932,16 @@ function bootstrap(): void {
       }
     }
 
+    // 2. Update local vehicle rig BEFORE multiplayer so remote passengers riding in our car
+    //    and our own local seated driver lock directly to this exact frame's world matrix
+    try {
+      rig.update(state);
+    } catch (err) {
+      logSubsystemError('tick-rig', 'OffroadRig.update failed:', err);
+    }
+
     let multiplayerHud: MultiplayerHudState | undefined;
+    let activeRidingPose = ridingPose;
     if (multiplayer) {
       try {
         multiplayerHud = multiplayer.update(
@@ -939,17 +953,31 @@ function bootstrap(): void {
         );
         lastMultiplayerHud = multiplayerHud;
         mpModal?.syncHud(multiplayerHud);
+        // Re-read the freshly interpolated host driver transform on this exact frame so
+        // the passenger position, seated cabin pose, and camera never lag 1 frame behind.
+        activeRidingPose = multiplayer.getRidingVehiclePose();
+        if (activeRidingPose) {
+          onFoot.setSeatedInRemoteVehicle(
+            activeRidingPose.seatPos,
+            activeRidingPose.vehicleQuat,
+            activeRidingPose.vehicleYaw,
+            activeRidingPose.seatScale,
+          );
+        }
       } catch (err) {
         logSubsystemError('tick-multiplayer', 'MultiplayerManager.update failed:', err);
       }
     }
 
-    // 2. Update 3D visuals, tracks, dust & lighting
-    try {
-      rig.update(state);
-    } catch (err) {
-      logSubsystemError('tick-rig', 'OffroadRig.update failed:', err);
+    // Keep local player visibly seated in seat 0 inside their own vehicle cabin when driving
+    if (!activeRidingPose && !onFoot.state.active) {
+      try {
+        onFoot.syncSeatedInLocalVehicle(rig, state.steerAngle);
+      } catch (err) {
+        logSubsystemError('tick-local-seat', 'PlayerOnFootController.syncSeatedInLocalVehicle failed:', err);
+      }
     }
+
     try {
       tireTracks.update(state);
       sandDust.update(frameDt, state);
@@ -964,20 +992,20 @@ function bootstrap(): void {
 
     // 3. Smooth third-person camera (passenger ride follow, over-shoulder aim, or vehicle chase)
     try {
-      if (ridingPose) {
+      if (activeRidingPose) {
         // Smooth chase camera following the teammate's vehicle while riding as a passenger
         const headingDelta = Math.atan2(
-          Math.sin(ridingPose.vehicleYaw - cameraYaw),
-          Math.cos(ridingPose.vehicleYaw - cameraYaw),
+          Math.sin(activeRidingPose.vehicleYaw - cameraYaw),
+          Math.cos(activeRidingPose.vehicleYaw - cameraYaw),
         );
         cameraYaw += headingDelta * Math.min(1, 6.0 * frameDt);
         const effYaw = cameraYaw + userOrbitYaw;
         const fwdX = -Math.sin(effYaw);
         const fwdZ = -Math.cos(effYaw);
-        const rawCamX = ridingPose.vehiclePos.x - fwdX * 8.6;
-        const rawCamZ = ridingPose.vehiclePos.z - fwdZ * 8.6;
+        const rawCamX = activeRidingPose.vehiclePos.x - fwdX * 8.6;
+        const rawCamZ = activeRidingPose.vehiclePos.z - fwdZ * 8.6;
         const camTerrainY = sampleDriveableHeight(rawCamX, rawCamZ);
-        const rawCamY = Math.max(ridingPose.vehiclePos.y + 3.6, camTerrainY + 1.35);
+        const rawCamY = Math.max(activeRidingPose.vehiclePos.y + 3.6, camTerrainY + 1.35);
 
         const camLerp = Math.min(1, 8.5 * frameDt);
         smoothCamPos.x += (rawCamX - smoothCamPos.x) * camLerp;
@@ -985,9 +1013,9 @@ function bootstrap(): void {
         smoothCamPos.z += (rawCamZ - smoothCamPos.z) * camLerp;
 
         const lookLerp = Math.min(1, 10.0 * frameDt);
-        smoothLookAt.x += (ridingPose.vehiclePos.x + fwdX * 1.5 - smoothLookAt.x) * lookLerp;
-        smoothLookAt.y += (ridingPose.vehiclePos.y + 1.15 - smoothLookAt.y) * lookLerp;
-        smoothLookAt.z += (ridingPose.vehiclePos.z + fwdZ * 1.5 - smoothLookAt.z) * lookLerp;
+        smoothLookAt.x += (activeRidingPose.vehiclePos.x + fwdX * 1.5 - smoothLookAt.x) * lookLerp;
+        smoothLookAt.y += (activeRidingPose.vehiclePos.y + 1.15 - smoothLookAt.y) * lookLerp;
+        smoothLookAt.z += (activeRidingPose.vehiclePos.z + fwdZ * 1.5 - smoothLookAt.z) * lookLerp;
         camera.fov += (50 - camera.fov) * Math.min(1, 6.0 * frameDt);
       } else if (onFoot.state.active) {
         const aimYaw = onFoot.state.heading;

@@ -63,7 +63,11 @@ export function loadCachedGltf(modelPath: string): Promise<CachedGltfAsset | nul
                         mat.emissiveIntensity = 0;
 
                         const matNameLower = mat.name.toLowerCase();
+                        const isCabinWindowGlass =
+                          /glass|gls|window|windshield|sunroof|moonroof|glazing/i.test(matNameLower) &&
+                          !/light|lamp|orange|red|ind_|mr_glass|mirror|defogger/i.test(matNameLower);
                         const isGlassLike =
+                          isCabinWindowGlass ||
                           /glass|gls|window|windshield|sunroof|moonroof|glazing|defogger/i.test(
                             matNameLower,
                           ) ||
@@ -74,8 +78,18 @@ export function loadCachedGltf(modelPath: string): Promise<CachedGltfAsset | nul
                             matNameLower,
                           );
 
-                        if (isGlassLike) {
-                          // Keep windows, windshields, and sunroof glazing clear and neutral
+                        if (isCabinWindowGlass) {
+                          // Smoked translucent cabin glass so seated occupants are clearly visible inside
+                          // without washing out to solid white or turning opaque black
+                          mat.transparent = true;
+                          mat.opacity = 0.34;
+                          mat.color.set('#1c2933');
+                          mat.metalness = 0.22;
+                          mat.roughness = 0.1;
+                          mat.depthWrite = false;
+                          mat.side = THREE.FrontSide;
+                        } else if (isGlassLike) {
+                          // Keep light lenses and specialty glazing clear and neutral
                           mat.metalness = Math.min(mat.metalness, 0.25);
                           mat.roughness = Math.min(mat.roughness, 0.16);
                         } else if (isChromeLike && !/bodypaint|__paint_/i.test(matNameLower)) {

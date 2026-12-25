@@ -12,6 +12,14 @@ import {
 import type { WeaponId } from '../lib/progression.ts';
 import type { RockObstacle, VehicleState } from '../lib/vehiclePhysics.ts';
 import { createPlayerWeaponRig, type PlayerWeaponRig } from '../game/weaponMeshes.ts';
+import {
+  applyCharacterSpaceBoneRotation,
+  applySeatedHumanoidPose,
+  captureHumanoidRigBones,
+  configureHumanoidBodyForSeat,
+  type HumanoidRigBones,
+} from './cabinOccupant.ts';
+import type { OffroadRigVisual } from './offroadRig.ts';
 
 export interface OnFootInput {
   /** -1 (back) to +1 (forward) relative to active camera */
@@ -29,22 +37,6 @@ export interface OnFootState {
   canReenterVehicle: boolean;
   canAdjustOwnTires: boolean;
   distanceToVehicle: number;
-}
-
-interface ProceduralRigBones {
-  leftShoulder?: THREE.Object3D;
-  rightShoulder?: THREE.Object3D;
-  leftArm?: THREE.Object3D;
-  rightArm?: THREE.Object3D;
-  leftForeArm?: THREE.Object3D;
-  rightForeArm?: THREE.Object3D;
-  rightHand?: THREE.Object3D;
-  leftUpLeg?: THREE.Object3D;
-  rightUpLeg?: THREE.Object3D;
-  leftLeg?: THREE.Object3D;
-  rightLeg?: THREE.Object3D;
-  spine?: THREE.Object3D;
-  baseQuat: Map<THREE.Object3D, THREE.Quaternion>;
 }
 
 const REENTER_DISTANCE_M = 5.4;
@@ -108,18 +100,20 @@ export class PlayerOnFootController {
   private readonly root: THREE.Group;
   private readonly bodyGroup: THREE.Group;
   private readonly fallbackMeshGroup: THREE.Group;
+  private readonly shadowRing: THREE.Mesh;
   private readonly weaponRig: PlayerWeaponRig;
   private readonly tmpHandPos = new THREE.Vector3();
+  private readonly tmpSeatPos = new THREE.Vector3();
+  private readonly tmpSeatQuat = new THREE.Quaternion();
   private activeWeaponId: WeaponId = 'air_rifle';
   private lastAimPitch = 0;
-  private readonly tmpWorldQuat = new THREE.Quaternion();
-  private readonly tmpParentWorldQuat = new THREE.Quaternion();
-  private readonly tmpParentInvQuat = new THREE.Quaternion();
-  private readonly tmpLocalAxis = new THREE.Vector3();
-  private readonly tmpDeltaQuat = new THREE.Quaternion();
   private glbAvatarWrap: THREE.Group | null = null;
   private glbModelRoot: THREE.Group | null = null;
-  private rigBones: ProceduralRigBones | null = null;
+  private rigBones: HumanoidRigBones | null = null;
+  private isSeatedInCabin = true;
+  private seatedIsDriver = true;
+  private seatedScale = 0.84;
+  private seatedSteerAngle = 0;
   private sanitizedClipArmSwing = false;
   private glbLoadAttempted = false;
   private walkPhase = 0;
@@ -190,8 +184,8 @@ export class PlayerOnFootController {
     // Preload /models/player.glb immediately on startup
     this.ensurePlayerGlbLoaded();
 
-    // Subtle ground contact ring so character looks firmly planted on bright sand & workshop slab
-    const shadowRing = new THREE.Mesh(
+    // Subtle ground contact ring so character looks firmly planted on bright sand & workshop slab (hidden while seated in cabin)
+    this.shadowRing = new THREE.Mesh(
       new THREE.CircleGeometry(0.42, 16),
       new THREE.MeshBasicMaterial({
         color: '#4a3826',
@@ -200,9 +194,10 @@ export class PlayerOnFootController {
         depthWrite: false,
       }),
     );
-    shadowRing.rotation.x = -Math.PI / 2;
-    shadowRing.position.y = 0.02;
-    this.root.add(shadowRing);
+    this.shadowRing.rotation.x = -Math.PI / 2;
+    this.shadowRing.position.y = 0.02;
+    this.shadowRing.visible = false;
+    this.root.add(this.shadowRing);
 
     scene.add(this.root);
   }
@@ -270,11 +265,16 @@ export class PlayerOnFootController {
         // Permanently hide capsule placeholder once /models/player.glb is mounted
         this.fallbackMeshGroup.visible = false;
 
-        this.rigBones = this.captureProceduralBones(model);
+        this.rigBones = captureHumanoidRigBones(model, wrap);
 
         if (asset.animations.length > 0) {
           this.setupAnimations(model, asset.animations);
-        } else {
+        }
+
+        if (this.isSeatedInCabin) {
+          configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, this.seatedScale);
+          applySeatedHumanoidPose(wrap, this.rigBones, this.seatedIsDriver, this.seatedSteerAngle);
+        } else if (asset.animations.length === 0) {
           this.applyNaturalArmAndStridePose(0, 0, true);
         }
       } catch (err) {
@@ -286,47 +286,6 @@ export class PlayerOnFootController {
     });
   }
 
-  private captureProceduralBones(model: THREE.Group): ProceduralRigBones | null {
-    const bones: ProceduralRigBones = { baseQuat: new Map() };
-    let foundAny = false;
-
-    const record = (bone: THREE.Object3D): THREE.Object3D => {
-      bones.baseQuat.set(bone, bone.quaternion.clone());
-      foundAny = true;
-      return bone;
-    };
-
-    model.traverse((node) => {
-      if (!(node instanceof THREE.Bone) && node.type !== 'Bone') return;
-      const n = node.name.toLowerCase();
-      if (!bones.leftShoulder && /leftshoulder/i.test(n)) bones.leftShoulder = record(node);
-      else if (!bones.rightShoulder && /rightshoulder/i.test(n)) bones.rightShoulder = record(node);
-      else if (!bones.leftArm && /leftarm/i.test(n) && !/forearm/i.test(n)) bones.leftArm = record(node);
-      else if (!bones.rightArm && /rightarm/i.test(n) && !/forearm/i.test(n)) bones.rightArm = record(node);
-      else if (!bones.leftForeArm && /leftforearm/i.test(n)) bones.leftForeArm = record(node);
-      else if (!bones.rightForeArm && /rightforearm/i.test(n)) bones.rightForeArm = record(node);
-      else if (
-        !bones.rightHand &&
-        /righthand/i.test(n) &&
-        !/thumb|index|middle|ring|pinky/i.test(n)
-      ) {
-        bones.rightHand = record(node);
-      }
-      else if (!bones.leftUpLeg && /leftupleg/i.test(n)) bones.leftUpLeg = record(node);
-      else if (!bones.rightUpLeg && /rightupleg/i.test(n)) bones.rightUpLeg = record(node);
-      else if (!bones.leftLeg && /leftleg/i.test(n) && !/upleg/i.test(n)) bones.leftLeg = record(node);
-      else if (!bones.rightLeg && /rightleg/i.test(n) && !/upleg/i.test(n)) bones.rightLeg = record(node);
-      else if (!bones.spine && /^spine(1)?(_\d+)?$/i.test(n)) bones.spine = record(node);
-    });
-
-    return foundAny ? bones : null;
-  }
-
-  /**
-   * Applies a rotation defined in character-root space (X=right, Y=up, Z=back/-Z=forward) cleanly
-   * into a bone's local space using quaternion conjugation, preventing Euler gimbal/axis twists
-   * that cause arms to cross behind the back or clip into the torso.
-   */
   private applyRootAxisRotation(
     bone: THREE.Object3D | undefined,
     axisX: number,
@@ -334,21 +293,8 @@ export class PlayerOnFootController {
     axisZ: number,
     angleRad: number,
   ): void {
-    if (!bone || Math.abs(angleRad) < 1e-5 || !this.glbAvatarWrap) return;
-    const parent = bone.parent;
-    if (!parent) return;
-
-    this.glbAvatarWrap.updateMatrixWorld(true);
-    this.glbAvatarWrap.getWorldQuaternion(this.tmpWorldQuat);
-    parent.getWorldQuaternion(this.tmpParentWorldQuat);
-
-    // Convert character-space axis -> world space -> parent bone local space
-    this.tmpLocalAxis.set(axisX, axisY, axisZ).normalize().applyQuaternion(this.tmpWorldQuat);
-    this.tmpParentInvQuat.copy(this.tmpParentWorldQuat).invert();
-    this.tmpLocalAxis.applyQuaternion(this.tmpParentInvQuat).normalize();
-
-    this.tmpDeltaQuat.setFromAxisAngle(this.tmpLocalAxis, angleRad);
-    bone.quaternion.premultiply(this.tmpDeltaQuat);
+    if (!this.glbAvatarWrap) return;
+    applyCharacterSpaceBoneRotation(this.glbAvatarWrap, bone, axisX, axisY, axisZ, angleRad);
   }
 
   /**
@@ -376,6 +322,7 @@ export class PlayerOnFootController {
     reset(b.rightArm);
     reset(b.leftForeArm);
     reset(b.rightForeArm);
+    reset(b.leftHand);
     reset(b.rightHand);
     if (includeLegsAndSpine) {
       reset(b.leftUpLeg);
@@ -383,6 +330,9 @@ export class PlayerOnFootController {
       reset(b.leftLeg);
       reset(b.rightLeg);
       reset(b.spine);
+      reset(b.spine1);
+      reset(b.spine2);
+      reset(b.neck);
     }
 
     const stride = Math.sin(phase) * speedRatio;
@@ -576,9 +526,13 @@ export class PlayerOnFootController {
       this.state.canReenterVehicle = true;
       this.state.canAdjustOwnTires = this.state.distanceToVehicle <= OWN_TIRE_INTERACT_DISTANCE_M;
 
+      this.isSeatedInCabin = false;
+      this.shadowRing.visible = true;
+      this.root.quaternion.identity();
       this.root.position.set(this.state.x, this.state.y, this.state.z);
-      this.root.rotation.y = this.state.heading;
+      this.root.rotation.set(0, this.state.heading, 0);
       this.root.visible = true;
+      configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, false, 1);
       if (this.rigBones && !this.mixer) {
         this.applyNaturalArmAndStridePose(0, 0, true);
       }
@@ -599,7 +553,10 @@ export class PlayerOnFootController {
     this.state.active = false;
     this.state.canReenterVehicle = false;
     this.state.canAdjustOwnTires = false;
-    this.root.visible = false;
+    this.isSeatedInCabin = true;
+    this.seatedIsDriver = true;
+    this.shadowRing.visible = false;
+    this.weaponRig.mountGroup.visible = false;
   }
 
   /** Places the on-foot player cleanly on the ground at a specific world position (e.g. exiting a friend's car) */
@@ -609,25 +566,70 @@ export class PlayerOnFootController {
     this.state.y = y;
     this.state.z = z;
     this.state.heading = heading;
+    this.isSeatedInCabin = false;
+    this.shadowRing.visible = true;
+    this.root.quaternion.identity();
     this.root.position.set(x, y, z);
-    this.root.rotation.y = heading;
+    this.root.rotation.set(0, heading, 0);
     this.root.visible = true;
+    configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, false, 1);
+    if (this.rigBones && !this.mixer) {
+      this.applyNaturalArmAndStridePose(0, 0, true);
+    }
     this.weaponRig.setActiveWeapon(this.activeWeaponId, false);
   }
 
-  /** Locks local player avatar inside a remote driver's cabin seat while riding as passenger */
-  public setSeatedInRemoteVehicle(seatPos: THREE.Vector3, vehicleYaw: number): void {
+  /**
+   * Keeps the local player visibly seated inside the vehicle cabin (never standing on the roof or T-posing)
+   * with hips anchored to the per-vehicle interior seat cushion, legs tucked under the dash, and arms on
+   * the steering wheel (driver) or resting comfortably on the lap (passenger).
+   */
+  public syncSeatedInCabin(
+    seatPos: THREE.Vector3,
+    vehicleQuat: THREE.Quaternion,
+    seatScale: number,
+    isDriver: boolean,
+    steerAngle = 0,
+  ): void {
+    this.isSeatedInCabin = true;
+    this.seatedIsDriver = isDriver;
+    this.seatedScale = seatScale;
+    this.seatedSteerAngle = steerAngle;
+    this.shadowRing.visible = false;
+    this.weaponRig.mountGroup.visible = false;
+
+    this.root.visible = true;
+    this.root.position.copy(seatPos);
+    this.root.quaternion.copy(vehicleQuat);
+
+    configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, seatScale);
+    if (this.glbAvatarWrap && this.rigBones) {
+      applySeatedHumanoidPose(this.glbAvatarWrap, this.rigBones, isDriver, steerAngle);
+    }
+  }
+
+  /** Keeps local driver visibly seated in seat 0 of their own vehicle rig every frame */
+  public syncSeatedInLocalVehicle(rig: OffroadRigVisual, steerAngle: number): void {
+    if (this.state.active) return;
+    const seatInfo = rig.getSeatWorldTransform(0, this.tmpSeatPos, this.tmpSeatQuat);
+    this.syncSeatedInCabin(this.tmpSeatPos, this.tmpSeatQuat, seatInfo.scale, true, steerAngle);
+  }
+
+  /** Locks local player visibly seated inside a remote driver's cabin seat while riding as passenger */
+  public setSeatedInRemoteVehicle(
+    seatPos: THREE.Vector3,
+    vehicleQuat: THREE.Quaternion,
+    vehicleYaw: number,
+    seatScale: number,
+  ): void {
     this.state.active = true;
     this.state.x = seatPos.x;
-    this.state.y = seatPos.y - 0.55;
+    this.state.y = seatPos.y;
     this.state.z = seatPos.z;
     this.state.heading = vehicleYaw;
     this.state.canReenterVehicle = false;
     this.state.canAdjustOwnTires = false;
-    this.root.position.set(this.state.x, this.state.y, this.state.z);
-    this.root.rotation.y = vehicleYaw;
-    this.root.visible = true;
-    this.weaponRig.mountGroup.visible = false;
+    this.syncSeatedInCabin(seatPos, vehicleQuat, seatScale, false, 0);
   }
 
   private resolveOrientedBox(box: OrientedBoxObstacle): void {
@@ -740,8 +742,13 @@ export class PlayerOnFootController {
     this.state.canReenterVehicle = this.state.distanceToVehicle <= REENTER_DISTANCE_M;
     this.state.canAdjustOwnTires = this.state.distanceToVehicle <= OWN_TIRE_INTERACT_DISTANCE_M;
 
+    this.isSeatedInCabin = false;
+    this.shadowRing.visible = true;
+    this.root.visible = true;
+    this.root.quaternion.identity();
     this.root.position.set(this.state.x, this.state.y, this.state.z);
-    this.root.rotation.y = this.state.heading;
+    this.root.rotation.set(0, this.state.heading, 0);
+    configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, false, 1);
 
     // Drive AnimationMixer if GLB ships clips; otherwise animate skeleton bones (or subtle bob on fallback)
     this.idlePhase += dt;

@@ -15,6 +15,10 @@ import {
   type VehicleState,
 } from '../lib/vehiclePhysics.ts';
 import {
+  computeVehicleCabinLayout,
+  type VehicleCabinLayout,
+} from './cabinOccupant.ts';
+import {
   DEFAULT_INTERIOR_COLOR_ID,
   DEFAULT_PAINT_COLOR_ID,
   DEFAULT_RIM_COLOR_ID,
@@ -72,6 +76,14 @@ export interface OffroadRigVisual {
   setLicensePlate(plate: SaudiPlateConfig): void;
   /** Returns active normalized vehicle bounding radius (meters) for consistent chase camera framing */
   getBoundingRadius(): number;
+  /** Computes world-space cabin seat anchor (hip position & vehicle orientation) from vehicle bounds */
+  getSeatWorldTransform(
+    seatIndex: number,
+    outPos: THREE.Vector3,
+    outQuat: THREE.Quaternion,
+  ): { scale: number; isDriver: boolean };
+  /** Returns local Y of the active vehicle's outer roof top for nameplate height */
+  getRoofTopLocalY(): number;
   update(state: VehicleState): void;
   dispose(): void;
 }
@@ -707,11 +719,12 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
     metalness: 0.36,
   });
   const glassMat = new THREE.MeshStandardMaterial({
-    color: '#172128',
-    roughness: 0.16,
-    metalness: 0.28,
+    color: '#1b2832',
+    roughness: 0.12,
+    metalness: 0.22,
     transparent: true,
-    opacity: 0.52,
+    opacity: 0.34,
+    depthWrite: false,
   });
   const skidMat = new THREE.MeshStandardMaterial({
     color: '#8d9399',
@@ -783,6 +796,15 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
     new THREE.Vector3(-0.95, computeNeutralHubY() - config.wheelRadius, -2.14),
     new THREE.Vector3(0.95, 1.15, 2.04),
   );
+  const fallbackGlassBox = new THREE.Box3(
+    new THREE.Vector3(-0.83, 0.54, -0.82),
+    new THREE.Vector3(0.83, 1.0, 1.47),
+  );
+  const fallbackCabinLayout: VehicleCabinLayout = computeVehicleCabinLayout(
+    fallbackBounds,
+    fallbackGlassBox,
+    'range_rover',
+  );
   const fallbackPlates = mountSaudiLicensePlates(
     fallbackGroup,
     fallbackBounds,
@@ -851,6 +873,7 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
   let glbMountedGroup: THREE.Group | null = null;
   let glbPlates: MountedSaudiPlates | null = null;
   let glbCabinInsert: DetailedCabinVisual | null = null;
+  let activeCabinLayout: VehicleCabinLayout = fallbackCabinLayout;
   let activeBoundingRadius = 2.65;
   let mountedNeutralHubY = computeNeutralHubY();
   let currentPaintHex = getPaintSwatch(DEFAULT_PAINT_COLOR_ID).hex;
@@ -926,6 +949,7 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
       glbMountedGroup = null;
     }
     glbWheels = null;
+    activeCabinLayout = fallbackCabinLayout;
     activeBoundingRadius = 2.65;
   };
 
@@ -1039,17 +1063,39 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
       const finalSize = finalBounds.getSize(new THREE.Vector3());
       activeBoundingRadius = Math.max(2.4, Math.min(3.15, finalSize.length() * 0.5));
 
+      // Detect cabin window glass bounds in normalized stagedGroup space for accurate per-vehicle seat anchors
+      const cabinGlassBox = new THREE.Box3();
+      alignGroup.traverse((node) => {
+        if (!(node instanceof THREE.Mesh) || !node.visible) return;
+        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        const isCabinGlass = mats.some(
+          (m) =>
+            /glass|gls|window|windshield|sunroof|moonroof/i.test(m.name) &&
+            !/light|lamp|orange|red|ind_|mr_glass|mirror|defogger/i.test(m.name),
+        );
+        if (!isCabinGlass) return;
+        const b = new THREE.Box3().setFromObject(node);
+        if (!b.isEmpty() && b.max.y > finalBounds.min.y + finalSize.y * 0.55) {
+          cabinGlassBox.union(b);
+        }
+      });
+      activeCabinLayout = computeVehicleCabinLayout(
+        finalBounds,
+        cabinGlassBox.isEmpty() ? null : cabinGlassBox,
+        resolvedSpec.id,
+      );
+
       hideStockLicensePlates(alignGroup, finalBounds);
       glbPlates = mountSaudiLicensePlates(stagedGroup, finalBounds, currentPlate, currentPaintHex);
 
       // For GLBs without named native cabin materials (e.g. suv_4x4.glb, land_cruiser_j200.glb),
-      // mount our detailed cabin insert cleanly inside the greenhouse so upholstery & details show on ALL vehicles
+      // mount our detailed cabin insert cleanly inside the greenhouse aligned with seat anchors
       if (customResult.interiorMatsTinted === 0) {
         const finalCenter = finalBounds.getCenter(new THREE.Vector3());
         glbCabinInsert = buildDetailedCabinInsert(
           finalCenter.x,
           finalBounds.min.y + finalSize.y * 0.45,
-          finalCenter.z + finalSize.z * 0.05,
+          activeCabinLayout.frontRowZ + 0.24,
           finalSize.x * 0.64,
           finalSize.y * 0.44,
           finalSize.z * 0.36,
@@ -1164,6 +1210,7 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
   const tmpHubInner = new THREE.Vector3();
   const tmpCoilBottom = new THREE.Vector3();
   const tmpCoilEnd = new THREE.Vector3();
+  const tmpSeatLocal = new THREE.Vector3();
 
   return {
     root,
@@ -1174,6 +1221,27 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
     setLicensePlate,
     getBoundingRadius() {
       return activeBoundingRadius;
+    },
+    getSeatWorldTransform(
+      seatIndex: number,
+      outPos: THREE.Vector3,
+      outQuat: THREE.Quaternion,
+    ): { scale: number; isDriver: boolean } {
+      const idx = Math.max(0, Math.min(3, Math.round(seatIndex)));
+      const layout = glbMountedGroup ? activeCabinLayout : fallbackCabinLayout;
+      const seat = layout.seats[idx];
+      root.updateMatrixWorld(true);
+      tmpSeatLocal.copy(seat.position);
+      if (glbMountedGroup) {
+        tmpSeatLocal.y += glbMountedGroup.position.y;
+      }
+      outPos.copy(tmpSeatLocal).applyMatrix4(root.matrixWorld);
+      root.getWorldQuaternion(outQuat);
+      return { scale: seat.scale, isDriver: seat.isDriver };
+    },
+    getRoofTopLocalY() {
+      const layout = glbMountedGroup ? activeCabinLayout : fallbackCabinLayout;
+      return layout.roofTopY + (glbMountedGroup ? glbMountedGroup.position.y : 0);
     },
     update(state: VehicleState) {
       root.position.set(state.position.x, state.position.y, state.position.z);
