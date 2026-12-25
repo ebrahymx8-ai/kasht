@@ -19,25 +19,250 @@ export interface ControlCallbacks {
   onReloadWeapon(): void;
   onHuntingInteract(): void;
   onInteractKiosk(): boolean;
+  onOpenMultiplayer(): void;
   isOnFoot(): boolean;
   canAdjustOwnTiresOnFoot(): boolean;
   isModalOpen(): boolean;
 }
 
+type TouchHoldAction =
+  | 'forward'
+  | 'backward'
+  | 'left'
+  | 'right'
+  | 'primary_action'
+  | 'airdown'
+  | 'airup';
+
+type TouchTapAction =
+  | 'onfoot'
+  | 'scope'
+  | 'weapon_1'
+  | 'weapon_2'
+  | 'weapon_3'
+  | 'tow'
+  | 'difflock'
+  | 'hunting_interact'
+  | 'garage'
+  | 'multiplayer';
+
 /**
- * Keyboard input handler for driving, braking, tire pressure (Q/E), diff lock (L),
- * reset (R), and camera preset cycling (C).
+ * Unified keyboard + dedicated multi-touch mobile input controller.
+ * Supports simultaneous multi-touch (e.g. left D-pad steering + gas/brake or aiming + firing).
  */
 export class InputController {
   private readonly keys = new Set<string>();
   private readonly callbacks: ControlCallbacks;
 
+  // Multi-touch state keyed by Touch.identifier (and mouse/pen pointerId for mobile emulation)
+  private readonly activeTouches = new Map<number, { action: TouchHoldAction; el: HTMLElement }>();
+  private readonly activePointers = new Map<number, { action: TouchHoldAction; el: HTMLElement }>();
+  private readonly touchRootEl: HTMLElement | null;
+
   constructor(callbacks: ControlCallbacks) {
     this.callbacks = callbacks;
+    this.touchRootEl =
+      typeof document !== 'undefined' ? document.getElementById('mobile-touch-controls') : null;
+
     window.addEventListener('keydown', this.handleKeyDown, { passive: false });
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleBlur);
+
+    if (this.touchRootEl) {
+      this.touchRootEl.addEventListener('touchstart', this.handleTouchStart, { passive: false });
+      this.touchRootEl.addEventListener('touchmove', this.handleTouchMove, { passive: false });
+      this.touchRootEl.addEventListener('touchend', this.handleTouchEnd, { passive: false });
+      this.touchRootEl.addEventListener('touchcancel', this.handleTouchEnd, { passive: false });
+      this.touchRootEl.addEventListener('pointerdown', this.handlePointerDown);
+      window.addEventListener('pointerup', this.handlePointerUp);
+      window.addEventListener('pointercancel', this.handlePointerUp);
+    }
   }
+
+  private hasTouchHold(action: TouchHoldAction): boolean {
+    for (const entry of this.activeTouches.values()) {
+      if (entry.action === action) return true;
+    }
+    for (const entry of this.activePointers.values()) {
+      if (entry.action === action) return true;
+    }
+    return false;
+  }
+
+  private syncPressedClasses(): void {
+    if (!this.touchRootEl) return;
+    const activeEls = new Set<HTMLElement>();
+    for (const entry of this.activeTouches.values()) activeEls.add(entry.el);
+    for (const entry of this.activePointers.values()) activeEls.add(entry.el);
+    const holdBtns = this.touchRootEl.querySelectorAll<HTMLElement>('[data-touch-hold]');
+    holdBtns.forEach((btn) => {
+      btn.classList.toggle('is-pressed', activeEls.has(btn));
+    });
+  }
+
+  private triggerHoldInitialPress(action: TouchHoldAction): void {
+    if (this.callbacks.isModalOpen()) return;
+    if (action === 'primary_action' && this.callbacks.isOnFoot()) {
+      this.callbacks.onFireWeapon();
+    } else if (action === 'airdown') {
+      this.callbacks.onAirPressureDelta(-2.5);
+    } else if (action === 'airup') {
+      this.callbacks.onAirPressureDelta(2.5);
+    }
+  }
+
+  private triggerTapAction(action: TouchTapAction): void {
+    if (action === 'garage') {
+      this.callbacks.onToggleGarage();
+      return;
+    }
+    if (action === 'multiplayer') {
+      this.callbacks.onOpenMultiplayer();
+      return;
+    }
+    if (this.callbacks.isModalOpen()) return;
+
+    switch (action) {
+      case 'onfoot':
+        this.callbacks.onToggleOnFoot();
+        break;
+      case 'scope':
+        if (this.callbacks.isOnFoot()) {
+          this.callbacks.onToggleScope();
+        }
+        break;
+      case 'weapon_1':
+        if (this.callbacks.isOnFoot()) this.callbacks.onSelectWeapon('shotgun');
+        break;
+      case 'weapon_2':
+        if (this.callbacks.isOnFoot()) this.callbacks.onSelectWeapon('air_rifle');
+        break;
+      case 'weapon_3':
+        if (this.callbacks.isOnFoot()) this.callbacks.onSelectWeapon('pistol');
+        break;
+      case 'tow':
+        this.callbacks.onToggleTow();
+        break;
+      case 'difflock':
+        if (!this.callbacks.isOnFoot()) this.callbacks.onToggleDiffLock();
+        break;
+      case 'hunting_interact':
+        if (this.callbacks.isOnFoot()) {
+          if (!this.callbacks.onInteractKiosk()) {
+            this.callbacks.onHuntingInteract();
+          }
+        } else {
+          this.callbacks.onInteractKiosk();
+        }
+        break;
+    }
+  }
+
+  private readonly handleTouchStart = (e: TouchEvent): void => {
+    let handled = false;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const touch = e.changedTouches[i];
+      const target = document.elementFromPoint(touch.clientX, touch.clientY) as HTMLElement | null;
+      const holdBtn = target?.closest<HTMLElement>('[data-touch-hold]');
+      if (holdBtn) {
+        const action = holdBtn.dataset.touchHold as TouchHoldAction;
+        this.activeTouches.set(touch.identifier, { action, el: holdBtn });
+        this.triggerHoldInitialPress(action);
+        handled = true;
+        continue;
+      }
+      const tapBtn = target?.closest<HTMLElement>('[data-touch-tap]');
+      if (tapBtn) {
+        const action = tapBtn.dataset.touchTap as TouchTapAction;
+        tapBtn.classList.add('is-pressed');
+        window.setTimeout(() => tapBtn.classList.remove('is-pressed'), 130);
+        this.triggerTapAction(action);
+        handled = true;
+      }
+    }
+    if (handled) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.syncPressedClasses();
+    }
+  };
+
+  private readonly handleTouchMove = (e: TouchEvent): void => {
+    let handled = false;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const touch = e.changedTouches[i];
+      if (!this.activeTouches.has(touch.identifier)) continue;
+      handled = true;
+      const under = document.elementFromPoint(touch.clientX, touch.clientY) as HTMLElement | null;
+      const holdBtn = under?.closest<HTMLElement>('[data-touch-hold]');
+      if (holdBtn) {
+        const nextAction = holdBtn.dataset.touchHold as TouchHoldAction;
+        const prev = this.activeTouches.get(touch.identifier);
+        // Allow smooth thumb sliding across D-pad directional buttons
+        if (
+          prev &&
+          prev.action !== nextAction &&
+          (nextAction === 'forward' ||
+            nextAction === 'backward' ||
+            nextAction === 'left' ||
+            nextAction === 'right')
+        ) {
+          this.activeTouches.set(touch.identifier, { action: nextAction, el: holdBtn });
+        }
+      }
+    }
+    if (handled) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.syncPressedClasses();
+    }
+  };
+
+  private readonly handleTouchEnd = (e: TouchEvent): void => {
+    let handled = false;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const id = e.changedTouches[i].identifier;
+      if (this.activeTouches.delete(id)) {
+        handled = true;
+      }
+    }
+    if (handled) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.syncPressedClasses();
+    }
+  };
+
+  private readonly handlePointerDown = (e: PointerEvent): void => {
+    // Touch events are handled with full multi-touch fidelity by handleTouchStart above
+    if (e.pointerType === 'touch') return;
+    const target = e.target as HTMLElement | null;
+    const holdBtn = target?.closest<HTMLElement>('[data-touch-hold]');
+    if (holdBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const action = holdBtn.dataset.touchHold as TouchHoldAction;
+      this.activePointers.set(e.pointerId, { action, el: holdBtn });
+      this.triggerHoldInitialPress(action);
+      this.syncPressedClasses();
+      return;
+    }
+    const tapBtn = target?.closest<HTMLElement>('[data-touch-tap]');
+    if (tapBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const action = tapBtn.dataset.touchTap as TouchTapAction;
+      tapBtn.classList.add('is-pressed');
+      window.setTimeout(() => tapBtn.classList.remove('is-pressed'), 130);
+      this.triggerTapAction(action);
+    }
+  };
+
+  private readonly handlePointerUp = (e: PointerEvent): void => {
+    if (this.activePointers.delete(e.pointerId)) {
+      this.syncPressedClasses();
+    }
+  };
 
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     const code = e.code;
@@ -144,16 +369,30 @@ export class InputController {
 
   private readonly handleBlur = (): void => {
     this.keys.clear();
+    this.activeTouches.clear();
+    this.activePointers.clear();
+    this.syncPressedClasses();
   };
 
   /**
-   * Call once per frame to support smooth continuous air-down/air-up when holding Q/E
+   * Call once per frame to support smooth continuous air-down/air-up when holding Q/E or touch pills
    * (in-vehicle: Q air down / E inflate; on-foot near own tires: E air down / Q inflate).
    */
   public updateContinuous(dt: number): void {
     if (this.callbacks.isModalOpen()) return;
 
     const rate = 11.0; // PSI per second while held
+    const touchDown = this.hasTouchHold('airdown');
+    const touchUp = this.hasTouchHold('airup');
+    if (touchDown && !touchUp) {
+      this.callbacks.onAirPressureDelta(-rate * dt);
+      return;
+    }
+    if (touchUp && !touchDown) {
+      this.callbacks.onAirPressureDelta(rate * dt);
+      return;
+    }
+
     if (!this.callbacks.isOnFoot()) {
       if (this.keys.has('KeyQ') && !this.keys.has('KeyE')) {
         this.callbacks.onAirPressureDelta(-rate * dt);
@@ -173,14 +412,14 @@ export class InputController {
   }
 
   public isInteractHeld(): boolean {
-    return this.keys.has('KeyE');
+    return this.keys.has('KeyE') || this.hasTouchHold('airup');
   }
 
   public getOnFootInput(): OnFootInput {
-    const fwd = this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0;
-    const back = this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0;
-    const left = this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0;
-    const right = this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0;
+    const fwd = this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.hasTouchHold('forward') ? 1 : 0;
+    const back = this.keys.has('KeyS') || this.keys.has('ArrowDown') || this.hasTouchHold('backward') ? 1 : 0;
+    const left = this.keys.has('KeyA') || this.keys.has('ArrowLeft') || this.hasTouchHold('left') ? 1 : 0;
+    const right = this.keys.has('KeyD') || this.keys.has('ArrowRight') || this.hasTouchHold('right') ? 1 : 0;
     return {
       moveZ: fwd - back,
       moveX: right - left, // +1 right (D/ArrowRight), -1 left (A/ArrowLeft)
@@ -188,11 +427,15 @@ export class InputController {
   }
 
   public getVehicleInput(): VehicleInput {
-    const throttle = this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0;
-    const reverse = this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0;
-    const left = this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0;
-    const right = this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0;
-    const brake = this.keys.has('Space');
+    const throttle =
+      this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.hasTouchHold('forward') ? 1 : 0;
+    const reverse =
+      this.keys.has('KeyS') || this.keys.has('ArrowDown') || this.hasTouchHold('backward') ? 1 : 0;
+    const left =
+      this.keys.has('KeyA') || this.keys.has('ArrowLeft') || this.hasTouchHold('left') ? 1 : 0;
+    const right =
+      this.keys.has('KeyD') || this.keys.has('ArrowRight') || this.hasTouchHold('right') ? 1 : 0;
+    const brake = this.keys.has('Space') || this.hasTouchHold('primary_action');
     const digging = throttle > 0 && reverse > 0;
 
     return {
@@ -208,5 +451,14 @@ export class InputController {
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleBlur);
+    if (this.touchRootEl) {
+      this.touchRootEl.removeEventListener('touchstart', this.handleTouchStart);
+      this.touchRootEl.removeEventListener('touchmove', this.handleTouchMove);
+      this.touchRootEl.removeEventListener('touchend', this.handleTouchEnd);
+      this.touchRootEl.removeEventListener('touchcancel', this.handleTouchEnd);
+      this.touchRootEl.removeEventListener('pointerdown', this.handlePointerDown);
+      window.removeEventListener('pointerup', this.handlePointerUp);
+      window.removeEventListener('pointercancel', this.handlePointerUp);
+    }
   }
 }

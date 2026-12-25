@@ -101,6 +101,14 @@ export class HudController {
   private readonly rideOfferBannerEl: HTMLElement;
   private readonly rideOfferBtnEl: HTMLButtonElement;
   private readonly rideOfferTextEl: HTMLElement;
+  // Mobile touch deck synced elements
+  private readonly touchPrimaryBtnEl: HTMLButtonElement | null;
+  private readonly touchOnFootBtnEl: HTMLButtonElement | null;
+  private readonly touchScopeBtnEl: HTMLButtonElement | null;
+  private readonly touchDiffBtnEl: HTMLButtonElement | null;
+  private readonly touchMpBtnEl: HTMLButtonElement | null;
+  private readonly touchWeaponsRowEl: HTMLElement | null;
+  private readonly touchWpnBtns: Record<WeaponId, HTMLButtonElement | null>;
 
   private readonly onAirDownClick: () => void;
   private readonly onAirUpClick: () => void;
@@ -178,6 +186,17 @@ export class HudController {
     this.rideOfferBannerEl = document.getElementById('ride-offer-banner')!;
     this.rideOfferBtnEl = document.getElementById('btn-ride-offer') as HTMLButtonElement;
     this.rideOfferTextEl = document.getElementById('ride-offer-text')!;
+    this.touchPrimaryBtnEl = document.getElementById('touch-btn-primary') as HTMLButtonElement | null;
+    this.touchOnFootBtnEl = document.getElementById('touch-btn-onfoot') as HTMLButtonElement | null;
+    this.touchScopeBtnEl = document.getElementById('touch-btn-scope') as HTMLButtonElement | null;
+    this.touchDiffBtnEl = document.getElementById('touch-btn-diff') as HTMLButtonElement | null;
+    this.touchMpBtnEl = document.getElementById('touch-btn-mp') as HTMLButtonElement | null;
+    this.touchWeaponsRowEl = document.getElementById('touch-weapons-row');
+    this.touchWpnBtns = {
+      shotgun: document.getElementById('touch-wpn-1') as HTMLButtonElement | null,
+      air_rifle: document.getElementById('touch-wpn-2') as HTMLButtonElement | null,
+      pistol: document.getElementById('touch-wpn-3') as HTMLButtonElement | null,
+    };
 
     this.mpBtnEl?.addEventListener('click', () => {
       actions.onOpenMultiplayer();
@@ -538,6 +557,36 @@ export class HudController {
       } else if (offer && this.rideOfferTextEl) {
         this.rideOfferTextEl.textContent = `اركب مع ${offer.driverName} (${offer.vehicleNameAr})`;
       }
+    }
+
+    // Sync dedicated mobile touch deck labels & active states
+    if (this.touchPrimaryBtnEl) {
+      this.touchPrimaryBtnEl.textContent = isOnFoot ? 'إطلاق' : 'فرامل';
+    }
+    if (this.touchOnFootBtnEl) {
+      this.touchOnFootBtnEl.textContent = isOnFoot ? 'ركوب' : 'نزول';
+      this.touchOnFootBtnEl.classList.toggle('is-active', isOnFoot);
+    }
+    if (this.touchScopeBtnEl) {
+      this.touchScopeBtnEl.classList.toggle('hidden', !isOnFoot);
+      this.touchScopeBtnEl.classList.toggle('is-active', Boolean(weapon?.scoped));
+    }
+    if (this.touchWeaponsRowEl) {
+      this.touchWeaponsRowEl.classList.toggle('hidden', !isOnFoot);
+    }
+    if (weapon) {
+      this.touchWpnBtns.shotgun?.classList.toggle('active', weapon.activeWeapon === 'shotgun');
+      this.touchWpnBtns.air_rifle?.classList.toggle('active', weapon.activeWeapon === 'air_rifle');
+      this.touchWpnBtns.pistol?.classList.toggle('active', weapon.activeWeapon === 'pistol');
+    }
+    if (this.touchDiffBtnEl) {
+      this.touchDiffBtnEl.classList.toggle('is-active', Boolean(config.diffLockAllowed && state.diffLock));
+    }
+    if (this.touchMpBtnEl && multiplayer) {
+      this.touchMpBtnEl.classList.toggle('is-online', multiplayer.connected);
+      this.touchMpBtnEl.textContent = multiplayer.connected
+        ? `أونلاين ${multiplayer.players.length}/4`
+        : 'أونلاين';
     }
   }
 

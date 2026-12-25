@@ -1,4 +1,20 @@
-import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js';
+import { getApps, initializeApp, type FirebaseApp, type FirebaseOptions } from 'firebase/app';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  getFirestore,
+  onSnapshot,
+  runTransaction,
+  setDoc,
+  updateDoc,
+  type DocumentData,
+  type DocumentReference,
+  type Firestore,
+  type Unsubscribe,
+} from 'firebase/firestore';
 import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { loadCachedGltf } from '../lib/glbCache.ts';
@@ -33,10 +49,60 @@ import { createOffroadRig, type OffroadRigVisual } from '../scene/offroadRig.ts'
 import type { OnFootState } from '../scene/playerOnFoot.ts';
 
 export const MAX_ROOM_PLAYERS = 4;
-const BROADCAST_INTERVAL_S = 1 / 18; // ~18 Hz throttled state broadcast
+/** Quota-friendly write throttle: ~4 Hz while moving, 4s heartbeat when stationary */
+const ACTIVE_WRITE_INTERVAL_S = 0.25;
+const IDLE_HEARTBEAT_INTERVAL_S = 4.0;
+const HEARTBEAT_STALE_MS = 20_000;
 const RIDE_PROMPT_RANGE_M = 5.6;
 const PLAYER_MODEL_URL = '/models/player.glb';
 const NAME_STORAGE_KEY = 'desert-offroad-web:player-name:v1';
+
+/**
+ * Default Firebase project configuration for "كاشت" (`kasht-game`), overridden cleanly
+ * whenever VITE_FIREBASE_* environment variables are provided.
+ */
+const DEFAULT_FIREBASE_CONFIG: FirebaseOptions = {
+  apiKey: 'AIzaSyDeQnJOBg_mL625iCk0Z7esadvP5WQmyGE',
+  authDomain: 'kasht-game.firebaseapp.com',
+  projectId: 'kasht-game',
+  storageBucket: 'kasht-game.firebasestorage.app',
+  messagingSenderId: '129157638393',
+  appId: '1:129157638393:web:16db91aea692bb83851a28',
+  measurementId: 'G-MF10HFKNF4',
+};
+
+export function resolveFirebaseConfig(): FirebaseOptions {
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+  return {
+    apiKey: env.VITE_FIREBASE_API_KEY?.trim() || DEFAULT_FIREBASE_CONFIG.apiKey,
+    authDomain: env.VITE_FIREBASE_AUTH_DOMAIN?.trim() || DEFAULT_FIREBASE_CONFIG.authDomain,
+    projectId: env.VITE_FIREBASE_PROJECT_ID?.trim() || DEFAULT_FIREBASE_CONFIG.projectId,
+    storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET?.trim() || DEFAULT_FIREBASE_CONFIG.storageBucket,
+    messagingSenderId:
+      env.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim() || DEFAULT_FIREBASE_CONFIG.messagingSenderId,
+    appId: env.VITE_FIREBASE_APP_ID?.trim() || DEFAULT_FIREBASE_CONFIG.appId,
+    measurementId:
+      env.VITE_FIREBASE_MEASUREMENT_ID?.trim() || DEFAULT_FIREBASE_CONFIG.measurementId,
+  };
+}
+
+let cachedFirebaseApp: FirebaseApp | null = null;
+let cachedFirestore: Firestore | null = null;
+
+function getOrInitFirestore(): Firestore | null {
+  if (cachedFirestore) return cachedFirestore;
+  try {
+    const cfg = resolveFirebaseConfig();
+    if (!cfg.apiKey || !cfg.projectId) return null;
+    const existing = getApps();
+    cachedFirebaseApp = existing.length > 0 ? existing[0] : initializeApp(cfg);
+    cachedFirestore = getFirestore(cachedFirebaseApp);
+    return cachedFirestore;
+  } catch (err) {
+    console.warn('[desert-offroad] Cloud Firestore init failed; running in solo/offline mode:', err);
+    return null;
+  }
+}
 
 export type PlayerMode = 'foot' | 'driver' | 'passenger';
 
@@ -50,6 +116,7 @@ export interface RemoteCustomization {
 export interface MultiplayerPlayerState {
   id: string;
   name: string;
+  joinedAt: number;
   mode: PlayerMode;
   vehicleId: VehicleId;
   /** 0 = driver, 1..3 = passenger seats */
@@ -64,7 +131,16 @@ export interface MultiplayerPlayerState {
   customization: RemoteCustomization;
   vehiclePos: [number, number, number];
   vehicleRot: [number, number, number];
-  ts: number;
+  lastSeen: number;
+}
+
+interface RoomDocumentData {
+  hostId: string;
+  wallet: number;
+  lastWalletDelta?: number;
+  lastWalletActorId?: string;
+  lastWalletActorName?: string;
+  updatedAt: number;
 }
 
 export interface RoomMemberInfo {
@@ -86,7 +162,7 @@ export interface NearbyRideOffer {
 }
 
 export interface MultiplayerHudState {
-  supabaseConfigured: boolean;
+  backendConfigured: boolean;
   connected: boolean;
   connecting: boolean;
   roomCode: string | null;
@@ -101,24 +177,6 @@ export interface MultiplayerHudState {
   toastMessage: string | null;
 }
 
-interface PresencePayload {
-  id: string;
-  name: string;
-  isHost: boolean;
-  joinedAt: number;
-  mode: PlayerMode;
-  vehicleId: VehicleId;
-  seatIndex: number;
-}
-
-interface WalletEventPayload {
-  type: 'wallet_sync' | 'wallet_delta';
-  balanceSar: number;
-  delta?: number;
-  actorId: string;
-  actorName: string;
-}
-
 interface RemotePeerRuntime {
   id: string;
   name: string;
@@ -130,6 +188,7 @@ interface RemotePeerRuntime {
   playerYaw: number;
   vehiclePos: THREE.Vector3;
   vehicleRot: THREE.Euler;
+  vehicleVel: THREE.Vector3;
   vehicleSteer: number;
   wheelSpin: number;
   // 3D visuals
@@ -286,25 +345,50 @@ function makeSyntheticVehicleState(
   };
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, errMsg: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(errMsg)), ms);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
- * Online Co-op Multiplayer manager for "كاشت" (Max 4 players per room):
- * - Uses Supabase Realtime Presence + Broadcast when VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY are set
- * - Clean offline/solo fallback so single-player always runs immediately without errors
- * - Supports riding together (1 driver + up to 3 passengers) OR driving separate vehicles
- * - Synchronizes a shared room wallet across rescues, "بيع الصيد" sales, and purchases
+ * Online Co-op Multiplayer manager for "كاشت" (Max 4 players per room) backed by
+ * Firebase Cloud Firestore (`firebase/firestore`):
+ * - Room doc: `rooms/{roomCode}` -> `{ hostId, wallet, updatedAt }`
+ * - Players subcollection: `rooms/{roomCode}/players/{playerId}`
+ * - Live `onSnapshot` listeners + quota-friendly throttled writes (~4 Hz moving / 4s idle heartbeat)
+ * - Automatic `beforeunload`/`pagehide` removal + 20s stale-heartbeat pruning
+ * - Hard 4-player cap with simultaneous-join tie-breaker and Host re-election
+ * - Atomic `runTransaction` shared room wallet across rescues, "بيع الصيد" sales, and purchases
+ * - Shared vehicle riding (1 driver + seats 1..3) + separate customized GLB rigs + solo fallback
  */
 export class MultiplayerManager {
   private readonly scene: THREE.Scene;
   private readonly progress: PlayerProgress;
-  private readonly supabase: SupabaseClient | null;
-  private readonly supabaseConfigured: boolean;
+  private readonly db: Firestore | null;
+  private readonly backendConfigured: boolean;
 
   private readonly localPlayerId: string;
   private localPlayerName: string;
   private localJoinedAt = Date.now();
 
-  private channel: RealtimeChannel | null = null;
   private roomCode: string | null = null;
+  private roomHostId: string | null = null;
+  private roomDocRef: DocumentReference<DocumentData> | null = null;
+  private localPlayerDocRef: DocumentReference<DocumentData> | null = null;
+  private unsubRoom: Unsubscribe | null = null;
+  private unsubPlayers: Unsubscribe | null = null;
+
   private isHost = false;
   private connected = false;
   private connecting = false;
@@ -318,9 +402,17 @@ export class MultiplayerManager {
   // Shared room wallet sync
   private sharedWalletSar: number | null = null;
   private lastObservedCashSar: number;
+  private lastAppliedRoomUpdatedAt = 0;
+
+  // Quota-friendly write throttle state
+  private writeAccum = 0;
+  private timeSinceLastWrite = 0;
+  private lastSentSig = '';
+  private lastSentPos = new THREE.Vector3();
+  private lastSentYaw = 0;
+  private writeInFlight = false;
 
   private readonly peers = new Map<string, RemotePeerRuntime>();
-  private broadcastAccum = 0;
   private toastMessage: string | null = null;
   private toastTimer = 0;
   private onStateChanged: (() => void) | null = null;
@@ -328,6 +420,12 @@ export class MultiplayerManager {
   private readonly tmpSeatWorld = new THREE.Vector3();
   private readonly tmpSeatQuat = new THREE.Quaternion();
   private readonly tmpSeatEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+  private readonly handleUnloadCleanup = (): void => {
+    if (this.localPlayerDocRef) {
+      void deleteDoc(this.localPlayerDocRef).catch(() => {});
+    }
+  };
 
   constructor(scene: THREE.Scene, progress: PlayerProgress) {
     this.scene = scene;
@@ -339,17 +437,12 @@ export class MultiplayerManager {
         ? crypto.randomUUID()
         : `p_${Math.random().toString(36).slice(2, 10)}`;
 
-    const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
-    const url = env.VITE_SUPABASE_URL?.trim();
-    const anonKey = env.VITE_SUPABASE_ANON_KEY?.trim();
-    this.supabaseConfigured = Boolean(url && anonKey);
+    this.db = getOrInitFirestore();
+    this.backendConfigured = this.db !== null;
 
-    if (this.supabaseConfigured && url && anonKey) {
-      this.supabase = createClient(url, anonKey, {
-        realtime: { params: { eventsPerSecond: 20 } },
-      });
-    } else {
-      this.supabase = null;
+    if (typeof window !== 'undefined') {
+      window.addEventListener('beforeunload', this.handleUnloadCleanup);
+      window.addEventListener('pagehide', this.handleUnloadCleanup);
     }
   }
 
@@ -357,8 +450,8 @@ export class MultiplayerManager {
     this.onStateChanged = cb;
   }
 
-  public isSupabaseConfigured(): boolean {
-    return this.supabaseConfigured;
+  public isBackendConfigured(): boolean {
+    return this.backendConfigured;
   }
 
   public getPlayerName(): string {
@@ -400,10 +493,9 @@ export class MultiplayerManager {
       return { ok: false, errorAr: 'أدخل كود الغرفة أولاً (مثال: KSH-482)' };
     }
 
-    if (!this.supabase || !this.supabaseConfigured) {
-      const msg =
-        'الأونلاين غير مُعد حالياً (أضف VITE_SUPABASE_URL و VITE_SUPABASE_ANON_KEY للاتصال — تستمر اللعبة فردياً بشكل طبيعي)';
-      this.showToast(msg, 4.5);
+    if (!this.db || !this.backendConfigured) {
+      const msg = 'تعذّر تهيئة Firestore — تستمر اللعبة في الوضع الفردي بشكل طبيعي';
+      this.showToast(msg, 4.2);
       return { ok: false, errorAr: msg };
     }
 
@@ -411,111 +503,184 @@ export class MultiplayerManager {
 
     this.connecting = true;
     this.roomCode = code;
-    this.isHost = asHost;
     this.localJoinedAt = Date.now();
-    this.sharedWalletSar = this.progress.cashSar;
-    this.lastObservedCashSar = this.progress.cashSar;
+    this.lastAppliedRoomUpdatedAt = 0;
+    this.lastSentSig = '';
+    this.writeAccum = 0;
+    this.timeSinceLastWrite = 0;
     this.onStateChanged?.();
 
-    const channelName = `kasht:room:${code}`;
-    const channel = this.supabase.channel(channelName, {
-      config: {
-        presence: { key: this.localPlayerId },
-        broadcast: { self: false },
-      },
-    });
-    this.channel = channel;
+    const rDocRef = doc(this.db, 'rooms', code);
+    const pColRef = collection(this.db, 'rooms', code, 'players');
+    const myPlayerRef = doc(this.db, 'rooms', code, 'players', this.localPlayerId);
 
-    return new Promise<{ ok: boolean; errorAr?: string }>((resolve) => {
-      let settled = false;
-      const finish = (result: { ok: boolean; errorAr?: string }): void => {
-        if (settled) return;
-        settled = true;
-        this.connecting = false;
-        this.onStateChanged?.();
-        resolve(result);
+    try {
+      // 1. Check current active players & prune stale ghosts (> 20s) before joining (hard 4-player cap)
+      const [roomSnap, playersSnap] = await withTimeout(
+        Promise.all([getDoc(rDocRef), getDocs(pColRef)]),
+        7500,
+        'انتهت مهلة الاتصال بـ Cloud Firestore',
+      );
+
+      const now = Date.now();
+      const activeOthers: MultiplayerPlayerState[] = [];
+      const staleRefs: DocumentReference<DocumentData>[] = [];
+
+      playersSnap.forEach((docSnap) => {
+        const pid = docSnap.id;
+        if (pid === this.localPlayerId) return;
+        const pdata = docSnap.data() as Partial<MultiplayerPlayerState>;
+        const lastSeen = typeof pdata.lastSeen === 'number' ? pdata.lastSeen : 0;
+        if (now - lastSeen > HEARTBEAT_STALE_MS) {
+          staleRefs.push(docSnap.ref);
+        } else {
+          activeOthers.push({ ...(pdata as MultiplayerPlayerState), id: pid });
+        }
+      });
+
+      for (const staleRef of staleRefs) {
+        void deleteDoc(staleRef).catch(() => {});
+      }
+
+      if (activeOthers.length >= MAX_ROOM_PLAYERS) {
+        const fullMsg = 'الغرفة ممتلئة (الحد الأقصى 4 لاعبين)';
+        await this.leaveRoom(false);
+        this.showToast(fullMsg, 4.5);
+        return { ok: false, errorAr: fullMsg };
+      }
+
+      // 2. Initialize or join room document (`rooms/{roomCode}`: hostId, wallet, updatedAt)
+      const existingRoom = roomSnap.exists() ? (roomSnap.data() as Partial<RoomDocumentData>) : null;
+      const existingHostActive =
+        existingRoom?.hostId && activeOthers.some((p) => p.id === existingRoom.hostId);
+
+      if (existingRoom && existingHostActive) {
+        this.roomHostId = existingRoom.hostId!;
+        this.isHost = false;
+        const syncedWallet =
+          typeof existingRoom.wallet === 'number' && Number.isFinite(existingRoom.wallet)
+            ? Math.max(0, Math.round(existingRoom.wallet))
+            : this.progress.cashSar;
+        this.sharedWalletSar = syncedWallet;
+        this.progress.cashSar = syncedWallet;
+        this.lastObservedCashSar = syncedWallet;
+        this.lastAppliedRoomUpdatedAt =
+          typeof existingRoom.updatedAt === 'number' ? existingRoom.updatedAt : now;
+        savePlayerProgress(this.progress);
+      } else {
+        // Fresh room or previous host departed -> claim host cleanly
+        this.roomHostId = this.localPlayerId;
+        this.isHost = asHost || !existingHostActive;
+        const initWallet =
+          existingRoom && typeof existingRoom.wallet === 'number' && Number.isFinite(existingRoom.wallet)
+            ? Math.max(0, Math.round(existingRoom.wallet))
+            : Math.max(0, Math.round(this.progress.cashSar));
+        this.sharedWalletSar = initWallet;
+        this.progress.cashSar = initWallet;
+        this.lastObservedCashSar = initWallet;
+        this.lastAppliedRoomUpdatedAt = now;
+        savePlayerProgress(this.progress);
+
+        await setDoc(
+          rDocRef,
+          {
+            hostId: this.roomHostId,
+            wallet: initWallet,
+            lastWalletDelta: 0,
+            lastWalletActorId: this.localPlayerId,
+            lastWalletActorName: this.localPlayerName,
+            updatedAt: now,
+          } satisfies RoomDocumentData,
+          { merge: true },
+        );
+      }
+
+      // 3. Write initial player document under `rooms/{roomCode}/players/{playerId}`
+      const vid = this.progress.activeVehicleId;
+      const initialPlayerDoc: MultiplayerPlayerState = {
+        id: this.localPlayerId,
+        name: this.localPlayerName,
+        joinedAt: this.localJoinedAt,
+        mode: 'driver',
+        vehicleId: vid,
+        seatIndex: 0,
+        ridingWithId: null,
+        pos: [0, 1.5, 0],
+        rot: [0, 0, 0],
+        vel: [0, 0, 0],
+        steer: 0,
+        weaponId: this.progress.hunting.weapons.activeWeapon,
+        isScoped: false,
+        customization: {
+          paintId: getVehiclePaintId(this.progress, vid),
+          interiorId: getVehicleInteriorId(this.progress, vid),
+          rimId: getVehicleRimId(this.progress, vid),
+          plate: getVehiclePlateConfig(this.progress, vid),
+        },
+        vehiclePos: [0, 1.5, 0],
+        vehicleRot: [0, 0, 0],
+        lastSeen: now,
       };
+      await setDoc(myPlayerRef, initialPlayerDoc);
 
-      channel.on('presence', { event: 'sync' }, () => {
-        this.handlePresenceSync();
-      });
+      // 4. Attach real-time Firestore `onSnapshot` listeners for room wallet & players subcollection
+      this.roomDocRef = rDocRef;
+      this.localPlayerDocRef = myPlayerRef;
 
-      channel.on('presence', { event: 'join' }, ({ key }) => {
-        if (key && key !== this.localPlayerId && this.isHost && this.sharedWalletSar !== null) {
-          this.sendWalletEvent({
-            type: 'wallet_sync',
-            balanceSar: this.sharedWalletSar,
-            actorId: this.localPlayerId,
-            actorName: this.localPlayerName,
+      this.unsubRoom = onSnapshot(
+        rDocRef,
+        (docSnap) => {
+          if (!docSnap.exists()) return;
+          this.handleRoomDocUpdate(docSnap.data() as Partial<RoomDocumentData>);
+        },
+        (err) => {
+          console.warn('[desert-offroad] Firestore room snapshot error:', err);
+        },
+      );
+
+      this.unsubPlayers = onSnapshot(
+        pColRef,
+        (querySnap) => {
+          const list: MultiplayerPlayerState[] = [];
+          const staleToPrune: DocumentReference<DocumentData>[] = [];
+          const checkNow = Date.now();
+          querySnap.forEach((d) => {
+            const data = d.data() as Partial<MultiplayerPlayerState>;
+            const lastSeen = typeof data.lastSeen === 'number' ? data.lastSeen : 0;
+            if (d.id !== this.localPlayerId && checkNow - lastSeen > HEARTBEAT_STALE_MS) {
+              staleToPrune.push(d.ref);
+              return;
+            }
+            list.push({ ...(data as MultiplayerPlayerState), id: d.id });
           });
-        }
-      });
-
-      channel.on('presence', { event: 'leave' }, ({ key }) => {
-        if (key && key !== this.localPlayerId) {
-          this.removePeer(key);
-        }
-      });
-
-      channel.on('broadcast', { event: 'player_state' }, ({ payload }) => {
-        if (!payload || typeof payload !== 'object') return;
-        this.handleRemoteState(payload as MultiplayerPlayerState);
-      });
-
-      channel.on('broadcast', { event: 'wallet_event' }, ({ payload }) => {
-        if (!payload || typeof payload !== 'object') return;
-        this.handleWalletEvent(payload as WalletEventPayload);
-      });
-
-      channel.subscribe(async (status) => {
-        if (status === 'SUBSCRIBED') {
-          // Enforce hard 4-player cap BEFORE tracking presence
-          const stateMap = channel.presenceState<PresencePayload>();
-          const existingOtherIds = Object.keys(stateMap).filter((k) => k !== this.localPlayerId);
-          if (existingOtherIds.length >= MAX_ROOM_PLAYERS) {
-            const fullMsg = 'الغرفة ممتلئة (الحد الأقصى 4 لاعبين)';
-            await this.leaveRoom(false);
-            this.showToast(fullMsg, 4.5);
-            finish({ ok: false, errorAr: fullMsg });
-            return;
+          for (const staleRef of staleToPrune) {
+            void deleteDoc(staleRef).catch(() => {});
           }
+          this.handlePlayersListUpdate(list);
+        },
+        (err) => {
+          console.warn('[desert-offroad] Firestore players snapshot error:', err);
+        },
+      );
 
-          // If joining an existing room that already has a host, keep host flag false
-          const anyExistingHost = existingOtherIds.some((k) =>
-            (stateMap[k] ?? []).some((entry) => entry.isHost),
-          );
-          if (anyExistingHost) {
-            this.isHost = false;
-          } else if (existingOtherIds.length === 0) {
-            this.isHost = true;
-          }
-
-          await channel.track({
-            id: this.localPlayerId,
-            name: this.localPlayerName,
-            isHost: this.isHost,
-            joinedAt: this.localJoinedAt,
-            mode: 'driver',
-            vehicleId: this.progress.activeVehicleId,
-            seatIndex: 0,
-          } satisfies PresencePayload);
-
-          this.connected = true;
-          this.showToast(
-            this.isHost
-              ? `تم إنشاء الغرفة ${code} (تم نسخ الكود)`
-              : `تم الانضمام إلى الغرفة ${code}`,
-            3.6,
-          );
-          finish({ ok: true });
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          const errMsg = 'تعذّر الاتصال بغرفة الأونلاين — تحقق من الإنترنت أو إعدادات Supabase';
-          await this.leaveRoom(false);
-          this.showToast(errMsg, 4.2);
-          finish({ ok: false, errorAr: errMsg });
-        }
-      });
-    });
+      this.connected = true;
+      this.connecting = false;
+      this.showToast(
+        this.isHost
+          ? `تم إنشاء الغرفة ${code} (تم نسخ الكود)`
+          : `تم الانضمام إلى الغرفة ${code}`,
+        3.8,
+      );
+      this.onStateChanged?.();
+      return { ok: true };
+    } catch (err) {
+      console.warn('[desert-offroad] Cloud Firestore joinRoom failed:', err);
+      const errMsg =
+        'تعذّر الاتصال بغرفة Firestore — تحقق من الإنترنت أو قواعد Firestore (تستمر اللعبة فردياً)';
+      await this.leaveRoom(false);
+      this.showToast(errMsg, 4.5);
+      return { ok: false, errorAr: errMsg };
+    }
   }
 
   public async leaveRoom(notify = true): Promise<void> {
@@ -525,27 +690,34 @@ export class MultiplayerManager {
     this.connected = false;
     this.connecting = false;
     this.isHost = false;
+    this.roomHostId = null;
     const prevCode = this.roomCode;
     this.roomCode = null;
     this.sharedWalletSar = null;
 
-    for (const id of Array.from(this.peers.keys())) {
-      this.removePeer(id);
+    if (this.unsubRoom) {
+      this.unsubRoom();
+      this.unsubRoom = null;
+    }
+    if (this.unsubPlayers) {
+      this.unsubPlayers();
+      this.unsubPlayers = null;
     }
 
-    if (this.channel && this.supabase) {
-      const ch = this.channel;
-      this.channel = null;
+    if (this.localPlayerDocRef) {
+      const myRef = this.localPlayerDocRef;
+      this.localPlayerDocRef = null;
       try {
-        await ch.untrack();
+        await deleteDoc(myRef);
       } catch {
-        // Ignore untrack error
+        // Ignore delete errors on offline leave
       }
-      try {
-        await this.supabase.removeChannel(ch);
-      } catch {
-        // Ignore removeChannel error
-      }
+    }
+
+    this.roomDocRef = null;
+
+    for (const id of Array.from(this.peers.keys())) {
+      this.removePeer(id);
     }
 
     if (notify && prevCode) {
@@ -554,20 +726,53 @@ export class MultiplayerManager {
     this.onStateChanged?.();
   }
 
-  private handlePresenceSync(): void {
-    if (!this.channel) return;
-    const stateMap = this.channel.presenceState<PresencePayload>();
-    const allEntries: PresencePayload[] = [];
-    for (const [key, list] of Object.entries(stateMap)) {
-      if (Array.isArray(list) && list.length > 0) {
-        allEntries.push({ ...list[0], id: list[0].id || key });
+  private handleRoomDocUpdate(data: Partial<RoomDocumentData>): void {
+    if (!this.connected && !this.connecting) return;
+
+    if (typeof data.hostId === 'string' && data.hostId) {
+      this.roomHostId = data.hostId;
+      this.isHost = data.hostId === this.localPlayerId;
+      for (const peer of this.peers.values()) {
+        peer.isHost = peer.id === this.roomHostId;
       }
     }
 
+    const updatedAt = typeof data.updatedAt === 'number' ? data.updatedAt : 0;
+    if (
+      typeof data.wallet === 'number' &&
+      Number.isFinite(data.wallet) &&
+      updatedAt > this.lastAppliedRoomUpdatedAt
+    ) {
+      this.lastAppliedRoomUpdatedAt = updatedAt;
+      const nextBalance = Math.max(0, Math.round(data.wallet));
+      this.sharedWalletSar = nextBalance;
+      this.progress.cashSar = nextBalance;
+      this.lastObservedCashSar = nextBalance;
+      savePlayerProgress(this.progress);
+
+      if (
+        data.lastWalletActorId &&
+        data.lastWalletActorId !== this.localPlayerId &&
+        typeof data.lastWalletDelta === 'number' &&
+        data.lastWalletDelta > 0
+      ) {
+        this.showToast(
+          `+${data.lastWalletDelta} ريال للمحفظة المشتركة (${data.lastWalletActorName || 'لاعب'})`,
+          3.2,
+        );
+      }
+    }
+
+    this.onStateChanged?.();
+  }
+
+  private handlePlayersListUpdate(activeEntries: MultiplayerPlayerState[]): void {
+    if (!this.connected && !this.connecting) return;
+
     // Hard 4-player cap tie-breaker for simultaneous joins: reject 5th+ newest joiner
-    if (allEntries.length > MAX_ROOM_PLAYERS) {
-      allEntries.sort((a, b) => a.joinedAt - b.joinedAt || a.id.localeCompare(b.id));
-      const allowedIds = new Set(allEntries.slice(0, MAX_ROOM_PLAYERS).map((e) => e.id));
+    if (activeEntries.length > MAX_ROOM_PLAYERS) {
+      activeEntries.sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0) || a.id.localeCompare(b.id));
+      const allowedIds = new Set(activeEntries.slice(0, MAX_ROOM_PLAYERS).map((e) => e.id));
       if (!allowedIds.has(this.localPlayerId)) {
         void this.leaveRoom(false).then(() => {
           this.showToast('الغرفة ممتلئة (الحد الأقصى 4 لاعبين)', 4.5);
@@ -576,34 +781,25 @@ export class MultiplayerManager {
       }
     }
 
-    // Re-elect host if original host left
-    if (allEntries.length > 0 && !allEntries.some((e) => e.isHost)) {
-      allEntries.sort((a, b) => a.joinedAt - b.joinedAt || a.id.localeCompare(b.id));
-      if (allEntries[0].id === this.localPlayerId && !this.isHost) {
-        this.isHost = true;
-        void this.channel.track({
-          id: this.localPlayerId,
-          name: this.localPlayerName,
-          isHost: true,
-          joinedAt: this.localJoinedAt,
-          mode: this.ridingDriverId ? 'passenger' : 'driver',
-          vehicleId: this.progress.activeVehicleId,
-          seatIndex: this.ridingDriverId ? this.ridingSeatIndex : 0,
-        } satisfies PresencePayload);
+    // Re-elect Host automatically if previous host left the subcollection
+    if (activeEntries.length > 0 && (!this.roomHostId || !activeEntries.some((e) => e.id === this.roomHostId))) {
+      activeEntries.sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0) || a.id.localeCompare(b.id));
+      const newHostId = activeEntries[0].id;
+      this.roomHostId = newHostId;
+      this.isHost = newHostId === this.localPlayerId;
+      if (this.isHost && this.roomDocRef) {
+        void updateDoc(this.roomDocRef, {
+          hostId: this.localPlayerId,
+          updatedAt: Date.now(),
+        }).catch(() => {});
       }
     }
 
     const activePeerIds = new Set<string>();
-    for (const entry of allEntries) {
+    for (const entry of activeEntries) {
       if (entry.id === this.localPlayerId) continue;
       activePeerIds.add(entry.id);
-      const existing = this.peers.get(entry.id);
-      if (existing) {
-        existing.name = entry.name || existing.name;
-        existing.isHost = Boolean(entry.isHost);
-      } else {
-        this.createPeer(entry);
-      }
+      this.handleRemoteState(entry);
     }
 
     for (const id of Array.from(this.peers.keys())) {
@@ -615,7 +811,51 @@ export class MultiplayerManager {
     this.onStateChanged?.();
   }
 
-  private createPeer(entry: PresencePayload): RemotePeerRuntime {
+  private applySharedWalletDelta(delta: number): void {
+    if (!this.db || !this.roomDocRef || !this.connected || delta === 0) return;
+    const roomRef = this.roomDocRef;
+    const now = Date.now();
+    this.lastAppliedRoomUpdatedAt = now;
+    const actorId = this.localPlayerId;
+    const actorName = this.localPlayerName;
+    const fallbackBase = Math.max(0, Math.round(this.progress.cashSar - delta));
+
+    void runTransaction(this.db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      const curData = snap.exists() ? (snap.data() as Partial<RoomDocumentData>) : null;
+      const curWallet =
+        curData && typeof curData.wallet === 'number' && Number.isFinite(curData.wallet)
+          ? curData.wallet
+          : fallbackBase;
+      const nextWallet = Math.max(0, Math.round(curWallet + delta));
+      tx.set(
+        roomRef,
+        {
+          hostId: curData?.hostId || this.roomHostId || actorId,
+          wallet: nextWallet,
+          lastWalletDelta: delta,
+          lastWalletActorId: actorId,
+          lastWalletActorName: actorName,
+          updatedAt: now,
+        } satisfies RoomDocumentData,
+        { merge: true },
+      );
+      return nextWallet;
+    })
+      .then((committedWallet) => {
+        this.sharedWalletSar = committedWallet;
+        this.progress.cashSar = committedWallet;
+        this.lastObservedCashSar = committedWallet;
+        savePlayerProgress(this.progress);
+        this.onStateChanged?.();
+      })
+      .catch((err) => {
+        console.warn('[desert-offroad] Firestore shared wallet transaction failed:', err);
+      });
+  }
+
+  private createPeer(entry: MultiplayerPlayerState): RemotePeerRuntime {
+    const isPeerHost = entry.id === this.roomHostId;
     const playerRoot = new THREE.Group();
     playerRoot.name = `remote_player_${entry.id}`;
     const fallbackBody = buildRemotePlayerFallback();
@@ -623,7 +863,7 @@ export class MultiplayerManager {
 
     const { sprite: nameSprite, texture: nameTex } = createNameTagSprite(
       entry.name || 'لاعب',
-      Boolean(entry.isHost),
+      isPeerHost,
     );
     playerRoot.add(nameSprite);
     this.scene.add(playerRoot);
@@ -635,13 +875,14 @@ export class MultiplayerManager {
     const peer: RemotePeerRuntime = {
       id: entry.id,
       name: entry.name || 'لاعب',
-      isHost: Boolean(entry.isHost),
+      isHost: isPeerHost,
       joinedAt: entry.joinedAt || Date.now(),
       latest: null,
       playerPos: new THREE.Vector3(0, 1, 0),
       playerYaw: 0,
       vehiclePos: new THREE.Vector3(0, 1, 0),
       vehicleRot: new THREE.Euler(0, 0, 0, 'YXZ'),
+      vehicleVel: new THREE.Vector3(0, 0, 0),
       vehicleSteer: 0,
       wheelSpin: 0,
       playerRoot,
@@ -711,40 +952,41 @@ export class MultiplayerManager {
     let peer = this.peers.get(snapshot.id);
     if (!peer) {
       if (this.peers.size >= MAX_ROOM_PLAYERS - 1) return;
-      peer = this.createPeer({
-        id: snapshot.id,
-        name: snapshot.name || 'لاعب',
-        isHost: false,
-        joinedAt: Date.now(),
-        mode: snapshot.mode,
-        vehicleId: snapshot.vehicleId,
-        seatIndex: snapshot.seatIndex,
-      });
+      peer = this.createPeer(snapshot);
     }
 
     const isFirstSnapshot = peer.latest === null;
     peer.latest = snapshot;
     peer.name = snapshot.name || peer.name;
+    peer.isHost = snapshot.id === this.roomHostId;
+
+    const pos = Array.isArray(snapshot.pos) ? snapshot.pos : [0, 1, 0];
+    const rot = Array.isArray(snapshot.rot) ? snapshot.rot : [0, 0, 0];
+    const vel = Array.isArray(snapshot.vel) ? snapshot.vel : [0, 0, 0];
+    const vPos = Array.isArray(snapshot.vehiclePos) ? snapshot.vehiclePos : pos;
+    const vRot = Array.isArray(snapshot.vehicleRot) ? snapshot.vehicleRot : rot;
+    peer.vehicleVel.set(vel[0] || 0, vel[1] || 0, vel[2] || 0);
 
     if (isFirstSnapshot) {
-      peer.playerPos.set(snapshot.pos[0], snapshot.pos[1], snapshot.pos[2]);
-      peer.playerYaw = snapshot.rot[1];
-      peer.vehiclePos.set(snapshot.vehiclePos[0], snapshot.vehiclePos[1], snapshot.vehiclePos[2]);
-      peer.vehicleRot.set(snapshot.vehicleRot[0], snapshot.vehicleRot[1], snapshot.vehicleRot[2], 'YXZ');
+      peer.playerPos.set(pos[0] || 0, pos[1] || 1, pos[2] || 0);
+      peer.playerYaw = rot[1] || 0;
+      peer.vehiclePos.set(vPos[0] || 0, vPos[1] || 1, vPos[2] || 0);
+      peer.vehicleRot.set(vRot[0] || 0, vRot[1] || 0, vRot[2] || 0, 'YXZ');
     }
 
     // Mount or update remote vehicle GLB & saved exterior/interior/rim/plate customization
     const cust = snapshot.customization;
     const plate = sanitizeSaudiPlate(cust?.plate);
-    const vehicleKey = `${snapshot.vehicleId}|${cust?.paintId}|${cust?.interiorId}|${cust?.rimId}|${plate.letters}|${plate.numbers}|${plate.showKsaStrip}`;
+    const vehicleId = snapshot.vehicleId || 'range_rover';
+    const vehicleKey = `${vehicleId}|${cust?.paintId}|${cust?.interiorId}|${cust?.rimId}|${plate.letters}|${plate.numbers}|${plate.showKsaStrip}`;
     if (peer.mountedVehicleKey !== vehicleKey) {
       const prevVehicleId = peer.mountedVehicleKey.split('|')[0];
       peer.mountedVehicleKey = vehicleKey;
-      const spec = getVehicleSpec(snapshot.vehicleId);
+      const spec = getVehicleSpec(vehicleId);
       const paintHex = getPaintSwatch(cust?.paintId).hex;
       const interiorHex = getInteriorSwatch(cust?.interiorId).hex;
       const rim = getRimSwatch(cust?.rimId);
-      if (prevVehicleId !== snapshot.vehicleId) {
+      if (prevVehicleId !== vehicleId) {
         peer.vehicleRig.setVehicle(spec, {
           paintHex,
           interiorHex,
@@ -758,30 +1000,6 @@ export class MultiplayerManager {
         peer.vehicleRig.setLicensePlate(plate);
       }
     }
-  }
-
-  private sendWalletEvent(payload: WalletEventPayload): void {
-    if (!this.channel || !this.connected) return;
-    void this.channel.send({
-      type: 'broadcast',
-      event: 'wallet_event',
-      payload,
-    });
-  }
-
-  private handleWalletEvent(ev: WalletEventPayload): void {
-    if (!this.connected || ev.actorId === this.localPlayerId) return;
-    if (!Number.isFinite(ev.balanceSar)) return;
-    const nextBalance = Math.max(0, Math.round(ev.balanceSar));
-    this.sharedWalletSar = nextBalance;
-    this.progress.cashSar = nextBalance;
-    this.lastObservedCashSar = nextBalance;
-    savePlayerProgress(this.progress);
-
-    if (ev.type === 'wallet_delta' && typeof ev.delta === 'number' && ev.delta > 0) {
-      this.showToast(`+${ev.delta} ريال للمحفظة المشتركة (${ev.actorName})`, 3.2);
-    }
-    this.onStateChanged?.();
   }
 
   private findFirstOpenSeat(driverId: string): number | null {
@@ -819,6 +1037,7 @@ export class MultiplayerManager {
       }
       this.ridingDriverId = null;
       this.ridingSeatIndex = 0;
+      this.lastSentSig = ''; // Force immediate Firestore state write
       this.showToast('نزلت من مركبة الفريق', 2.4);
       this.onStateChanged?.();
       return {
@@ -845,6 +1064,7 @@ export class MultiplayerManager {
 
     this.ridingDriverId = offer.driverId;
     this.ridingSeatIndex = seat;
+    this.lastSentSig = ''; // Force immediate Firestore state write
     this.showToast(`ركبت مع ${offer.driverName} — اضغط V للنزول بأي وقت`, 3.2);
     this.onStateChanged?.();
     return { action: 'boarded' };
@@ -900,7 +1120,7 @@ export class MultiplayerManager {
     this.toastTimer = Math.max(0, this.toastTimer - safeDt);
     if (this.toastTimer <= 0) this.toastMessage = null;
 
-    // 1. Detect local cash changes & sync Shared Room Wallet across peers
+    // 1. Detect local cash changes & sync Shared Room Wallet atomically via Firestore transaction
     if (this.connected && this.sharedWalletSar !== null) {
       const cashDelta = this.progress.cashSar - this.lastObservedCashSar;
       if (cashDelta !== 0) {
@@ -908,13 +1128,7 @@ export class MultiplayerManager {
         this.progress.cashSar = this.sharedWalletSar;
         this.lastObservedCashSar = this.sharedWalletSar;
         savePlayerProgress(this.progress);
-        this.sendWalletEvent({
-          type: 'wallet_delta',
-          delta: cashDelta,
-          balanceSar: this.sharedWalletSar,
-          actorId: this.localPlayerId,
-          actorName: this.localPlayerName,
-        });
+        this.applySharedWalletDelta(cashDelta);
       }
     } else {
       this.lastObservedCashSar = this.progress.cashSar;
@@ -930,8 +1144,8 @@ export class MultiplayerManager {
       }
     }
 
-    // 3. Interpolate all remote peers & their vehicles smoothly
-    const lerpAlpha = Math.min(1, safeDt * 12.0);
+    // 3. Smoothly interpolate (+ light velocity prediction) all remote peers & customized GLB vehicles
+    const lerpAlpha = Math.min(1, safeDt * 10.0);
     let bestOffer: NearbyRideOffer | null = null;
 
     for (const peer of this.peers.values()) {
@@ -942,27 +1156,34 @@ export class MultiplayerManager {
         continue;
       }
 
-      // Interpolate peer's own vehicle transform
+      const vPos = Array.isArray(snap.vehiclePos) ? snap.vehiclePos : snap.pos;
+      const vRot = Array.isArray(snap.vehicleRot) ? snap.vehicleRot : snap.rot;
+
       const prevVx = peer.vehiclePos.x;
       const prevVz = peer.vehiclePos.z;
-      peer.vehiclePos.x += (snap.vehiclePos[0] - peer.vehiclePos.x) * lerpAlpha;
-      peer.vehiclePos.y += (snap.vehiclePos[1] - peer.vehiclePos.y) * lerpAlpha;
-      peer.vehiclePos.z += (snap.vehiclePos[2] - peer.vehiclePos.z) * lerpAlpha;
+      // Gentle dead-reckoning + spring correction makes 4 Hz Firestore snapshots glide smoothly at 60 FPS
+      const targetVx = (vPos?.[0] ?? 0) + clamp(peer.vehicleVel.x * 0.08, -1.2, 1.2);
+      const targetVy = vPos?.[1] ?? 1;
+      const targetVz = (vPos?.[2] ?? 0) + clamp(peer.vehicleVel.z * 0.08, -1.2, 1.2);
 
+      peer.vehiclePos.x += (targetVx - peer.vehiclePos.x) * lerpAlpha;
+      peer.vehiclePos.y += (targetVy - peer.vehiclePos.y) * lerpAlpha;
+      peer.vehiclePos.z += (targetVz - peer.vehiclePos.z) * lerpAlpha;
+
+      const targetYaw = vRot?.[1] ?? 0;
       const yawDiff = Math.atan2(
-        Math.sin(snap.vehicleRot[1] - peer.vehicleRot.y),
-        Math.cos(snap.vehicleRot[1] - peer.vehicleRot.y),
+        Math.sin(targetYaw - peer.vehicleRot.y),
+        Math.cos(targetYaw - peer.vehicleRot.y),
       );
-      peer.vehicleRot.x += (snap.vehicleRot[0] - peer.vehicleRot.x) * lerpAlpha;
+      peer.vehicleRot.x += ((vRot?.[0] ?? 0) - peer.vehicleRot.x) * lerpAlpha;
       peer.vehicleRot.y += yawDiff * lerpAlpha;
-      peer.vehicleRot.z += (snap.vehicleRot[2] - peer.vehicleRot.z) * lerpAlpha;
-      peer.vehicleSteer += (snap.steer - peer.vehicleSteer) * lerpAlpha;
+      peer.vehicleRot.z += ((vRot?.[2] ?? 0) - peer.vehicleRot.z) * lerpAlpha;
+      peer.vehicleSteer += ((snap.steer ?? 0) - peer.vehicleSteer) * lerpAlpha;
 
       const movedDist = Math.hypot(peer.vehiclePos.x - prevVx, peer.vehiclePos.z - prevVz);
       peer.wheelSpin += movedDist / 0.44;
 
       if (snap.mode === 'passenger' && snap.ridingWithId) {
-        // Hide remote passenger's own car and seat their avatar cleanly inside their driver's vehicle
         peer.vehicleRig.root.visible = false;
         const hostVehiclePos =
           snap.ridingWithId === this.localPlayerId
@@ -988,19 +1209,21 @@ export class MultiplayerManager {
           peer.playerRoot.visible = false;
         }
       } else {
-        // Show peer's customized 3D GLB vehicle
         peer.vehicleRig.root.visible = true;
         peer.vehicleRig.update(
           makeSyntheticVehicleState(peer.vehiclePos, peer.vehicleRot, peer.vehicleSteer, peer.wheelSpin),
         );
 
         if (snap.mode === 'foot') {
-          peer.playerPos.x += (snap.pos[0] - peer.playerPos.x) * lerpAlpha;
-          peer.playerPos.y += (snap.pos[1] - peer.playerPos.y) * lerpAlpha;
-          peer.playerPos.z += (snap.pos[2] - peer.playerPos.z) * lerpAlpha;
+          const pPos = Array.isArray(snap.pos) ? snap.pos : vPos;
+          const pRot = Array.isArray(snap.rot) ? snap.rot : vRot;
+          peer.playerPos.x += ((pPos?.[0] ?? 0) - peer.playerPos.x) * lerpAlpha;
+          peer.playerPos.y += ((pPos?.[1] ?? 1) - peer.playerPos.y) * lerpAlpha;
+          peer.playerPos.z += ((pPos?.[2] ?? 0) - peer.playerPos.z) * lerpAlpha;
+          const targetPYaw = pRot?.[1] ?? 0;
           const pYawDiff = Math.atan2(
-            Math.sin(snap.rot[1] - peer.playerYaw),
-            Math.cos(snap.rot[1] - peer.playerYaw),
+            Math.sin(targetPYaw - peer.playerYaw),
+            Math.cos(targetPYaw - peer.playerYaw),
           );
           peer.playerYaw += pYawDiff * lerpAlpha;
           peer.playerRoot.visible = true;
@@ -1008,7 +1231,6 @@ export class MultiplayerManager {
           peer.playerRoot.rotation.y = peer.playerYaw;
           peer.nameSprite.position.y = 2.25;
         } else {
-          // Driver seated inside cabin (show floating name tag cleanly above roof)
           peer.playerRoot.visible = true;
           const seatOff = SEAT_LOCAL_OFFSETS[0];
           this.tmpSeatQuat.setFromEuler(peer.vehicleRot);
@@ -1020,7 +1242,6 @@ export class MultiplayerManager {
           peer.playerRoot.rotation.y = peer.vehicleRot.y;
           peer.nameSprite.position.y = 2.15;
 
-          // Offer passenger boarding when local player is on foot nearby
           if (onFoot.active && !this.ridingDriverId) {
             const dist = Math.hypot(onFoot.x - peer.vehiclePos.x, onFoot.z - peer.vehiclePos.z);
             if (dist <= RIDE_PROMPT_RANGE_M) {
@@ -1041,32 +1262,57 @@ export class MultiplayerManager {
     }
     this.nearbyRideOffer = bestOffer;
 
-    // 4. Broadcast local player state at ~18 Hz when connected
+    // 4. Quota-friendly Firestore state writes (~4 Hz while moving, 4s heartbeat when stationary)
     const localMode: PlayerMode = this.ridingDriverId
       ? 'passenger'
       : onFoot.active
         ? 'foot'
         : 'driver';
 
-    if (this.connected && this.channel) {
-      this.broadcastAccum += safeDt;
-      if (this.broadcastAccum >= BROADCAST_INTERVAL_S) {
-        this.broadcastAccum = 0;
-        const vid = this.progress.activeVehicleId;
-        const ridePose = this.getRidingVehiclePose();
+    if (this.connected && this.localPlayerDocRef && !this.writeInFlight) {
+      this.writeAccum += safeDt;
+      this.timeSinceLastWrite += safeDt;
+
+      const vid = this.progress.activeVehicleId;
+      const paintId = getVehiclePaintId(this.progress, vid);
+      const interiorId = getVehicleInteriorId(this.progress, vid);
+      const rimId = getVehicleRimId(this.progress, vid);
+      const plate = getVehiclePlateConfig(this.progress, vid);
+      const ridePose = this.getRidingVehiclePose();
+
+      const curX = ridePose ? ridePose.seatPos.x : onFoot.active ? onFoot.x : vehicleState.position.x;
+      const curY = ridePose ? ridePose.seatPos.y : onFoot.active ? onFoot.y : vehicleState.position.y;
+      const curZ = ridePose ? ridePose.seatPos.z : onFoot.active ? onFoot.z : vehicleState.position.z;
+      const curYaw = ridePose ? ridePose.vehicleYaw : onFoot.active ? onFoot.heading : vehicleState.heading;
+
+      const sig = `${localMode}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}`;
+      const movedEnough =
+        Math.hypot(curX - this.lastSentPos.x, curY - this.lastSentPos.y, curZ - this.lastSentPos.z) > 0.05 ||
+        Math.abs(Math.atan2(Math.sin(curYaw - this.lastSentYaw), Math.cos(curYaw - this.lastSentYaw))) > 0.03;
+      const discreteChanged = sig !== this.lastSentSig;
+
+      const shouldWrite =
+        discreteChanged ||
+        (movedEnough && this.writeAccum >= ACTIVE_WRITE_INTERVAL_S) ||
+        this.timeSinceLastWrite >= IDLE_HEARTBEAT_INTERVAL_S;
+
+      if (shouldWrite) {
+        this.writeAccum = 0;
+        this.timeSinceLastWrite = 0;
+        this.lastSentSig = sig;
+        this.lastSentPos.set(curX, curY, curZ);
+        this.lastSentYaw = curYaw;
+        this.writeInFlight = true;
 
         const payload: MultiplayerPlayerState = {
           id: this.localPlayerId,
           name: this.localPlayerName,
+          joinedAt: this.localJoinedAt,
           mode: localMode,
           vehicleId: vid,
           seatIndex: this.ridingDriverId ? this.ridingSeatIndex : 0,
           ridingWithId: this.ridingDriverId,
-          pos: ridePose
-            ? [ridePose.seatPos.x, ridePose.seatPos.y, ridePose.seatPos.z]
-            : onFoot.active
-              ? [onFoot.x, onFoot.y, onFoot.z]
-              : [vehicleState.position.x, vehicleState.position.y, vehicleState.position.z],
+          pos: [curX, curY, curZ],
           rot: ridePose
             ? [0, ridePose.vehicleYaw, 0]
             : onFoot.active
@@ -1077,21 +1323,23 @@ export class MultiplayerManager {
           weaponId: activeWeaponId,
           isScoped,
           customization: {
-            paintId: getVehiclePaintId(this.progress, vid),
-            interiorId: getVehicleInteriorId(this.progress, vid),
-            rimId: getVehicleRimId(this.progress, vid),
-            plate: getVehiclePlateConfig(this.progress, vid),
+            paintId,
+            interiorId,
+            rimId,
+            plate,
           },
           vehiclePos: [vehicleState.position.x, vehicleState.position.y, vehicleState.position.z],
           vehicleRot: [vehicleState.pitch, vehicleState.heading, vehicleState.roll],
-          ts: Date.now(),
+          lastSeen: Date.now(),
         };
 
-        void this.channel.send({
-          type: 'broadcast',
-          event: 'player_state',
-          payload,
-        });
+        void setDoc(this.localPlayerDocRef, payload, { merge: true })
+          .catch(() => {
+            // Ignore transient write errors; next heartbeat retries cleanly
+          })
+          .finally(() => {
+            this.writeInFlight = false;
+          });
       }
     }
 
@@ -1124,7 +1372,7 @@ export class MultiplayerManager {
       : null;
 
     return {
-      supabaseConfigured: this.supabaseConfigured,
+      backendConfigured: this.backendConfigured,
       connected: this.connected,
       connecting: this.connecting,
       roomCode: this.roomCode,
@@ -1142,6 +1390,10 @@ export class MultiplayerManager {
 
   public dispose(): void {
     this.isDisposed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeunload', this.handleUnloadCleanup);
+      window.removeEventListener('pagehide', this.handleUnloadCleanup);
+    }
     void this.leaveRoom(false);
   }
 }

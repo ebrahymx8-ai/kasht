@@ -20,13 +20,17 @@
 html,
 body,
 #app {
-  width: 100%;
-  height: 100%;
+  width: 100vw;
+  height: 100vh;
+  width: 100dvw;
+  height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
   background: #e3d5ba;
   font-family: var(--font-arabic);
   color: var(--text-primary);
   user-select: none;
+  -webkit-user-select: none;
   direction: rtl;
 }
 
@@ -34,6 +38,7 @@ body,
   display: block;
   width: 100%;
   height: 100%;
+  touch-action: none;
 }
 
 /* Flip Recovery Banner */
@@ -1702,21 +1707,398 @@ kbd {
   background: rgba(239, 68, 68, 0.34);
 }
 
-@media (max-width: 680px) {
-  .garage-paint-card {
-    grid-template-columns: 1fr;
+/* ============================================================================
+   Dedicated Mobile / Touch Control Deck (Hidden on Desktop Viewports)
+   ============================================================================ */
+.mobile-touch-controls {
+  display: none;
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 24;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.touch-zone-left {
+  position: fixed;
+  left: max(12px, env(safe-area-inset-left));
+  bottom: max(12px, env(safe-area-inset-bottom));
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.touch-dpad {
+  display: grid;
+  grid-template-columns: repeat(3, 52px);
+  grid-template-rows: repeat(3, 46px);
+  gap: 5px;
+  touch-action: none;
+}
+
+.touch-dpad-btn {
+  appearance: none;
+  border-radius: 12px;
+  border: 1px solid rgba(244, 198, 128, 0.42);
+  background: rgba(18, 15, 12, 0.74);
+  color: var(--text-primary);
+  font-family: var(--font-arabic);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  line-height: 1;
+  touch-action: none;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
+}
+
+.dpad-up {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.dpad-left {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.dpad-right {
+  grid-column: 3;
+  grid-row: 2;
+}
+
+.dpad-down {
+  grid-column: 2;
+  grid-row: 3;
+}
+
+.touch-arrow {
+  font-size: 13px;
+  color: var(--accent-gold);
+}
+
+.touch-dpad-lbl {
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.touch-zone-right {
+  position: fixed;
+  right: max(12px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 7px;
+  max-width: 58vw;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.touch-pills-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+  touch-action: none;
+}
+
+.touch-pill {
+  appearance: none;
+  padding: 5px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(244, 198, 128, 0.36);
+  background: rgba(18, 15, 12, 0.74);
+  color: var(--text-primary);
+  font-family: var(--font-arabic);
+  font-size: 11px;
+  font-weight: 800;
+  touch-action: none;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.touch-pill.is-active {
+  background: rgba(240, 180, 84, 0.3);
+  border-color: rgba(240, 180, 84, 0.88);
+  color: #fef3c7;
+}
+
+.touch-pill-mp {
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #bae6fd;
+}
+
+.touch-pill-mp.is-online {
+  background: rgba(34, 197, 94, 0.28);
+  border-color: rgba(74, 222, 128, 0.88);
+  color: #dcfce7;
+}
+
+.touch-weapons-row {
+  display: flex;
+  gap: 5px;
+  touch-action: none;
+}
+
+.touch-wpn-pill {
+  appearance: none;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(244, 198, 128, 0.32);
+  background: rgba(18, 15, 12, 0.76);
+  color: var(--text-muted);
+  font-family: var(--font-arabic);
+  font-size: 11px;
+  font-weight: 800;
+  touch-action: none;
+}
+
+.touch-wpn-pill.active {
+  background: rgba(240, 180, 84, 0.28);
+  border-color: rgba(240, 180, 84, 0.9);
+  color: #fef3c7;
+}
+
+.touch-primary-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  touch-action: none;
+}
+
+.touch-action-btn {
+  appearance: none;
+  min-width: 68px;
+  height: 48px;
+  padding: 0 12px;
+  border-radius: 13px;
+  border: 1px solid rgba(244, 198, 128, 0.48);
+  background: rgba(20, 17, 14, 0.8);
+  color: var(--text-primary);
+  font-family: var(--font-arabic);
+  font-size: 12px;
+  font-weight: 800;
+  touch-action: none;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  box-shadow: 0 5px 16px rgba(0, 0, 0, 0.4);
+}
+
+.touch-btn-primary {
+  min-width: 92px;
+  background: rgba(217, 119, 6, 0.36);
+  border-color: rgba(251, 191, 36, 0.85);
+  color: #fef3c7;
+}
+
+.touch-btn-scope.is-active {
+  background: rgba(56, 189, 248, 0.32);
+  border-color: rgba(56, 189, 248, 0.9);
+  color: #e0f2fe;
+}
+
+.touch-btn-foot.is-active {
+  background: rgba(34, 197, 94, 0.28);
+  border-color: rgba(74, 222, 128, 0.88);
+  color: #dcfce7;
+}
+
+.touch-dpad-btn.is-pressed,
+.touch-pill.is-pressed,
+.touch-wpn-pill.is-pressed,
+.touch-action-btn.is-pressed {
+  transform: scale(0.93);
+  background: rgba(240, 180, 84, 0.42);
+  border-color: #fde68a;
+  color: #ffffff;
+}
+
+/* Mobile / Touch Viewports: Strip ALL Keyboard UI, Enforce Touch Deck & Ultra-Compact Telemetry */
+@media (pointer: coarse), (hover: none), (max-width: 950px), (max-height: 540px) {
+  html,
+  body,
+  #app {
+    touch-action: none;
+  }
+
+  #controls-hint,
+  #hunting-bar {
+    display: none !important;
+  }
+
+  /* Strip all keyboard keycap badges ([V], [G], [T], [L], [Q], [E], etc.) on mobile/touch */
+  #hud kbd,
+  button kbd,
+  .ride-offer-banner kbd,
+  .flip-alert kbd,
+  .trap-alert kbd {
+    display: none !important;
+  }
+
+  .mobile-touch-controls {
+    display: block !important;
+  }
+
+  /* Ultra-compact telemetry card tucked cleanly in top-right (leaves 75-80%+ driving view clear) */
+  #hud {
+    top: max(6px, env(safe-area-inset-top));
+    right: max(8px, env(safe-area-inset-right));
+    width: 148px;
+    padding: 6px 8px;
+    gap: 4px;
+    border-radius: 9px;
+    background: rgba(16, 13, 10, 0.72);
+  }
+
+  #hud .hud-header {
+    gap: 4px;
+  }
+
+  #hud .hud-title {
+    font-size: 11px;
+  }
+
+  #hud .hud-gear-label,
+  #hud .hud-divider,
+  #hud .hud-rpm-label,
+  #hud .hud-psi-controls .hud-btn,
+  #hud #hud-difflock-hint,
+  #hud .hud-action-row,
+  #hud #hud-tow-progress-wrap {
+    display: none !important;
+  }
+
+  #hud .hud-badge {
+    font-size: 10px;
+    padding: 1px 6px;
+  }
+
+  #hud .hud-speed-row {
+    gap: 6px;
+    align-items: center;
+  }
+
+  #hud .hud-speed-block .hud-label {
+    display: none;
+  }
+
+  #hud #hud-speed {
+    font-size: 20px;
+    min-width: 1.8ch;
+  }
+
+  #hud .hud-unit {
+    font-size: 9px;
+  }
+
+  #hud .hud-rpm-block {
+    padding-bottom: 0;
+  }
+
+  #hud .hud-metric {
+    gap: 2px;
+  }
+
+  #hud .hud-metric-top,
+  #hud .hud-label {
+    font-size: 10px;
+  }
+
+  #hud .hud-psi-controls {
+    justify-content: flex-end;
+  }
+
+  #hud #hud-psi {
+    font-size: 12px;
+  }
+
+  #hud .hud-unit-sm {
+    font-size: 9px;
+  }
+
+  #hud .hud-bar-track {
+    height: 4px;
+  }
+
+  #hud .hud-toggle {
+    min-width: auto;
+    padding: 2px 7px;
+    font-size: 10px;
+  }
+
+  #hud #hud-bogging {
+    font-size: 10px;
+  }
+
+  #hud .hud-stats-pair {
+    gap: 4px;
+  }
+
+  #hud .hud-stat-chip {
+    padding: 2px 5px;
+  }
+
+  #hud .hud-stat-chip .hud-label {
+    font-size: 9px;
+  }
+
+  #hud .hud-cash-val,
+  #hud .hud-rescue-val {
+    font-size: 10px;
+  }
+
+  /* Dock top alerts cleanly in top-left/center safe zone so they never overlap top-right telemetry */
+  .flip-alert,
+  .trap-alert,
+  .distress-banner,
+  .rescue-toast,
+  .workshop-banner {
+    top: max(6px, env(safe-area-inset-top));
+    left: max(10px, env(safe-area-inset-left));
+    right: auto;
+    transform: none;
+    max-width: calc(100dvw - 176px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    padding: 5px 10px;
+    font-size: 11px;
+    gap: 7px;
+  }
+
+  .ride-offer-banner {
+    bottom: calc(118px + env(safe-area-inset-bottom));
   }
 }
 
-@media (max-width: 600px) {
-  #hud {
-    top: 10px;
-    right: 10px;
-    width: 232px;
-    padding: 10px 11px;
+@media (max-height: 450px) and (pointer: coarse), (max-height: 450px) and (max-width: 950px) {
+  .touch-dpad {
+    grid-template-columns: repeat(3, 46px);
+    grid-template-rows: repeat(3, 40px);
+    gap: 4px;
   }
 
-  #controls-hint {
-    display: none;
+  .touch-pill {
+    padding: 4px 8px;
+    font-size: 10px;
+  }
+
+  .touch-action-btn {
+    min-width: 60px;
+    height: 42px;
+    padding: 0 10px;
+    font-size: 11px;
+  }
+
+  .touch-btn-primary {
+    min-width: 82px;
+  }
+}
+
+@media (max-width: 680px) {
+  .garage-paint-card {
+    grid-template-columns: 1fr;
   }
 }

@@ -98,15 +98,15 @@ export class MultiplayerModalController {
       const hud = this.lastHud;
       const connected = Boolean(hud?.connected && hud.roomCode);
       const connecting = Boolean(hud?.connecting);
-      const configured = this.manager.isSupabaseConfigured();
+      const configured = this.manager.isBackendConfigured();
 
       this.statusEl.textContent = connected
         ? `متصل · ${hud!.players.length}/${MAX_ROOM_PLAYERS}`
         : connecting
           ? 'جاري الاتصال...'
           : configured
-            ? 'جاهز للاتصال'
-            : 'وضع فردي (بدون Supabase)';
+            ? 'جاهز (Firestore)'
+            : 'وضع فردي (أوفلاين)';
       this.statusEl.classList.toggle('is-online', connected);
 
       this.bodyEl.innerHTML = '';
@@ -124,9 +124,7 @@ export class MultiplayerModalController {
         info.innerHTML = `
           <div class="garage-car-name">الوضع الفردي نشط</div>
           <p class="garage-car-desc">
-            لتفعيل الغرف الجماعية عبر الإنترنت (حتى 4 لاعبين عبر Supabase Realtime)، أضف المتغيرين
-            <code dir="ltr">VITE_SUPABASE_URL</code> و <code dir="ltr">VITE_SUPABASE_ANON_KEY</code> في ملف <code dir="ltr">.env</code> ثم أعد التشغيل.
-            يمكنك الاستمرار في اللعب الفردي بحرية كاملة!
+            تعذّر الاتصال بخادم Cloud Firestore حالياً — يمكنك الاستمرار في اللعب الفردي بحرية كاملة!
           </p>
         `;
         this.bodyEl.appendChild(info);

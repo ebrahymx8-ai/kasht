@@ -256,6 +256,7 @@ function bootstrap(): void {
   let footYaw = physics.state.heading;
   let footAimPitch = 0;
   let isDragging = false;
+  let dragPointerId: number | null = null;
   let lastPointerX = 0;
   let lastPointerY = 0;
   let lastFreeCursorX: number | null = null;
@@ -313,8 +314,8 @@ function bootstrap(): void {
     }
   });
   canvas.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
-    if (onFoot.state.active && !isAnyModalOpen()) {
+    if (e.button !== 0 && e.pointerType !== 'touch') return;
+    if (onFoot.state.active && !isAnyModalOpen() && e.pointerType !== 'touch') {
       if (isCanvasPointerLocked()) {
         // Immediate shot while pointer-locked
         handleFireWeapon();
@@ -322,14 +323,18 @@ function bootstrap(): void {
       }
       requestCanvasPointerLock();
     }
+    if (dragPointerId !== null) return;
     isDragging = true;
+    dragPointerId = e.pointerId;
     lastPointerX = e.clientX;
     lastPointerY = e.clientY;
     pointerDragDist = 0;
   });
   window.addEventListener('pointerup', (e) => {
+    if (dragPointerId !== null && e.pointerId !== dragPointerId) return;
     if (
       isDragging &&
+      e.pointerType !== 'touch' &&
       e.button === 0 &&
       pointerDragDist < 6 &&
       onFoot.state.active &&
@@ -338,6 +343,13 @@ function bootstrap(): void {
       handleFireWeapon();
     }
     isDragging = false;
+    dragPointerId = null;
+  });
+  window.addEventListener('pointercancel', (e) => {
+    if (dragPointerId !== null && e.pointerId === dragPointerId) {
+      isDragging = false;
+      dragPointerId = null;
+    }
   });
   window.addEventListener('pointermove', (e) => {
     // 1. On-foot PointerLock mouse look (direct movementX/movementY -> turns /models/player.glb)
@@ -346,8 +358,8 @@ function bootstrap(): void {
       return;
     }
 
-    // 2. Active mouse drag (driving orbit OR on-foot drag aim fallback)
-    if (isDragging) {
+    // 2. Active canvas drag (driving orbit OR on-foot drag aim, multi-touch safe by pointerId)
+    if (isDragging && (dragPointerId === null || e.pointerId === dragPointerId)) {
       const dx = e.clientX - lastPointerX;
       const dy = e.clientY - lastPointerY;
       lastPointerX = e.clientX;
@@ -361,10 +373,14 @@ function bootstrap(): void {
       return;
     }
 
-    // 3. On-foot free-cursor delta fallback (turns player directly without needing a click/drag)
-    if (onFoot.state.active && !isAnyModalOpen()) {
+    // 3. On-foot free-cursor delta fallback (desktop mouse only; ignore touch & HUD/touch controls)
+    if (e.pointerType !== 'touch' && onFoot.state.active && !isAnyModalOpen()) {
       const targetEl = e.target as HTMLElement | null;
-      if (targetEl?.closest('#hud, #hunting-bar, #controls-hint, .garage-backdrop')) {
+      if (
+        targetEl?.closest(
+          '#hud, #hunting-bar, #controls-hint, #mobile-touch-controls, .garage-backdrop',
+        )
+      ) {
         lastFreeCursorX = e.clientX;
         lastFreeCursorY = e.clientY;
         return;
@@ -692,6 +708,7 @@ function bootstrap(): void {
     onReloadWeapon: () => weaponSystem?.reload(),
     onHuntingInteract: () => huntingSystem?.triggerOnFootInteract(onFoot.state, physics.state),
     onInteractKiosk: handleInteractKiosk,
+    onOpenMultiplayer: handleOpenMultiplayer,
     isOnFoot: () => onFoot.state.active,
     canAdjustOwnTiresOnFoot: () =>
       onFoot.state.active && onFoot.state.canAdjustOwnTires && !lastCanServiceBotOnFoot,
@@ -774,14 +791,14 @@ function bootstrap(): void {
     mpModal = null;
   }
 
-  // Resize & Fullscreen sync listener
+  // Resize & Fullscreen sync listener (tracks visualViewport cleanly for 100dvw x 100dvh mobile landscape)
   const onResize = (): void => {
-    const w = Math.max(1, window.innerWidth);
-    const h = Math.max(1, window.innerHeight);
+    const w = Math.max(1, Math.round(window.visualViewport?.width ?? window.innerWidth));
+    const h = Math.max(1, Math.round(window.visualViewport?.height ?? window.innerHeight));
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(w, h);
+    renderer.setSize(w, h, false);
   };
   const onFullscreenChange = (): void => {
     hud.setFullscreenState(isDocumentFullscreen());
@@ -789,9 +806,12 @@ function bootstrap(): void {
     requestAnimationFrame(onResize);
   };
   window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', onResize);
+  window.visualViewport?.addEventListener('resize', onResize);
   document.addEventListener('fullscreenchange', onFullscreenChange);
   document.addEventListener('webkitfullscreenchange', onFullscreenChange);
   hud.setFullscreenState(isDocumentFullscreen());
+  onResize();
 
   // Initial HUD sync before first frame
   try {

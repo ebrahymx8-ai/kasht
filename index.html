@@ -2,7 +2,10 @@
 <html lang="ar" dir="rtl">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
     <meta name="theme-color" content="#d9a043" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="كاشت" />
@@ -359,7 +362,63 @@
         </div>
       </aside>
 
-        <!-- Bottom-Right Compact Arabic Controls Bar -->
+      <!-- Dedicated Mobile / Touch Control Deck (hidden on desktop; multi-touch enabled) -->
+      <div id="mobile-touch-controls" class="mobile-touch-controls" aria-label="أزرار اللمس للجوال">
+        <!-- Left Thumb Zone: Compact D-Pad / Steering Pad (LTR grid so left=يسار, right=يمين) -->
+        <div class="touch-zone-left" dir="ltr">
+          <div class="touch-dpad">
+            <button type="button" class="touch-dpad-btn dpad-up" data-touch-hold="forward" aria-label="قدام">
+              <span class="touch-arrow">▲</span>
+              <span class="touch-dpad-lbl">قدام</span>
+            </button>
+            <button type="button" class="touch-dpad-btn dpad-left" data-touch-hold="left" aria-label="يسار">
+              <span class="touch-arrow">◀</span>
+              <span class="touch-dpad-lbl">يسار</span>
+            </button>
+            <button type="button" class="touch-dpad-btn dpad-right" data-touch-hold="right" aria-label="يمين">
+              <span class="touch-arrow">▶</span>
+              <span class="touch-dpad-lbl">يمين</span>
+            </button>
+            <button type="button" class="touch-dpad-btn dpad-down" data-touch-hold="backward" aria-label="ورا">
+              <span class="touch-arrow">▼</span>
+              <span class="touch-dpad-lbl">ورا</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Right Thumb Zone: Secondary Pills + Weapons 1-2-3 + Primary Action Buttons -->
+        <div class="touch-zone-right" dir="rtl">
+          <div class="touch-pills-row">
+            <button type="button" id="touch-btn-tow" class="touch-pill" data-touch-tap="tow">ونش</button>
+            <button type="button" id="touch-btn-diff" class="touch-pill" data-touch-tap="difflock">دفرنس</button>
+            <button type="button" class="touch-pill" data-touch-hold="airdown">تنسيم</button>
+            <button type="button" class="touch-pill" data-touch-hold="airup">نفخ</button>
+            <button type="button" id="touch-btn-trunk" class="touch-pill" data-touch-tap="hunting_interact">شنطة</button>
+            <button type="button" class="touch-pill" data-touch-tap="garage">الورشة</button>
+            <button type="button" id="touch-btn-mp" class="touch-pill touch-pill-mp" data-touch-tap="multiplayer">أونلاين</button>
+          </div>
+
+          <div id="touch-weapons-row" class="touch-weapons-row hidden">
+            <button type="button" id="touch-wpn-1" class="touch-wpn-pill" data-touch-tap="weapon_1">1 شدقن</button>
+            <button type="button" id="touch-wpn-2" class="touch-wpn-pill active" data-touch-tap="weapon_2">2 ساكتون</button>
+            <button type="button" id="touch-wpn-3" class="touch-wpn-pill" data-touch-tap="weapon_3">3 فرد</button>
+          </div>
+
+          <div class="touch-primary-row">
+            <button type="button" id="touch-btn-scope" class="touch-action-btn touch-btn-scope" data-touch-tap="scope">
+              منظار
+            </button>
+            <button type="button" id="touch-btn-onfoot" class="touch-action-btn touch-btn-foot" data-touch-tap="onfoot">
+              نزول / ركوب
+            </button>
+            <button type="button" id="touch-btn-primary" class="touch-action-btn touch-btn-primary" data-touch-hold="primary_action">
+              فرامل / إطلاق
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom-Right Compact Arabic Controls Bar (Desktop Only) -->
       <div id="controls-hint" dir="rtl" aria-label="أزرار التحكم">
         <span><kbd dir="ltr">WASD</kbd> / الأسهم: القيادة/المشي</span>
         <span><kbd dir="ltr">W+S</kbd> حفر بالرمل</span>
