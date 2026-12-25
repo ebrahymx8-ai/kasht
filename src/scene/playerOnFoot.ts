@@ -1,0 +1,828 @@
+import * as THREE from 'three';
+import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { loadCachedGltf } from '../lib/glbCache.ts';
+import {
+  clamp,
+  DESERT_ROCKS,
+  sampleDriveableHeight,
+  WORKSHOP_WALL_OBSTACLES,
+  WORLD_RADIUS,
+  type OrientedBoxObstacle,
+} from '../lib/terrain.ts';
+import type { WeaponId } from '../lib/progression.ts';
+import type { RockObstacle, VehicleState } from '../lib/vehiclePhysics.ts';
+import { createPlayerWeaponRig, type PlayerWeaponRig } from '../game/weaponMeshes.ts';
+
+export interface OnFootInput {
+  /** -1 (back) to +1 (forward) relative to active camera */
+  moveZ: number;
+  /** -1 (left) to +1 (right) relative to active camera */
+  moveX: number;
+}
+
+export interface OnFootState {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+  canReenterVehicle: boolean;
+  canAdjustOwnTires: boolean;
+  distanceToVehicle: number;
+}
+
+interface ProceduralRigBones {
+  leftShoulder?: THREE.Object3D;
+  rightShoulder?: THREE.Object3D;
+  leftArm?: THREE.Object3D;
+  rightArm?: THREE.Object3D;
+  leftForeArm?: THREE.Object3D;
+  rightForeArm?: THREE.Object3D;
+  rightHand?: THREE.Object3D;
+  leftUpLeg?: THREE.Object3D;
+  rightUpLeg?: THREE.Object3D;
+  leftLeg?: THREE.Object3D;
+  rightLeg?: THREE.Object3D;
+  spine?: THREE.Object3D;
+  baseQuat: Map<THREE.Object3D, THREE.Quaternion>;
+}
+
+const REENTER_DISTANCE_M = 5.4;
+const OWN_TIRE_INTERACT_DISTANCE_M = 4.4;
+const WALK_SPEED_MS = 4.8;
+const PLAYER_RADIUS = 0.48;
+const PLAYER_TARGET_HEIGHT_M = 1.8;
+const PLAYER_MODEL_URL = '/models/player.glb';
+
+/**
+ * Auto-detects whether a loaded humanoid GLB faces +Z or -Z by checking eye/face/footwear Z bias
+ * relative to the torso center, returning the Y rotation needed so the character faces -Z forward.
+ */
+function detectHumanoidForwardYaw(model: THREE.Object3D): number {
+  model.updateMatrixWorld(true);
+  const fullBox = new THREE.Box3().setFromObject(model);
+  if (fullBox.isEmpty()) return Math.PI;
+  const fullCenter = fullBox.getCenter(new THREE.Vector3());
+
+  let faceZBias = 0;
+  let faceCount = 0;
+
+  model.traverse((node) => {
+    const n = node.name.toLowerCase();
+    if (/eye|teeth|nose|face|headwear|footwear|shoe/i.test(n)) {
+      const b = new THREE.Box3().setFromObject(node);
+      if (!b.isEmpty()) {
+        const c = b.getCenter(new THREE.Vector3());
+        faceZBias += c.z - fullCenter.z;
+        faceCount++;
+      }
+    }
+  });
+
+  if (faceCount > 0) {
+    // ReadyPlayerMe / Mixamo avatars have eyes/toes at +Z -> rotate PI so front faces -Z forward
+    return faceZBias >= 0 ? Math.PI : 0;
+  }
+
+  return Math.PI;
+}
+
+/**
+ * Grounded on-foot desert driver controller using /models/player.glb (with SkeletonUtils cloning,
+ * full-bounds 1.8m normalization, auto-yaw detection, AnimationMixer Idle/Walk blending, humanoid
+ * bone stride/breathing procedural fallback, and capsule fallback only if loading fails).
+ * Strictly excluded from the Garage vehicle catalog and AI bot fleet.
+ */
+export class PlayerOnFootController {
+  public readonly state: OnFootState = {
+    active: false,
+    x: 0,
+    y: 0,
+    z: 0,
+    heading: 0,
+    canReenterVehicle: false,
+    canAdjustOwnTires: false,
+    distanceToVehicle: 0,
+  };
+
+  private readonly root: THREE.Group;
+  private readonly bodyGroup: THREE.Group;
+  private readonly fallbackMeshGroup: THREE.Group;
+  private readonly weaponRig: PlayerWeaponRig;
+  private readonly tmpHandPos = new THREE.Vector3();
+  private activeWeaponId: WeaponId = 'air_rifle';
+  private lastAimPitch = 0;
+  private readonly tmpWorldQuat = new THREE.Quaternion();
+  private readonly tmpParentWorldQuat = new THREE.Quaternion();
+  private readonly tmpParentInvQuat = new THREE.Quaternion();
+  private readonly tmpLocalAxis = new THREE.Vector3();
+  private readonly tmpDeltaQuat = new THREE.Quaternion();
+  private glbAvatarWrap: THREE.Group | null = null;
+  private glbModelRoot: THREE.Group | null = null;
+  private rigBones: ProceduralRigBones | null = null;
+  private sanitizedClipArmSwing = false;
+  private glbLoadAttempted = false;
+  private walkPhase = 0;
+  private idlePhase = 0;
+
+  // AnimationMixer state (active when /models/player.glb includes animation clips)
+  private mixer: THREE.AnimationMixer | null = null;
+  private idleAction: THREE.AnimationAction | null = null;
+  private walkAction: THREE.AnimationAction | null = null;
+  private walkBlendWeight = 0;
+  private isDisposed = false;
+
+  constructor(scene: THREE.Scene) {
+    this.root = new THREE.Group();
+    this.root.visible = false;
+
+    this.bodyGroup = new THREE.Group();
+    this.root.add(this.bodyGroup);
+
+    this.fallbackMeshGroup = new THREE.Group();
+    this.bodyGroup.add(this.fallbackMeshGroup);
+
+    // Dedicated weaponMount attached directly to player root (world scale 1.0, never shrunk by player.glb normalization)
+    this.weaponRig = createPlayerWeaponRig();
+    this.root.add(this.weaponRig.mountGroup);
+
+    const tunicMat = new THREE.MeshStandardMaterial({
+      color: '#d8cbb4',
+      roughness: 0.85,
+      metalness: 0.02,
+    });
+    const vestMat = new THREE.MeshStandardMaterial({
+      color: '#2e3338',
+      roughness: 0.82,
+      metalness: 0.08,
+    });
+    const skinMat = new THREE.MeshStandardMaterial({
+      color: '#b88862',
+      roughness: 0.78,
+    });
+    const capMat = new THREE.MeshStandardMaterial({
+      color: '#a83a28',
+      roughness: 0.88,
+    });
+
+    // Capsule fallback (only shown while /models/player.glb loads or if loading fails)
+    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.8, 6, 12), tunicMat);
+    torso.position.y = 0.69;
+    torso.castShadow = true;
+    torso.receiveShadow = true;
+    this.fallbackMeshGroup.add(torso);
+
+    const vest = new THREE.Mesh(new THREE.CylinderGeometry(0.255, 0.25, 0.48, 12), vestMat);
+    vest.position.y = 0.98;
+    vest.castShadow = true;
+    this.fallbackMeshGroup.add(vest);
+
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 10), skinMat);
+    head.position.y = 1.5;
+    head.castShadow = true;
+    this.fallbackMeshGroup.add(head);
+
+    const headwear = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.21, 0.14, 12), capMat);
+    headwear.position.y = 1.58;
+    headwear.castShadow = true;
+    this.fallbackMeshGroup.add(headwear);
+
+    // Preload /models/player.glb immediately on startup
+    this.ensurePlayerGlbLoaded();
+
+    // Subtle ground contact ring so character looks firmly planted on bright sand & workshop slab
+    const shadowRing = new THREE.Mesh(
+      new THREE.CircleGeometry(0.42, 16),
+      new THREE.MeshBasicMaterial({
+        color: '#4a3826',
+        transparent: true,
+        opacity: 0.36,
+        depthWrite: false,
+      }),
+    );
+    shadowRing.rotation.x = -Math.PI / 2;
+    shadowRing.position.y = 0.02;
+    this.root.add(shadowRing);
+
+    scene.add(this.root);
+  }
+
+  /**
+   * Loads and mounts /models/player.glb cleanly (never hiding centered humanoid meshes via IQR
+   * outlier filters, forcing visible=true & frustumCulled=false, normalizing height to ~1.8m,
+   * aligning feet to y=0, and hiding the capsule placeholder immediately upon mount).
+   */
+  private ensurePlayerGlbLoaded(): void {
+    if (this.glbAvatarWrap || this.glbLoadAttempted) return;
+    this.glbLoadAttempted = true;
+
+    void loadCachedGltf(PLAYER_MODEL_URL).then((asset) => {
+      if (this.isDisposed) return;
+      if (!asset) {
+        console.warn(
+          `[desert-offroad] ${PLAYER_MODEL_URL} could not be loaded; keeping capsule fallback.`,
+        );
+        return;
+      }
+
+      try {
+        const model = cloneSkinned(asset.scene) as THREE.Group;
+        model.visible = true;
+
+        model.traverse((node) => {
+          node.visible = true;
+          if (node instanceof THREE.Mesh) {
+            node.castShadow = true;
+            node.receiveShadow = true;
+            node.frustumCulled = false; // Prevent SkinnedMesh bounding-sphere culling glitches
+            const mats = Array.isArray(node.material) ? node.material : [node.material];
+            for (const mat of mats) {
+              if (mat instanceof THREE.MeshStandardMaterial) {
+                mat.side = THREE.FrontSide;
+                mat.needsUpdate = true;
+              }
+            }
+          }
+        });
+
+        const wrap = new THREE.Group();
+        wrap.visible = true;
+        model.rotation.y = detectHumanoidForwardYaw(model);
+        wrap.add(model);
+        wrap.updateMatrixWorld(true);
+
+        // Use exact full Box3 on humanoid GLB (do NOT use vehicle IQR filter which hides centered torso/limbs!)
+        const bounds = new THREE.Box3().setFromObject(wrap);
+        const size = bounds.getSize(new THREE.Vector3());
+        const center = bounds.getCenter(new THREE.Vector3());
+
+        if (size.y > 0.05) {
+          const scale = PLAYER_TARGET_HEIGHT_M / size.y;
+          wrap.scale.setScalar(scale);
+          wrap.position.set(-center.x * scale, -bounds.min.y * scale, -center.z * scale);
+        }
+
+        wrap.updateMatrixWorld(true);
+        this.glbAvatarWrap = wrap;
+        this.glbModelRoot = model;
+        this.bodyGroup.add(wrap);
+
+        // Permanently hide capsule placeholder once /models/player.glb is mounted
+        this.fallbackMeshGroup.visible = false;
+
+        this.rigBones = this.captureProceduralBones(model);
+
+        if (asset.animations.length > 0) {
+          this.setupAnimations(model, asset.animations);
+        } else {
+          this.applyNaturalArmAndStridePose(0, 0, true);
+        }
+      } catch (err) {
+        console.warn(
+          `[desert-offroad] Failed to mount ${PLAYER_MODEL_URL}; keeping capsule fallback:`,
+          err,
+        );
+      }
+    });
+  }
+
+  private captureProceduralBones(model: THREE.Group): ProceduralRigBones | null {
+    const bones: ProceduralRigBones = { baseQuat: new Map() };
+    let foundAny = false;
+
+    const record = (bone: THREE.Object3D): THREE.Object3D => {
+      bones.baseQuat.set(bone, bone.quaternion.clone());
+      foundAny = true;
+      return bone;
+    };
+
+    model.traverse((node) => {
+      if (!(node instanceof THREE.Bone) && node.type !== 'Bone') return;
+      const n = node.name.toLowerCase();
+      if (!bones.leftShoulder && /leftshoulder/i.test(n)) bones.leftShoulder = record(node);
+      else if (!bones.rightShoulder && /rightshoulder/i.test(n)) bones.rightShoulder = record(node);
+      else if (!bones.leftArm && /leftarm/i.test(n) && !/forearm/i.test(n)) bones.leftArm = record(node);
+      else if (!bones.rightArm && /rightarm/i.test(n) && !/forearm/i.test(n)) bones.rightArm = record(node);
+      else if (!bones.leftForeArm && /leftforearm/i.test(n)) bones.leftForeArm = record(node);
+      else if (!bones.rightForeArm && /rightforearm/i.test(n)) bones.rightForeArm = record(node);
+      else if (
+        !bones.rightHand &&
+        /righthand/i.test(n) &&
+        !/thumb|index|middle|ring|pinky/i.test(n)
+      ) {
+        bones.rightHand = record(node);
+      }
+      else if (!bones.leftUpLeg && /leftupleg/i.test(n)) bones.leftUpLeg = record(node);
+      else if (!bones.rightUpLeg && /rightupleg/i.test(n)) bones.rightUpLeg = record(node);
+      else if (!bones.leftLeg && /leftleg/i.test(n) && !/upleg/i.test(n)) bones.leftLeg = record(node);
+      else if (!bones.rightLeg && /rightleg/i.test(n) && !/upleg/i.test(n)) bones.rightLeg = record(node);
+      else if (!bones.spine && /^spine(1)?(_\d+)?$/i.test(n)) bones.spine = record(node);
+    });
+
+    return foundAny ? bones : null;
+  }
+
+  /**
+   * Applies a rotation defined in character-root space (X=right, Y=up, Z=back/-Z=forward) cleanly
+   * into a bone's local space using quaternion conjugation, preventing Euler gimbal/axis twists
+   * that cause arms to cross behind the back or clip into the torso.
+   */
+  private applyRootAxisRotation(
+    bone: THREE.Object3D | undefined,
+    axisX: number,
+    axisY: number,
+    axisZ: number,
+    angleRad: number,
+  ): void {
+    if (!bone || Math.abs(angleRad) < 1e-5 || !this.glbAvatarWrap) return;
+    const parent = bone.parent;
+    if (!parent) return;
+
+    this.glbAvatarWrap.updateMatrixWorld(true);
+    this.glbAvatarWrap.getWorldQuaternion(this.tmpWorldQuat);
+    parent.getWorldQuaternion(this.tmpParentWorldQuat);
+
+    // Convert character-space axis -> world space -> parent bone local space
+    this.tmpLocalAxis.set(axisX, axisY, axisZ).normalize().applyQuaternion(this.tmpWorldQuat);
+    this.tmpParentInvQuat.copy(this.tmpParentWorldQuat).invert();
+    this.tmpLocalAxis.applyQuaternion(this.tmpParentInvQuat).normalize();
+
+    this.tmpDeltaQuat.setFromAxisAngle(this.tmpLocalAxis, angleRad);
+    bone.quaternion.premultiply(this.tmpDeltaQuat);
+  }
+
+  /**
+   * Resets arm/shoulder bones to their clean bind rest pose and gently lowers the ReadyPlayerMe
+   * A-pose arms straight down beside the thighs (never crossing behind the back or clipping torso),
+   * then applies clean forward-backward swing around the character's lateral X axis.
+   */
+  private applyNaturalArmAndStridePose(
+    speedRatio: number,
+    phase: number,
+    includeLegsAndSpine: boolean,
+  ): void {
+    const b = this.rigBones;
+    if (!b) return;
+
+    const reset = (bone?: THREE.Object3D): void => {
+      if (!bone) return;
+      const base = b.baseQuat.get(bone);
+      if (base) bone.quaternion.copy(base);
+    };
+
+    reset(b.leftShoulder);
+    reset(b.rightShoulder);
+    reset(b.leftArm);
+    reset(b.rightArm);
+    reset(b.leftForeArm);
+    reset(b.rightForeArm);
+    reset(b.rightHand);
+    if (includeLegsAndSpine) {
+      reset(b.leftUpLeg);
+      reset(b.rightUpLeg);
+      reset(b.leftLeg);
+      reset(b.rightLeg);
+      reset(b.spine);
+    }
+
+    const stride = Math.sin(phase) * speedRatio;
+    const breath = Math.sin(this.idlePhase * 2.1);
+
+    // Left arm stays relaxed at the left side with natural walking swing
+    this.applyRootAxisRotation(b.leftArm, 0, 0, 1, 0.28);
+    this.applyRootAxisRotation(b.leftArm, 1, 0, 0, -stride * 0.34);
+    this.applyRootAxisRotation(b.leftForeArm, 1, 0, 0, 0.14 + Math.max(0, -stride) * 0.18);
+
+    // Right arm holds the active hunting weapon cleanly forward in front of the right side
+    // Lower arm slightly inward (-Z roll), then pitch shoulder & forearm forward (+X) into ready-aim grip
+    const aimTilt = clamp(this.lastAimPitch * 0.45, -0.35, 0.35);
+    this.applyRootAxisRotation(b.rightArm, 0, 0, -1, 0.24);
+    this.applyRootAxisRotation(b.rightArm, 1, 0, 0, 0.72 + aimTilt + stride * 0.06);
+    this.applyRootAxisRotation(b.rightForeArm, 1, 0, 0, 0.52 + breath * 0.018);
+
+    if (includeLegsAndSpine) {
+      // Smooth alternating leg stride strictly along character forward/back plane
+      this.applyRootAxisRotation(b.leftUpLeg, 1, 0, 0, stride * 0.44);
+      this.applyRootAxisRotation(b.rightUpLeg, 1, 0, 0, -stride * 0.44);
+      this.applyRootAxisRotation(b.leftLeg, 1, 0, 0, -Math.max(0, -stride) * 0.38);
+      this.applyRootAxisRotation(b.rightLeg, 1, 0, 0, -Math.max(0, stride) * 0.38);
+      this.applyRootAxisRotation(
+        b.spine,
+        1,
+        0,
+        0,
+        speedRatio * 0.05 + (1 - speedRatio) * breath * 0.014,
+      );
+    }
+  }
+
+  /**
+   * Inspects animation clips for incompatible shoulder/arm/forearm rotation tracks (e.g. clips
+   * exported with mismatched bind axes that fold arms behind the back) and strips distorted arm
+   * tracks so our clean rest-pose + gentle walk swing keeps the character natural.
+   */
+  private sanitizeClipForRig(clip: THREE.AnimationClip): THREE.AnimationClip {
+    let strippedArmTracks = false;
+    const keptTracks = clip.tracks.filter((track) => {
+      const isArmTrack = /(?:left|right)(?:shoulder|arm|forearm)/i.test(track.name);
+      if (!isArmTrack || !(track instanceof THREE.QuaternionKeyframeTrack)) return true;
+
+      // Sample quaternion magnitudes/angles vs bind pose; if a track twists > 95 deg from identity, strip it
+      const vals = track.values;
+      for (let i = 0; i + 3 < vals.length; i += 4) {
+        const w = Math.abs(vals[i + 3]);
+        if (w < 0.65) {
+          strippedArmTracks = true;
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (strippedArmTracks) {
+      this.sanitizedClipArmSwing = true;
+      return new THREE.AnimationClip(clip.name, clip.duration, keptTracks);
+    }
+    return clip;
+  }
+
+  private setupAnimations(model: THREE.Group, rawClips: THREE.AnimationClip[]): void {
+    const clips = rawClips.map((c) => this.sanitizeClipForRig(c));
+    const mixer = new THREE.AnimationMixer(model);
+
+    const idleClip =
+      clips.find((c) => /idle|stand|breath/i.test(c.name)) ??
+      clips.find((c) => !/walk|run|jog/i.test(c.name)) ??
+      clips[0];
+
+    const walkClip =
+      clips.find((c) => /walk|jog|stride/i.test(c.name)) ??
+      clips.find((c) => /run/i.test(c.name)) ??
+      clips.find((c) => c !== idleClip) ??
+      clips[0];
+
+    this.mixer = mixer;
+    this.idleAction = idleClip ? mixer.clipAction(idleClip) : null;
+    this.walkAction = walkClip ? mixer.clipAction(walkClip) : null;
+
+    if (this.idleAction) {
+      this.idleAction.enabled = true;
+      this.idleAction.setEffectiveWeight(1);
+      this.idleAction.play();
+    }
+    if (this.walkAction && this.walkAction !== this.idleAction) {
+      this.walkAction.enabled = true;
+      this.walkAction.setEffectiveWeight(0);
+      this.walkAction.play();
+    }
+  }
+
+  /**
+   * Computes the RightHand bone position in player-root local coordinates so weaponMount locks
+   * squarely onto the player's actual right palm without inheriting bone twist or GLB scale.
+   */
+  private getRightHandLocalAnchor(): THREE.Vector3 | null {
+    const hand = this.rigBones?.rightHand;
+    if (!hand || !this.glbAvatarWrap) return null;
+    this.root.updateMatrixWorld(true);
+    hand.getWorldPosition(this.tmpHandPos);
+    this.root.worldToLocal(this.tmpHandPos);
+    return this.tmpHandPos;
+  }
+
+  public setActiveWeapon(id: WeaponId): void {
+    this.activeWeaponId = id;
+    if (this.state.active) {
+      this.weaponRig.update(0, this.lastAimPitch, this.walkPhase, 0, true, this.getRightHandLocalAnchor());
+    }
+    this.weaponRig.setActiveWeapon(id, this.state.active);
+  }
+
+  public triggerWeaponRecoil(id: WeaponId): void {
+    this.weaponRig.triggerRecoil(id);
+  }
+
+  public setAimPitch(pitchRad: number): void {
+    if (Number.isFinite(pitchRad)) {
+      this.lastAimPitch = pitchRad;
+    }
+  }
+
+  /**
+   * Directly sets the on-foot player's horizontal facing yaw (driven by mouse look / PointerLock),
+   * rotating /models/player.glb and the attached weaponMount into the aim direction immediately.
+   */
+  public setAimYaw(yawRad: number): void {
+    if (!Number.isFinite(yawRad)) return;
+    this.state.heading = yawRad;
+    this.root.rotation.y = yawRad;
+  }
+
+  /**
+   * Attempts to exit the vehicle (when stopped/slow) or re-enter (when on foot near the vehicle).
+   */
+  public toggle(vehicleState: VehicleState): boolean {
+    if (!this.state.active) {
+      // Allow exiting only when vehicle is stopped or very slow and not flipped
+      if (vehicleState.speedKmh > 7.5 || vehicleState.flipped) {
+        return false;
+      }
+
+      // Ensure /models/player.glb is loaded & active (never leave capsule visible once GLB is mounted)
+      this.ensurePlayerGlbLoaded();
+      if (this.glbAvatarWrap) {
+        this.glbAvatarWrap.visible = true;
+        this.fallbackMeshGroup.visible = false;
+      }
+
+      // Spawn beside the driver's left door (fallback right side if blocked by rock or wall)
+      const rightX = Math.cos(vehicleState.heading);
+      const rightZ = -Math.sin(vehicleState.heading);
+      let spawnX = vehicleState.position.x - rightX * 2.15;
+      let spawnZ = vehicleState.position.z - rightZ * 2.15;
+
+      const isBlocked = (sx: number, sz: number): boolean => {
+        if (DESERT_ROCKS.some((r) => Math.hypot(sx - r.x, sz - r.z) < r.radius + 0.9)) {
+          return true;
+        }
+        return WORKSHOP_WALL_OBSTACLES.some((box) => {
+          const dx = sx - box.cx;
+          const dz = sz - box.cz;
+          const cosY = Math.cos(box.yaw);
+          const sinY = Math.sin(box.yaw);
+          const localX = dx * cosY - dz * sinY;
+          const localZ = dx * sinY + dz * cosY;
+          return (
+            Math.abs(localX) < box.halfW + PLAYER_RADIUS + 0.25 &&
+            Math.abs(localZ) < box.halfD + PLAYER_RADIUS + 0.25
+          );
+        });
+      };
+
+      if (isBlocked(spawnX, spawnZ)) {
+        spawnX = vehicleState.position.x + rightX * 2.15;
+        spawnZ = vehicleState.position.z + rightZ * 2.15;
+      }
+
+      this.state.active = true;
+      this.state.x = spawnX;
+      this.state.z = spawnZ;
+      this.state.y = sampleDriveableHeight(spawnX, spawnZ);
+      this.state.heading = vehicleState.heading;
+      this.state.distanceToVehicle = Math.hypot(
+        spawnX - vehicleState.position.x,
+        spawnZ - vehicleState.position.z,
+      );
+      this.state.canReenterVehicle = true;
+      this.state.canAdjustOwnTires = this.state.distanceToVehicle <= OWN_TIRE_INTERACT_DISTANCE_M;
+
+      this.root.position.set(this.state.x, this.state.y, this.state.z);
+      this.root.rotation.y = this.state.heading;
+      this.root.visible = true;
+      if (this.rigBones && !this.mixer) {
+        this.applyNaturalArmAndStridePose(0, 0, true);
+      }
+      this.weaponRig.update(0, this.lastAimPitch, this.walkPhase, 0, true, this.getRightHandLocalAnchor());
+      this.weaponRig.setActiveWeapon(this.activeWeaponId, true);
+      return true;
+    }
+
+    // Re-enter vehicle if within range
+    if (this.state.distanceToVehicle <= REENTER_DISTANCE_M) {
+      this.forceEnterVehicle();
+      return true;
+    }
+    return false;
+  }
+
+  public forceEnterVehicle(): void {
+    this.state.active = false;
+    this.state.canReenterVehicle = false;
+    this.state.canAdjustOwnTires = false;
+    this.root.visible = false;
+  }
+
+  /** Places the on-foot player cleanly on the ground at a specific world position (e.g. exiting a friend's car) */
+  public placeOnGround(x: number, y: number, z: number, heading: number): void {
+    this.state.active = true;
+    this.state.x = x;
+    this.state.y = y;
+    this.state.z = z;
+    this.state.heading = heading;
+    this.root.position.set(x, y, z);
+    this.root.rotation.y = heading;
+    this.root.visible = true;
+    this.weaponRig.setActiveWeapon(this.activeWeaponId, false);
+  }
+
+  /** Locks local player avatar inside a remote driver's cabin seat while riding as passenger */
+  public setSeatedInRemoteVehicle(seatPos: THREE.Vector3, vehicleYaw: number): void {
+    this.state.active = true;
+    this.state.x = seatPos.x;
+    this.state.y = seatPos.y - 0.55;
+    this.state.z = seatPos.z;
+    this.state.heading = vehicleYaw;
+    this.state.canReenterVehicle = false;
+    this.state.canAdjustOwnTires = false;
+    this.root.position.set(this.state.x, this.state.y, this.state.z);
+    this.root.rotation.y = vehicleYaw;
+    this.root.visible = true;
+    this.weaponRig.mountGroup.visible = false;
+  }
+
+  private resolveOrientedBox(box: OrientedBoxObstacle): void {
+    const cosY = Math.cos(box.yaw);
+    const sinY = Math.sin(box.yaw);
+    const dx = this.state.x - box.cx;
+    const dz = this.state.z - box.cz;
+    const localX = dx * cosY - dz * sinY;
+    const localZ = dx * sinY + dz * cosY;
+
+    const clampedX = clamp(localX, -box.halfW, box.halfW);
+    const clampedZ = clamp(localZ, -box.halfD, box.halfD);
+    const diffX = localX - clampedX;
+    const diffZ = localZ - clampedZ;
+    const distSq = diffX * diffX + diffZ * diffZ;
+
+    if (distSq >= PLAYER_RADIUS * PLAYER_RADIUS) return;
+
+    let pushLocalX = 0;
+    let pushLocalZ = 0;
+    if (distSq > 1e-6) {
+      const dist = Math.sqrt(distSq);
+      const pen = PLAYER_RADIUS - dist;
+      pushLocalX = (diffX / dist) * pen;
+      pushLocalZ = (diffZ / dist) * pen;
+    } else {
+      const penX = box.halfW - Math.abs(localX) + PLAYER_RADIUS;
+      const penZ = box.halfD - Math.abs(localZ) + PLAYER_RADIUS;
+      if (penX < penZ) {
+        pushLocalX = localX >= 0 ? penX : -penX;
+      } else {
+        pushLocalZ = localZ >= 0 ? penZ : -penZ;
+      }
+    }
+
+    this.state.x += pushLocalX * cosY + pushLocalZ * sinY;
+    this.state.z += -pushLocalX * sinY + pushLocalZ * cosY;
+  }
+
+  /**
+   * Updates grounded on-foot walking movement strictly relative to the player's current mouse-driven
+   * aim yaw (forward = aim direction along -Z, strafe = left/right along ±X), keeping /models/player.glb
+   * and weaponMount aligned to aimYaw with solid rock/workshop/vehicle collisions.
+   */
+  public update(
+    dt: number,
+    input: OnFootInput,
+    _camera: THREE.Camera,
+    vehicleState: VehicleState,
+    botObstacles: readonly RockObstacle[],
+  ): void {
+    if (!this.state.active) return;
+
+    // Horizontal forward & right axes derived directly from the player's mouse-driven aim yaw
+    const sinY = Math.sin(this.state.heading);
+    const cosY = Math.cos(this.state.heading);
+    const fwdX = -sinY;
+    const fwdZ = -cosY;
+    const rightX = cosY;
+    const rightZ = -sinY;
+
+    // moveZ: +1 = forward (W/Up), -1 = backward (S/Down); moveX: +1 = right strafe (D/Right), -1 = left strafe (A/Left)
+    let vx = fwdX * input.moveZ + rightX * input.moveX;
+    let vz = fwdZ * input.moveZ + rightZ * input.moveX;
+    const mag = Math.hypot(vx, vz);
+    const prevX = this.state.x;
+    const prevZ = this.state.z;
+
+    if (mag > 0.05) {
+      vx = (vx / mag) * WALK_SPEED_MS;
+      vz = (vz / mag) * WALK_SPEED_MS;
+      this.state.x += vx * dt;
+      this.state.z += vz * dt;
+    }
+
+    // Solid collisions: rocks, AI bots, player's own parked SUV, and enclosed workshop walls/pillars
+    const resolveCircle = (ox: number, oz: number, orad: number): void => {
+      const dx = this.state.x - ox;
+      const dz = this.state.z - oz;
+      const d = Math.hypot(dx, dz);
+      const minD = orad + PLAYER_RADIUS;
+      if (d < minD && d > 0.001) {
+        this.state.x = ox + (dx / d) * minD;
+        this.state.z = oz + (dz / d) * minD;
+      }
+    };
+
+    for (const r of DESERT_ROCKS) resolveCircle(r.x, r.z, r.radius);
+    for (const b of botObstacles) resolveCircle(b.x, b.z, b.radius);
+    resolveCircle(vehicleState.position.x, vehicleState.position.z, 1.55);
+    for (const wall of WORKSHOP_WALL_OBSTACLES) this.resolveOrientedBox(wall);
+
+    // Clamp to desert bounds
+    const rad = Math.hypot(this.state.x, this.state.z);
+    if (rad > WORLD_RADIUS - 10) {
+      const s = (WORLD_RADIUS - 10) / rad;
+      this.state.x *= s;
+      this.state.z *= s;
+    }
+
+    const actualSpeed = dt > 1e-4 ? Math.hypot(this.state.x - prevX, this.state.z - prevZ) / dt : 0;
+    const speedRatio = clamp(actualSpeed / WALK_SPEED_MS, 0, 1);
+
+    // Grounded terrain/slab height & vehicle proximity
+    this.state.y = sampleDriveableHeight(this.state.x, this.state.z);
+    this.state.distanceToVehicle = Math.hypot(
+      this.state.x - vehicleState.position.x,
+      this.state.z - vehicleState.position.z,
+    );
+    this.state.canReenterVehicle = this.state.distanceToVehicle <= REENTER_DISTANCE_M;
+    this.state.canAdjustOwnTires = this.state.distanceToVehicle <= OWN_TIRE_INTERACT_DISTANCE_M;
+
+    this.root.position.set(this.state.x, this.state.y, this.state.z);
+    this.root.rotation.y = this.state.heading;
+
+    // Drive AnimationMixer if GLB ships clips; otherwise animate skeleton bones (or subtle bob on fallback)
+    this.idlePhase += dt;
+    if (this.mixer) {
+      const targetWalk = speedRatio > 0.08 ? 1 : 0;
+      this.walkBlendWeight += (targetWalk - this.walkBlendWeight) * Math.min(1, 8.5 * dt);
+
+      if (this.idleAction && this.walkAction && this.walkAction !== this.idleAction) {
+        this.idleAction.setEffectiveWeight(1 - this.walkBlendWeight);
+        this.walkAction.setEffectiveWeight(this.walkBlendWeight);
+        this.walkAction.timeScale = clamp(0.65 + speedRatio * 0.6, 0.55, 1.35);
+      } else if (this.walkAction) {
+        this.walkAction.timeScale =
+          speedRatio > 0.08 ? clamp(0.65 + speedRatio * 0.6, 0.55, 1.35) : 0.2;
+      }
+
+      this.mixer.update(dt);
+      if (this.sanitizedClipArmSwing && this.rigBones) {
+        if (speedRatio > 0.08) {
+          this.walkPhase += dt * (7.2 + speedRatio * 4.0);
+        } else {
+          this.walkPhase *= Math.exp(-8 * dt);
+        }
+        this.applyNaturalArmAndStridePose(speedRatio, this.walkPhase, false);
+      }
+      this.bodyGroup.position.y = 0;
+      this.bodyGroup.rotation.set(0, 0, 0);
+      this.bodyGroup.scale.set(1, 1, 1);
+    } else if (this.rigBones && this.glbModelRoot) {
+      if (speedRatio > 0.08) {
+        this.walkPhase += dt * (7.2 + speedRatio * 4.0);
+      } else {
+        this.walkPhase *= Math.exp(-8 * dt);
+      }
+      this.applyNaturalArmAndStridePose(speedRatio, this.walkPhase, true);
+      this.bodyGroup.position.y =
+        speedRatio > 0.08 ? Math.abs(Math.sin(this.walkPhase)) * 0.045 * speedRatio : 0;
+      this.bodyGroup.rotation.set(0, 0, 0);
+      this.bodyGroup.scale.set(1, 1, 1);
+    } else {
+      if (speedRatio > 0.08) {
+        this.walkPhase += dt * (7.5 + speedRatio * 4.2);
+        this.bodyGroup.position.y = Math.abs(Math.sin(this.walkPhase)) * 0.072 * speedRatio;
+        this.bodyGroup.rotation.z = Math.sin(this.walkPhase) * 0.036 * speedRatio;
+        this.bodyGroup.rotation.x = 0.045 * speedRatio;
+        this.bodyGroup.scale.set(1, 1, 1);
+      } else {
+        this.walkPhase = 0;
+        const breath = Math.sin(this.idlePhase * 2.1);
+        this.bodyGroup.position.y = 0;
+        this.bodyGroup.rotation.z = 0;
+        this.bodyGroup.rotation.x = breath * 0.012;
+        this.bodyGroup.scale.set(1, 1 + breath * 0.011, 1);
+      }
+    }
+
+    // Sync weaponMount directly to the updated RightHand bone position (after skeleton pose!)
+    this.weaponRig.update(
+      dt,
+      this.lastAimPitch,
+      this.walkPhase,
+      speedRatio,
+      this.state.active,
+      this.getRightHandLocalAnchor(),
+    );
+  }
+
+  public dispose(): void {
+    this.isDisposed = true;
+    this.weaponRig.dispose();
+    this.mixer?.stopAllAction();
+    this.mixer = null;
+    this.root.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => m.dispose());
+        } else {
+          obj.material.dispose();
+        }
+      }
+    });
+  }
+}

@@ -1,0 +1,555 @@
+import type { HuntingHudState } from '../game/hunting.ts';
+import type { MultiplayerHudState } from '../game/multiplayer.ts';
+import type { WeaponHudState } from '../game/weapons.ts';
+import type { WeaponId } from '../lib/progression.ts';
+import { clamp } from '../lib/terrain.ts';
+import type { VehicleConfig, VehicleState } from '../lib/vehiclePhysics.ts';
+import type { TowHudState } from '../scene/towSystem.ts';
+
+export interface WorkshopHudState {
+  inWorkshopBay: boolean;
+  inHuntingShopZone?: boolean;
+  distanceM: number;
+  relativeAngleRad: number;
+  /** True briefly after player presses G / clicks Garage while outside the workshop bay */
+  showGoToWorkshopHint: boolean;
+  /** True when standing on foot beside player's own vehicle tires (not servicing a bot) */
+  canAdjustOwnTiresOnFoot?: boolean;
+  /** Direct on-foot active flag so weapon bar & optical scope never depend on tow/hunting state */
+  onFootActive?: boolean;
+}
+
+export interface HudActions {
+  onAirDown(): void;
+  onAirUp(): void;
+  onToggleDiffLock(): void;
+  onPrimaryRescueAction(): void;
+  onToggleOnFoot(): void;
+  onToggleGarage(): void;
+  onRecoverUpright(): void;
+  onToggleFullscreen(): void;
+  onInstallApp(): void;
+  onSelectWeapon(id: WeaponId): void;
+  onReloadWeapon(): void;
+  onToggleScope(): void;
+  onHuntingInteract(): void;
+  onOpenMultiplayer(): void;
+  onTogglePassengerRide(): void;
+}
+
+export class HudController {
+  private readonly speedEl: HTMLElement;
+  private readonly gearEl: HTMLElement;
+  private readonly rpmEl: HTMLElement;
+  private readonly rpmBarEl: HTMLElement;
+  private readonly psiEl: HTMLElement;
+  private readonly psiBarEl: HTMLElement;
+  private readonly psiWarnEl: HTMLElement;
+  private readonly diffBtnEl: HTMLButtonElement;
+  private readonly diffStateEl: HTMLElement;
+  private readonly diffHintEl: HTMLElement;
+  private readonly bogEl: HTMLElement;
+  private readonly bogBarEl: HTMLElement;
+  private readonly flipAlertEl: HTMLElement;
+  private readonly trapAlertEl: HTMLElement;
+  private readonly trapTextEl: HTMLElement;
+  private readonly distressBannerEl: HTMLElement;
+  private readonly distressArrowEl: HTMLElement;
+  private readonly distressTextEl: HTMLElement;
+  private readonly distressDistEl: HTMLElement;
+  private readonly rescueToastEl: HTMLElement;
+  private readonly rescueToastTextEl: HTMLElement;
+  private readonly cashEl: HTMLElement;
+  private readonly rescueCountEl: HTMLElement;
+  private readonly towBtnEl: HTMLButtonElement;
+  private readonly towLabelEl: HTMLElement;
+  private readonly towKeyEl: HTMLElement;
+  private readonly onFootBtnEl: HTMLButtonElement;
+  private readonly onFootLabelEl: HTMLElement;
+  private readonly towProgressWrapEl: HTMLElement;
+  private readonly towProgressBarEl: HTMLElement;
+
+  private readonly airDownBtn: HTMLButtonElement;
+  private readonly airUpBtn: HTMLButtonElement;
+  private readonly garageBtn: HTMLButtonElement;
+  private readonly recoverBtn: HTMLButtonElement;
+  private readonly fullscreenBtn: HTMLButtonElement;
+  private readonly fullscreenLabelEl: HTMLElement;
+  private readonly installAppBtn: HTMLButtonElement;
+  private readonly loadingPillEl: HTMLElement;
+  private readonly workshopBannerEl: HTMLElement;
+  private readonly workshopArrowEl: HTMLElement;
+  private readonly workshopTextEl: HTMLElement;
+  private readonly workshopDistEl: HTMLElement;
+
+  // Hunting & Weapons HUD elements
+  private readonly huntingBarEl: HTMLElement;
+  private readonly scopeOverlayEl: HTMLElement;
+  private readonly scopeZoomBadgeEl: HTMLElement;
+  private readonly footCrosshairEl: HTMLElement;
+  private readonly wpnBtns: Record<WeaponId, HTMLButtonElement>;
+  private readonly ammoMagEl: HTMLElement;
+  private readonly ammoResEl: HTMLElement;
+  private readonly reloadBtnEl: HTMLButtonElement;
+  private readonly scopeBtnEl: HTMLButtonElement;
+  private readonly carryStatusEl: HTMLElement;
+  private readonly trunkStatusEl: HTMLElement;
+  private readonly huntingInteractBtnEl: HTMLButtonElement;
+  private readonly huntingInteractLabelEl: HTMLElement;
+  private readonly mpBtnEl: HTMLButtonElement;
+  private readonly mpLabelEl: HTMLElement;
+  private readonly rideOfferBannerEl: HTMLElement;
+  private readonly rideOfferBtnEl: HTMLButtonElement;
+  private readonly rideOfferTextEl: HTMLElement;
+
+  private readonly onAirDownClick: () => void;
+  private readonly onAirUpClick: () => void;
+  private readonly onDiffClick: () => void;
+  private readonly onTowClick: () => void;
+  private readonly onFootClick: () => void;
+  private readonly onGarageClick: () => void;
+  private readonly onRecoverClick: () => void;
+  private readonly onFullscreenClick: () => void;
+  private readonly onInstallAppClick: () => void;
+
+  constructor(actions: HudActions) {
+    this.speedEl = document.getElementById('hud-speed')!;
+    this.gearEl = document.getElementById('hud-gear')!;
+    this.rpmEl = document.getElementById('hud-rpm')!;
+    this.rpmBarEl = document.getElementById('hud-rpm-bar')!;
+    this.psiEl = document.getElementById('hud-psi')!;
+    this.psiBarEl = document.getElementById('hud-psi-bar')!;
+    this.psiWarnEl = document.getElementById('hud-psi-warning')!;
+    this.diffBtnEl = document.getElementById('btn-difflock') as HTMLButtonElement;
+    this.diffStateEl = document.getElementById('hud-difflock-state')!;
+    this.diffHintEl = document.getElementById('hud-difflock-hint')!;
+    this.bogEl = document.getElementById('hud-bogging')!;
+    this.bogBarEl = document.getElementById('hud-bogging-bar')!;
+    this.flipAlertEl = document.getElementById('flip-alert')!;
+    this.trapAlertEl = document.getElementById('difflock-trap-alert')!;
+    this.trapTextEl = document.getElementById('difflock-trap-text')!;
+    this.distressBannerEl = document.getElementById('distress-banner')!;
+    this.distressArrowEl = document.getElementById('distress-arrow')!;
+    this.distressTextEl = document.getElementById('distress-text')!;
+    this.distressDistEl = document.getElementById('distress-distance')!;
+    this.rescueToastEl = document.getElementById('rescue-toast')!;
+    this.rescueToastTextEl = document.getElementById('rescue-toast-text')!;
+    this.cashEl = document.getElementById('hud-cash')!;
+    this.rescueCountEl = document.getElementById('hud-rescue-count')!;
+    this.towBtnEl = document.getElementById('btn-tow') as HTMLButtonElement;
+    this.towLabelEl = document.getElementById('hud-tow-label')!;
+    this.towKeyEl = document.getElementById('hud-tow-key')!;
+    this.onFootBtnEl = document.getElementById('btn-onfoot') as HTMLButtonElement;
+    this.onFootLabelEl = document.getElementById('hud-foot-label')!;
+    this.towProgressWrapEl = document.getElementById('hud-tow-progress-wrap')!;
+    this.towProgressBarEl = document.getElementById('hud-tow-progress-bar')!;
+    this.airDownBtn = document.getElementById('btn-air-down') as HTMLButtonElement;
+    this.airUpBtn = document.getElementById('btn-air-up') as HTMLButtonElement;
+    this.garageBtn = document.getElementById('btn-garage') as HTMLButtonElement;
+    this.recoverBtn = document.getElementById('btn-recover') as HTMLButtonElement;
+    this.fullscreenBtn = document.getElementById('btn-fullscreen') as HTMLButtonElement;
+    this.fullscreenLabelEl = document.getElementById('hud-fullscreen-label')!;
+    this.installAppBtn = document.getElementById('btn-install-app') as HTMLButtonElement;
+    this.loadingPillEl = document.getElementById('model-loading-pill')!;
+    this.workshopBannerEl = document.getElementById('workshop-banner')!;
+    this.workshopArrowEl = document.getElementById('workshop-arrow')!;
+    this.workshopTextEl = document.getElementById('workshop-text')!;
+    this.workshopDistEl = document.getElementById('workshop-distance')!;
+
+    this.huntingBarEl = document.getElementById('hunting-bar')!;
+    this.scopeOverlayEl = document.getElementById('scope-overlay')!;
+    this.scopeZoomBadgeEl = document.getElementById('scope-zoom-badge')!;
+    this.footCrosshairEl = document.getElementById('foot-crosshair')!;
+    this.wpnBtns = {
+      shotgun: document.getElementById('btn-wpn-shotgun') as HTMLButtonElement,
+      air_rifle: document.getElementById('btn-wpn-air-rifle') as HTMLButtonElement,
+      pistol: document.getElementById('btn-wpn-pistol') as HTMLButtonElement,
+    };
+    this.ammoMagEl = document.getElementById('hud-ammo-mag')!;
+    this.ammoResEl = document.getElementById('hud-ammo-res')!;
+    this.reloadBtnEl = document.getElementById('btn-reload') as HTMLButtonElement;
+    this.scopeBtnEl = document.getElementById('btn-scope') as HTMLButtonElement;
+    this.carryStatusEl = document.getElementById('hud-carry-status')!;
+    this.trunkStatusEl = document.getElementById('hud-trunk-status')!;
+    this.huntingInteractBtnEl = document.getElementById('btn-hunting-interact') as HTMLButtonElement;
+    this.huntingInteractLabelEl = document.getElementById('hud-hunting-interact-label')!;
+    this.mpBtnEl = document.getElementById('btn-multiplayer') as HTMLButtonElement;
+    this.mpLabelEl = document.getElementById('hud-mp-label')!;
+    this.rideOfferBannerEl = document.getElementById('ride-offer-banner')!;
+    this.rideOfferBtnEl = document.getElementById('btn-ride-offer') as HTMLButtonElement;
+    this.rideOfferTextEl = document.getElementById('ride-offer-text')!;
+
+    this.mpBtnEl?.addEventListener('click', () => {
+      actions.onOpenMultiplayer();
+      this.mpBtnEl.blur();
+    });
+    this.rideOfferBtnEl?.addEventListener('click', () => {
+      actions.onTogglePassengerRide();
+      this.rideOfferBtnEl.blur();
+    });
+
+    this.wpnBtns.shotgun.addEventListener('click', () => {
+      actions.onSelectWeapon('shotgun');
+      this.wpnBtns.shotgun.blur();
+    });
+    this.wpnBtns.air_rifle.addEventListener('click', () => {
+      actions.onSelectWeapon('air_rifle');
+      this.wpnBtns.air_rifle.blur();
+    });
+    this.wpnBtns.pistol.addEventListener('click', () => {
+      actions.onSelectWeapon('pistol');
+      this.wpnBtns.pistol.blur();
+    });
+    this.reloadBtnEl.addEventListener('click', () => {
+      actions.onReloadWeapon();
+      this.reloadBtnEl.blur();
+    });
+    this.scopeBtnEl.addEventListener('click', () => {
+      actions.onToggleScope();
+      this.scopeBtnEl.blur();
+    });
+    this.huntingInteractBtnEl.addEventListener('click', () => {
+      actions.onHuntingInteract();
+      this.huntingInteractBtnEl.blur();
+    });
+
+    this.onAirDownClick = () => {
+      actions.onAirDown();
+      this.airDownBtn.blur();
+    };
+    this.onAirUpClick = () => {
+      actions.onAirUp();
+      this.airUpBtn.blur();
+    };
+    this.onDiffClick = () => {
+      actions.onToggleDiffLock();
+      this.diffBtnEl.blur();
+    };
+    this.onTowClick = () => {
+      actions.onPrimaryRescueAction();
+      this.towBtnEl.blur();
+    };
+    this.onFootClick = () => {
+      actions.onToggleOnFoot();
+      this.onFootBtnEl.blur();
+    };
+    this.onGarageClick = () => {
+      actions.onToggleGarage();
+      this.garageBtn.blur();
+    };
+    this.onRecoverClick = () => {
+      actions.onRecoverUpright();
+      this.recoverBtn.blur();
+    };
+    this.onFullscreenClick = () => {
+      actions.onToggleFullscreen();
+      this.fullscreenBtn.blur();
+    };
+    this.onInstallAppClick = () => {
+      actions.onInstallApp();
+      this.installAppBtn.blur();
+    };
+
+    this.airDownBtn.addEventListener('click', this.onAirDownClick);
+    this.airUpBtn.addEventListener('click', this.onAirUpClick);
+    this.diffBtnEl.addEventListener('click', this.onDiffClick);
+    this.towBtnEl.addEventListener('click', this.onTowClick);
+    this.onFootBtnEl.addEventListener('click', this.onFootClick);
+    this.garageBtn.addEventListener('click', this.onGarageClick);
+    this.recoverBtn.addEventListener('click', this.onRecoverClick);
+    this.fullscreenBtn.addEventListener('click', this.onFullscreenClick);
+    this.installAppBtn.addEventListener('click', this.onInstallAppClick);
+  }
+
+  public setModelLoading(loading: boolean): void {
+    this.loadingPillEl.classList.toggle('hidden', !loading);
+  }
+
+  public setFullscreenState(isFullscreen: boolean): void {
+    this.fullscreenBtn.classList.toggle('is-active', isFullscreen);
+    this.fullscreenLabelEl.textContent = isFullscreen ? 'خروج من الملء' : 'ملء الشاشة';
+  }
+
+  public setInstallAvailable(available: boolean): void {
+    this.installAppBtn.classList.toggle('hidden', !available);
+  }
+
+  public update(
+    state: VehicleState,
+    config: VehicleConfig,
+    tow?: TowHudState,
+    workshop?: WorkshopHudState,
+    hunting?: HuntingHudState,
+    weapon?: WeaponHudState,
+    multiplayer?: MultiplayerHudState,
+  ): void {
+    const speedDisplay = Math.round(state.speedKmh);
+    this.speedEl.textContent = String(speedDisplay);
+    this.gearEl.textContent = state.gear;
+
+    const rpmRounded = Math.round(state.rpm / 10) * 10;
+    this.rpmEl.textContent = String(rpmRounded);
+    const rpmPct = clamp(((state.rpm - 700) / (6400 - 700)) * 100, 0, 100);
+    this.rpmBarEl.style.width = `${rpmPct.toFixed(1)}%`;
+
+    // Tire pressure
+    const psiDisplay = Math.round(state.tirePressure);
+    this.psiEl.textContent = String(psiDisplay);
+    const psiPct = clamp(
+      ((state.tirePressure - config.minTirePressure) /
+        (config.maxTirePressure - config.minTirePressure)) *
+        100,
+      0,
+      100,
+    );
+    this.psiBarEl.style.width = `${psiPct.toFixed(1)}%`;
+    this.psiWarnEl.classList.toggle('hidden', !state.sidewallWarning);
+
+    // Diff lock (مقفول / مفتوح / مقفل بالكراج للرنج روفر الأساسي) + >= 85% bogging prompt
+    const diffAllowed = config.diffLockAllowed;
+    this.diffBtnEl.disabled = !diffAllowed;
+    this.diffBtnEl.classList.toggle('locked', diffAllowed && state.diffLock);
+    this.diffBtnEl.classList.toggle('needs-lock', diffAllowed && state.diffLockTrapped);
+    this.diffStateEl.textContent = !diffAllowed
+      ? 'مقفل'
+      : state.diffLock
+        ? 'مقفول'
+        : 'مفتوح';
+    this.diffHintEl.textContent = !diffAllowed
+      ? 'غير متاح · افتحه من الكراج (G)'
+      : state.diffLock
+        ? state.needsSteerSaw
+          ? 'لف يمين ويسار مع الدعس للخروج'
+          : 'دفع رباعي مقفول · عزم إخراج عالي'
+        : state.diffLockTrapped
+          ? 'تغريز شديد! فعّل قفل الدفرنس (L) للخروج'
+          : 'دفرنس مفتوح · توجيه سلس';
+
+    // Bogging % (نسبة التغريز)
+    const bogPct = Math.round(clamp(state.bogging * 100, 0, 100));
+    this.bogEl.textContent = `${bogPct}%`;
+    this.bogBarEl.style.width = `${bogPct}%`;
+
+    if (bogPct >= 60) {
+      this.bogBarEl.style.backgroundColor = '#ef4444';
+      this.bogEl.style.color = '#fca5a5';
+    } else if (bogPct >= 28) {
+      this.bogBarEl.style.backgroundColor = '#f59e0b';
+      this.bogEl.style.color = '#fde68a';
+    } else {
+      this.bogBarEl.style.backgroundColor = '#f0b454';
+      this.bogEl.style.color = '#f7efe2';
+    }
+
+    // Flip recovery & deep-bog alerts (diff-lock trap vs steering-saw breakout hint)
+    this.flipAlertEl.classList.toggle('hidden', !state.flipped);
+    const showTrapBanner = !state.flipped && (state.diffLockTrapped || state.needsSteerSaw);
+    this.trapAlertEl.classList.toggle('hidden', !showTrapBanner);
+    this.trapAlertEl.classList.toggle('saw-hint', state.needsSteerSaw);
+    if (state.diffLockTrapped) {
+      this.trapTextEl.innerHTML = config.diffLockAllowed
+        ? 'تغريز شديد! فعّل قفل الدفرنس <kbd dir="ltr">L</kbd> للخروج'
+        : 'تغريز شديد! افتح قفل الدفرنس من الكراج <kbd dir="ltr">G</kbd> أو اضغط <kbd dir="ltr">R</kbd>';
+    } else if (state.needsSteerSaw) {
+      this.trapTextEl.innerHTML =
+        'لف يمين ويسار <kbd dir="ltr">A</kbd>/<kbd dir="ltr">D</kbd> مع الدعس للخروج من التغريز!';
+    }
+    this.recoverBtn.classList.toggle('urgent', state.flipped);
+
+    // Rescue, Economy (SAR) & On-Foot Controls HUD
+    if (tow) {
+      this.cashEl.textContent = `${tow.cashSar} ريال`;
+      this.rescueCountEl.textContent = String(tow.rescueCount);
+
+      const combinedToast =
+        multiplayer?.toastMessage ?? tow.toastMessage ?? hunting?.toastMessage ?? null;
+      const hasToast = combinedToast !== null;
+      this.rescueToastEl.classList.toggle('hidden', !hasToast);
+      if (combinedToast) {
+        this.rescueToastTextEl.textContent = combinedToast;
+      }
+
+      // Workshop & "بيع الصيد" Kiosk proximity banner
+      const inKiosk = Boolean(workshop?.inHuntingShopZone);
+      const showWorkshopWarning = Boolean(
+        workshop?.showGoToWorkshopHint && !workshop.inWorkshopBay && !inKiosk,
+      );
+      const showInsideWorkshopPrompt = Boolean(
+        (workshop?.inWorkshopBay || inKiosk) &&
+          !state.flipped &&
+          !showTrapBanner &&
+          !hasToast &&
+          !tow.isTowAttached,
+      );
+      const showWorkshopBanner =
+        !state.flipped && !hasToast && (showWorkshopWarning || showInsideWorkshopPrompt);
+
+      this.workshopBannerEl.classList.toggle('hidden', !showWorkshopBanner);
+      this.workshopBannerEl.classList.toggle('in-bay', Boolean(workshop?.inWorkshopBay || inKiosk));
+      this.garageBtn.classList.toggle('in-workshop', Boolean(workshop?.inWorkshopBay || inKiosk));
+
+      if (showWorkshopBanner && workshop) {
+        const wDeg = -(workshop.relativeAngleRad * 180) / Math.PI;
+        this.workshopArrowEl.style.transform = `rotate(${wDeg.toFixed(1)}deg)`;
+        this.workshopArrowEl.classList.toggle('hidden', workshop.inWorkshopBay || inKiosk);
+        this.workshopDistEl.classList.toggle('hidden', workshop.inWorkshopBay || inKiosk);
+        this.workshopDistEl.textContent = `${workshop.distanceM} م`;
+        this.workshopTextEl.textContent = inKiosk
+          ? 'كشك بيع الصيد — اضغط G أو E لبيع الصيد وتطوير الأسلحة والذخيرة'
+          : workshop.inWorkshopBay
+            ? 'داخل ورشة الكراج — اضغط G لفتح الكراج وتبديل المركبة'
+            : 'توجه إلى مبنى الورشة لتغيير السيارة أو التعديل';
+      }
+
+      const hasHigherAlert = state.flipped || showTrapBanner || hasToast || showWorkshopBanner;
+      const showDistress = !hasHigherAlert && tow.hasStrandedBot;
+      this.distressBannerEl.classList.toggle('hidden', !showDistress);
+
+      this.distressBannerEl.classList.toggle('mission-flat', tow.nearestMissionType === 'flat_tire');
+      this.distressBannerEl.classList.toggle('mission-fuel', tow.nearestMissionType === 'empty_fuel');
+
+      if (showDistress) {
+        const arrowDeg = -(tow.strandedRelativeAngleRad * 180) / Math.PI;
+        this.distressArrowEl.style.transform = `rotate(${arrowDeg.toFixed(1)}deg)`;
+        this.distressDistEl.textContent = `${tow.strandedDistanceM} م`;
+
+        if (tow.isTowAttached) {
+          this.distressTextEl.textContent = 'الواير مربوط — اسحب المركبة للخارج!';
+        } else if (tow.canServiceOnFoot && tow.serviceMissionType === 'flat_tire') {
+          this.distressTextEl.textContent = tow.isServicing
+            ? 'جاري نفخ الكفر...'
+            : 'اضغط مع الاستمرار على E لنفخ الكفر';
+        } else if (tow.canServiceOnFoot && tow.serviceMissionType === 'empty_fuel') {
+          this.distressTextEl.textContent = tow.isServicing
+            ? 'جاري تعبئة البنزين...'
+            : 'اضغط مع الاستمرار على E لتعبئة البنزين';
+        } else if (tow.nearestMissionType === 'flat_tire') {
+          this.distressTextEl.textContent =
+            !tow.onFootActive && tow.strandedDistanceM <= 13
+              ? 'توقف واضغط V للنزول ونفخ الكفر'
+              : 'سيارة كفرها منسم — انزل وانفخ الكفر';
+        } else if (tow.nearestMissionType === 'empty_fuel') {
+          this.distressTextEl.textContent =
+            !tow.onFootActive && tow.strandedDistanceM <= 13
+              ? 'توقف واضغط V للنزول وتعبئة البنزين'
+              : 'سيارة مقطوعة بنزين — انزل وعبّئها';
+        } else if (tow.canAttachTow) {
+          this.distressTextEl.textContent = 'قريب من السيارة المغرزة — اضغط T لربط الواير';
+        } else if (tow.nearestMissionType === 'stuck_sand' && !tow.hasWinch && tow.strandedDistanceM <= 14) {
+          this.distressTextEl.textContent = 'يلزم تركيب ونش سحب من الكراج (G) لسحب هذه السيارة';
+        } else {
+          this.distressTextEl.textContent = 'يوجد سيارة مغرزة — اتجه لإنقاذها';
+        }
+      }
+
+      // On-foot exit/enter button ("نزول" / "ركوب")
+      this.onFootBtnEl.disabled = !tow.canToggleOnFoot;
+      this.onFootBtnEl.classList.toggle('on-foot-active', tow.onFootActive);
+      this.onFootLabelEl.textContent = tow.onFootActive ? 'ركوب' : 'نزول';
+
+      // Contextual primary rescue button: Tow ("ربط الواير"/"فك الواير") OR On-Foot Repair ("نفخ الكفر"/"تعبئة بنزين")
+      if (tow.onFootActive) {
+        this.towBtnEl.disabled = !tow.canServiceOnFoot;
+        this.towBtnEl.classList.toggle('active-tow', tow.isServicing);
+        this.towBtnEl.classList.toggle('ready-tow', tow.canServiceOnFoot && !tow.isServicing);
+        this.towKeyEl.textContent = 'E';
+        if (tow.serviceMissionType === 'flat_tire') {
+          this.towLabelEl.textContent = tow.isServicing ? 'جاري النفخ...' : 'نفخ الكفر';
+        } else if (tow.serviceMissionType === 'empty_fuel') {
+          this.towLabelEl.textContent = tow.isServicing ? 'جاري التعبئة...' : 'تعبئة بنزين';
+        } else if (workshop?.canAdjustOwnTiresOnFoot) {
+          this.towKeyEl.textContent = 'E/Q';
+          this.towLabelEl.textContent = 'تنسيم / نفخ كفرك';
+        } else {
+          this.towLabelEl.textContent = 'اقترب للإصلاح';
+        }
+      } else {
+        this.towBtnEl.disabled = !tow.isTowAttached && !tow.canAttachTow;
+        this.towBtnEl.classList.toggle('active-tow', tow.isTowAttached);
+        this.towBtnEl.classList.toggle('ready-tow', !tow.isTowAttached && tow.canAttachTow);
+        this.towKeyEl.textContent = 'T';
+        this.towLabelEl.textContent = tow.isTowAttached
+          ? 'فك الواير'
+          : !tow.hasWinch
+            ? 'يلزم ونش (G)'
+            : 'ربط الواير';
+      }
+
+      const showProgress = tow.isTowAttached || (tow.canServiceOnFoot && tow.actionProgress > 0);
+      this.towProgressWrapEl.classList.toggle('hidden', !showProgress);
+      if (showProgress) {
+        this.towProgressBarEl.style.width = `${Math.round(tow.actionProgress * 100)}%`;
+      }
+    }
+
+    // On-foot Hunting Weapons, Fullscreen Optical Scope Reticle & Trunk Bar (independent of tow/hunting)
+    const isOnFoot = Boolean(workshop?.onFootActive ?? tow?.onFootActive);
+    const showHuntingBar = Boolean(isOnFoot && weapon);
+    const showScopeOverlay = Boolean(isOnFoot && weapon?.scoped);
+
+    this.huntingBarEl.classList.toggle('hidden', !showHuntingBar);
+    this.scopeOverlayEl.classList.toggle('hidden', !showScopeOverlay);
+    this.scopeOverlayEl.hidden = !showScopeOverlay;
+    this.scopeOverlayEl.style.display = showScopeOverlay ? 'flex' : 'none';
+
+    this.footCrosshairEl.classList.toggle('hidden', !Boolean(showHuntingBar && !showScopeOverlay));
+    this.footCrosshairEl.classList.toggle('hit', Boolean(weapon && weapon.hitMarkerTimer > 0));
+
+    if (showHuntingBar && weapon) {
+      this.wpnBtns.shotgun.classList.toggle('active', weapon.activeWeapon === 'shotgun');
+      this.wpnBtns.air_rifle.classList.toggle('active', weapon.activeWeapon === 'air_rifle');
+      this.wpnBtns.pistol.classList.toggle('active', weapon.activeWeapon === 'pistol');
+
+      this.ammoMagEl.textContent = weapon.reloading ? '...' : String(weapon.ammoInMag);
+      this.ammoResEl.textContent = String(weapon.ammoReserve);
+      this.scopeBtnEl.disabled = !weapon.supportsScope;
+      this.scopeBtnEl.classList.toggle('locked', weapon.scoped);
+      this.scopeZoomBadgeEl.textContent = `منظار ${weapon.scopeZoom.toFixed(1)}×`;
+
+      if (hunting) {
+        this.carryStatusEl.textContent = `معك: ${hunting.carriedWeight}/${hunting.carriedCapacity}`;
+        this.trunkStatusEl.textContent = `الشنطة: ${hunting.trunkWeight}/${hunting.trunkCapacity}`;
+
+        const hasAction =
+          hunting.canLoadTrunk || hunting.canHarvest || hunting.canCaptureLivePigeon;
+        this.huntingInteractBtnEl.classList.toggle('hidden', !hasAction);
+        if (hasAction) {
+          this.huntingInteractLabelEl.textContent = hunting.harvestLabel;
+          this.huntingInteractBtnEl.classList.toggle('ready-tow', !hunting.trunkFullWarning);
+        }
+      } else {
+        this.huntingInteractBtnEl.classList.add('hidden');
+      }
+    }
+
+    // Online Co-op Multiplayer status button & shared passenger ride prompt
+    if (multiplayer && this.mpBtnEl && this.mpLabelEl) {
+      this.mpBtnEl.classList.toggle('is-online', multiplayer.connected);
+      this.mpLabelEl.textContent = multiplayer.connected
+        ? `أونلاين · ${multiplayer.players.length}/4 (${multiplayer.roomCode})`
+        : 'أونلاين (4 لاعبين)';
+
+      const isPassenger = multiplayer.localMode === 'passenger';
+      const offer = multiplayer.nearbyRideOffer;
+      const showRidePrompt = isPassenger || Boolean(offer);
+      this.rideOfferBannerEl?.classList.toggle('hidden', !showRidePrompt);
+      if (isPassenger && this.rideOfferTextEl) {
+        this.rideOfferTextEl.textContent = `راكب مع ${multiplayer.ridingDriverName ?? 'السائق'} — نزول`;
+      } else if (offer && this.rideOfferTextEl) {
+        this.rideOfferTextEl.textContent = `اركب مع ${offer.driverName} (${offer.vehicleNameAr})`;
+      }
+    }
+  }
+
+  public dispose(): void {
+    this.airDownBtn.removeEventListener('click', this.onAirDownClick);
+    this.airUpBtn.removeEventListener('click', this.onAirUpClick);
+    this.diffBtnEl.removeEventListener('click', this.onDiffClick);
+    this.towBtnEl.removeEventListener('click', this.onTowClick);
+    this.onFootBtnEl.removeEventListener('click', this.onFootClick);
+    this.garageBtn.removeEventListener('click', this.onGarageClick);
+    this.recoverBtn.removeEventListener('click', this.onRecoverClick);
+    this.fullscreenBtn.removeEventListener('click', this.onFullscreenClick);
+    this.installAppBtn.removeEventListener('click', this.onInstallAppClick);
+  }
+}

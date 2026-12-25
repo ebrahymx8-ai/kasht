@@ -1,0 +1,1179 @@
+import './styles.css';
+import * as THREE from 'three';
+import {
+  clamp,
+  clampCameraAgainstWorkshop,
+  HUNTING_SHOP_ZONE,
+  sampleDriveableHeight,
+  WORKSHOP_ZONE,
+} from './lib/terrain.ts';
+import {
+  getVehicleInteriorId,
+  getVehiclePaintId,
+  getVehiclePlateConfig,
+  getVehicleRimId,
+  loadPlayerProgress,
+  resetPlayerProgressStorage,
+} from './lib/progression.ts';
+import {
+  buildEffectivePhysicsOverrides,
+  getInteriorSwatch,
+  getPaintSwatch,
+  getRimSwatch,
+  getVehicleSpec,
+  type VehicleId,
+} from './lib/vehicles.ts';
+import { VehiclePhysics } from './lib/vehiclePhysics.ts';
+import { createDesertEnvironment } from './scene/desertEnvironment.ts';
+import { createOffroadRig } from './scene/offroadRig.ts';
+import { SandDustSystem, TireTrackSystem } from './scene/effects.ts';
+import { AiBotManager } from './scene/aiBots.ts';
+import { TowSystem } from './scene/towSystem.ts';
+import { PlayerOnFootController } from './scene/playerOnFoot.ts';
+import { DesertHuntingSystem, type HuntingHudState } from './game/hunting.ts';
+import { MultiplayerManager, type MultiplayerHudState } from './game/multiplayer.ts';
+import { WeaponSystem, type WeaponHudState } from './game/weapons.ts';
+import { InputController } from './ui/controls.ts';
+import { HudController } from './ui/hud.ts';
+import { GarageController } from './ui/garage.ts';
+import { HuntingShopController } from './ui/huntingShop.ts';
+import { MultiplayerModalController } from './ui/multiplayerUi.ts';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  readonly userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
+
+interface CameraPreset {
+  /** Multiplier applied to active vehicle bounding radius */
+  distMult: number;
+  heightMult: number;
+  minDist: number;
+  maxDist: number;
+  minHeight: number;
+  maxHeight: number;
+  lookAhead: number;
+  lookHeight: number;
+  sideOffset: number;
+  baseFov: number;
+}
+
+const CAMERA_PRESETS: CameraPreset[] = [
+  // Balanced hero desert chase camera (~8.5m-9.6m back, ~3.5m-4.0m up, 48 deg FOV for dominant presence)
+  {
+    distMult: 3.15,
+    heightMult: 1.34,
+    minDist: 8.4,
+    maxDist: 9.8,
+    minHeight: 3.45,
+    maxHeight: 4.15,
+    lookAhead: 1.5,
+    lookHeight: 1.05,
+    sideOffset: 0,
+    baseFov: 48,
+  },
+  // Low suspension & wheel-action angle (close hero framing for tires, tracks & suspension travel)
+  {
+    distMult: 2.3,
+    heightMult: 0.82,
+    minDist: 6.0,
+    maxDist: 7.2,
+    minHeight: 2.05,
+    maxHeight: 2.6,
+    lookAhead: 0.9,
+    lookHeight: 0.88,
+    sideOffset: 1.85,
+    baseFov: 46,
+  },
+  // Wide dune vista (~10.5m-11.5m back, ~4.2m-4.7m up)
+  {
+    distMult: 3.95,
+    heightMult: 1.62,
+    minDist: 10.4,
+    maxDist: 11.4,
+    minHeight: 4.2,
+    maxHeight: 4.7,
+    lookAhead: 2.4,
+    lookHeight: 1.15,
+    sideOffset: 0,
+    baseFov: 52,
+  },
+];
+
+function isFiniteVec3(v: THREE.Vector3): boolean {
+  return Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
+}
+
+function formatErrorSummary(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message || err.name;
+  }
+  return typeof err === 'string' ? err : 'خطأ غير متوقع أثناء التشغيل';
+}
+
+function createRecoveryBannerController(): {
+  show(detail: string): void;
+  hide(): void;
+} {
+  const bannerEl = document.getElementById('webgl-error-banner');
+  const detailEl = document.getElementById('webgl-error-detail');
+  const reloadBtn = document.getElementById('btn-webgl-reload');
+  const resetReloadBtn = document.getElementById('btn-webgl-reset-reload');
+
+  reloadBtn?.addEventListener('click', () => {
+    window.location.reload();
+  });
+  resetReloadBtn?.addEventListener('click', () => {
+    resetPlayerProgressStorage();
+    window.location.reload();
+  });
+
+  return {
+    show(detail: string) {
+      if (detailEl && detail) {
+        detailEl.textContent = detail;
+      }
+      if (bannerEl) {
+        bannerEl.hidden = false;
+        bannerEl.classList.remove('hidden');
+      }
+    },
+    hide() {
+      if (bannerEl) {
+        bannerEl.classList.add('hidden');
+        bannerEl.hidden = true;
+      }
+    },
+  };
+}
+
+function bootstrap(): void {
+  const recoveryBanner = createRecoveryBannerController();
+  const loggedErrorKeys = new Set<string>();
+  const logSubsystemError = (key: string, message: string, err: unknown): void => {
+    if (loggedErrorKeys.has(key)) return;
+    loggedErrorKeys.add(key);
+    console.error(`[desert-offroad] ${message}`, err);
+  };
+
+  window.addEventListener('error', (event) => {
+    console.error(
+      `[desert-offroad] Uncaught error at ${event.filename || 'unknown'}:${event.lineno}:${event.colno}:`,
+      event.error ?? event.message,
+    );
+  });
+  window.addEventListener('unhandledrejection', (event) => {
+    console.error('[desert-offroad] Unhandled promise rejection:', event.reason);
+  });
+
+  const canvas = document.getElementById('scene-canvas') as HTMLCanvasElement | null;
+  if (!canvas) {
+    const msg = 'تعذّر العثور على عنصر العرض ثلاثي الأبعاد (#scene-canvas).';
+    console.error(`[desert-offroad] ${msg}`);
+    recoveryBanner.show(msg);
+    return;
+  }
+
+  let renderer: THREE.WebGLRenderer;
+  try {
+    renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(Math.max(1, window.innerWidth), Math.max(1, window.innerHeight));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.96;
+  } catch (err) {
+    console.error('[desert-offroad] WebGLRenderer initialization failed:', err);
+    recoveryBanner.show(
+      `تعذّر تشغيل محرك الرسوميات WebGL (${formatErrorSummary(err)}). تأكد من تفعيل تسريع الرسوميات ثم أعد التحميل.`,
+    );
+    return;
+  }
+
+  let webglContextLost = false;
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    webglContextLost = true;
+    console.error('[desert-offroad] WebGL context lost on #scene-canvas.');
+    recoveryBanner.show(
+      'فُقد سياق العرض ثلاثي الأبعاد (WebGL Context Lost). اضغط "إعادة التحميل" لاستعادة المشهد.',
+    );
+  });
+  canvas.addEventListener('webglcontextrestored', () => {
+    webglContextLost = false;
+    console.info('[desert-offroad] WebGL context restored on #scene-canvas.');
+    recoveryBanner.hide();
+    onResize();
+  });
+
+  const scene = new THREE.Scene();
+
+  const camera = new THREE.PerspectiveCamera(
+    CAMERA_PRESETS[0].baseFov,
+    Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight),
+    0.2,
+    1200,
+  );
+
+  // 1. Load persisted player progress safely (guarded against malformed localStorage)
+  const progress = loadPlayerProgress();
+  const initialSpec = getVehicleSpec(progress.activeVehicleId);
+
+  // 2. Core simulation (fixedDt = 1/120 decoupled from render FPS)
+  const physics = new VehiclePhysics({
+    fixedDt: 1 / 120,
+    ...buildEffectivePhysicsOverrides(initialSpec, progress.upgrades),
+  });
+
+  // 3. Core desert environment (lighting, sky, terrain, workshop) + player rig FIRST
+  const environment = createDesertEnvironment(scene);
+  const rig = createOffroadRig(physics.config);
+  scene.add(rig.root);
+
+  const tireTracks = new TireTrackSystem(scene);
+  const sandDust = new SandDustSystem(scene);
+  const aiBots = new AiBotManager(scene);
+  const towSystem = new TowSystem(scene, aiBots, progress);
+  const onFoot = new PlayerOnFootController(scene);
+
+  // Hunting, weapon & online multiplayer systems are initialized AFTER initial vehicle spawn inside try/catch guards
+  let huntingSystem: DesertHuntingSystem | null = null;
+  let weaponSystem: WeaponSystem | null = null;
+  let huntingShop: HuntingShopController | null = null;
+  let multiplayer: MultiplayerManager | null = null;
+  let mpModal: MultiplayerModalController | null = null;
+  let lastMultiplayerHud: MultiplayerHudState | undefined;
+
+  // Camera & on-foot mouse-look state
+  let cameraPresetIdx = 0;
+  let cameraYaw = physics.state.heading;
+  let userOrbitYaw = 0;
+  let footYaw = physics.state.heading;
+  let footAimPitch = 0;
+  let isDragging = false;
+  let lastPointerX = 0;
+  let lastPointerY = 0;
+  let lastFreeCursorX: number | null = null;
+  let lastFreeCursorY: number | null = null;
+  let pointerDragDist = 0;
+  const smoothCamPos = new THREE.Vector3(0, 4.2, 8.8);
+  const smoothLookAt = new THREE.Vector3(0, 1.1, -1.5);
+
+  const isCanvasPointerLocked = (): boolean => document.pointerLockElement === canvas;
+
+  const exitCanvasPointerLock = (): void => {
+    try {
+      if (document.pointerLockElement === canvas && document.exitPointerLock) {
+        document.exitPointerLock();
+      }
+    } catch {
+      // Ignore pointer lock exit errors cleanly
+    }
+  };
+
+  const requestCanvasPointerLock = (): void => {
+    try {
+      if (!isCanvasPointerLocked() && typeof canvas.requestPointerLock === 'function') {
+        const maybePromise = canvas.requestPointerLock() as unknown as Promise<void> | undefined;
+        if (maybePromise && typeof maybePromise.catch === 'function') {
+          void maybePromise.catch(() => {});
+        }
+      }
+    } catch {
+      // Fallback cursor/drag look handles environments where PointerLock is blocked
+    }
+  };
+
+  const applyOnFootMouseDelta = (dx: number, dy: number): void => {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    const clampedDx = clamp(dx, -120, 120);
+    const clampedDy = clamp(dy, -120, 120);
+    const sens = weaponSystem?.isScoped() ? 0.0022 : 0.0052;
+    footYaw -= clampedDx * sens;
+    footAimPitch = clamp(footAimPitch - clampedDy * sens * 0.72, -0.52, 0.48);
+    onFoot.setAimYaw(footYaw);
+    onFoot.setAimPitch(footAimPitch);
+  };
+
+  // Mouse look (PointerLock + drag + free-cursor fallback), left-click shoot & Right-Click scope toggle
+  window.addEventListener('pointerdown', (e) => {
+    if (e.button === 2 && onFoot.state.active && !isAnyModalOpen()) {
+      e.preventDefault();
+      handleToggleScope();
+    }
+  });
+  window.addEventListener('contextmenu', (e) => {
+    if (onFoot.state.active && !isAnyModalOpen()) {
+      e.preventDefault();
+    }
+  });
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (onFoot.state.active && !isAnyModalOpen()) {
+      if (isCanvasPointerLocked()) {
+        // Immediate shot while pointer-locked
+        handleFireWeapon();
+        return;
+      }
+      requestCanvasPointerLock();
+    }
+    isDragging = true;
+    lastPointerX = e.clientX;
+    lastPointerY = e.clientY;
+    pointerDragDist = 0;
+  });
+  window.addEventListener('pointerup', (e) => {
+    if (
+      isDragging &&
+      e.button === 0 &&
+      pointerDragDist < 6 &&
+      onFoot.state.active &&
+      !isAnyModalOpen()
+    ) {
+      handleFireWeapon();
+    }
+    isDragging = false;
+  });
+  window.addEventListener('pointermove', (e) => {
+    // 1. On-foot PointerLock mouse look (direct movementX/movementY -> turns /models/player.glb)
+    if (onFoot.state.active && !isAnyModalOpen() && isCanvasPointerLocked()) {
+      applyOnFootMouseDelta(e.movementX, e.movementY);
+      return;
+    }
+
+    // 2. Active mouse drag (driving orbit OR on-foot drag aim fallback)
+    if (isDragging) {
+      const dx = e.clientX - lastPointerX;
+      const dy = e.clientY - lastPointerY;
+      lastPointerX = e.clientX;
+      lastPointerY = e.clientY;
+      pointerDragDist += Math.hypot(dx, dy);
+      if (onFoot.state.active && !isAnyModalOpen()) {
+        applyOnFootMouseDelta(dx, dy);
+      } else {
+        userOrbitYaw -= dx * 0.006;
+      }
+      return;
+    }
+
+    // 3. On-foot free-cursor delta fallback (turns player directly without needing a click/drag)
+    if (onFoot.state.active && !isAnyModalOpen()) {
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest('#hud, #hunting-bar, #controls-hint, .garage-backdrop')) {
+        lastFreeCursorX = e.clientX;
+        lastFreeCursorY = e.clientY;
+        return;
+      }
+      if (lastFreeCursorX !== null && lastFreeCursorY !== null) {
+        const dx = e.clientX - lastFreeCursorX;
+        const dy = e.clientY - lastFreeCursorY;
+        if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
+          applyOnFootMouseDelta(dx, dy);
+        }
+      }
+      lastFreeCursorX = e.clientX;
+      lastFreeCursorY = e.clientY;
+    } else {
+      lastFreeCursorX = null;
+      lastFreeCursorY = null;
+    }
+  });
+  document.addEventListener('pointerlockchange', () => {
+    lastFreeCursorX = null;
+    lastFreeCursorY = null;
+  });
+
+  const recoverUpright = (): void => {
+    if (onFoot.state.active) return;
+    // Clean in-place upright recovery (F / "إعادة الوضع الطبيعي")
+    physics.recoverUpright();
+    sandDust.clear();
+  };
+
+  const resetRig = (): void => {
+    // Full reset back to starting desert basin (R)
+    exitCanvasPointerLock();
+    onFoot.forceEnterVehicle();
+    towSystem.detach();
+    towSystem.setButtonServiceActive(false);
+    physics.setExternalForce(0, 0);
+    physics.reset(0, 0, 0);
+    tireTracks.clear();
+    sandDust.clear();
+    cameraYaw = 0;
+    footYaw = 0;
+    footAimPitch = 0;
+    userOrbitYaw = 0;
+  };
+
+  const handleTogglePassengerRide = (): boolean => {
+    if (!multiplayer) return false;
+    const res = multiplayer.togglePassengerRide(onFoot.state);
+    if (res.action === 'boarded') {
+      exitCanvasPointerLock();
+      weaponSystem?.exitScope();
+      return true;
+    }
+    if (res.action === 'exited' && res.exitPos) {
+      onFoot.placeOnGround(res.exitPos.x, res.exitPos.y, res.exitPos.z, res.exitPos.yaw);
+      footYaw = res.exitPos.yaw;
+      footAimPitch = 0;
+      return true;
+    }
+    return false;
+  };
+
+  const handleToggleOnFoot = (): void => {
+    // 1. If riding as passenger in a teammate's vehicle, V exits safely beside their vehicle
+    if (multiplayer?.isLocalPassenger()) {
+      handleTogglePassengerRide();
+      return;
+    }
+    // 2. If on foot near a teammate's driven vehicle (and closer than own car), V boards as passenger
+    if (onFoot.state.active && lastMultiplayerHud?.nearbyRideOffer) {
+      const offer = lastMultiplayerHud.nearbyRideOffer;
+      if (!onFoot.state.canReenterVehicle || offer.distanceM < onFoot.state.distanceToVehicle) {
+        if (handleTogglePassengerRide()) return;
+      }
+    }
+
+    const toggled = onFoot.toggle(physics.state);
+    if (toggled) {
+      towSystem.setButtonServiceActive(false);
+      if (onFoot.state.active) {
+        footYaw = onFoot.state.heading;
+        footAimPitch = 0;
+        lastFreeCursorX = null;
+        lastFreeCursorY = null;
+        onFoot.setAimYaw(footYaw);
+        onFoot.setAimPitch(footAimPitch);
+        if (weaponSystem) {
+          onFoot.setActiveWeapon(weaponSystem.getActiveWeapon());
+        }
+      } else {
+        exitCanvasPointerLock();
+        cameraYaw = footYaw;
+        userOrbitYaw = 0;
+        lastFreeCursorX = null;
+        lastFreeCursorY = null;
+        weaponSystem?.exitScope();
+      }
+    }
+  };
+
+  const selectActiveWeapon = (id: import('./lib/progression.ts').WeaponId): void => {
+    weaponSystem?.selectWeapon(id);
+    onFoot.setActiveWeapon(id);
+    if (weaponSystem && !weaponSystem.isScoped() && onFoot.state.active) {
+      camera.fov = 58;
+      camera.updateProjectionMatrix();
+    }
+  };
+
+  const handleToggleScope = (): void => {
+    if (!onFoot.state.active || isAnyModalOpen() || !weaponSystem) return;
+    const isNowScoped = weaponSystem.toggleScope();
+    camera.fov = isNowScoped ? weaponSystem.getTargetFov(58) : 58;
+    camera.updateProjectionMatrix();
+    if (weaponSystem.getActiveWeapon() === 'air_rifle') {
+      onFoot.setActiveWeapon('air_rifle');
+    }
+  };
+
+  const handleFireWeapon = (): void => {
+    if (!onFoot.state.active || isAnyModalOpen() || !weaponSystem) return;
+    const fired = weaponSystem.fire(camera, huntingSystem);
+    if (fired) {
+      onFoot.triggerWeaponRecoil(weaponSystem.getActiveWeapon());
+    }
+  };
+
+  const handlePrimaryRescueAction = (): void => {
+    if (onFoot.state.active) {
+      towSystem.toggleButtonService();
+    } else {
+      towSystem.toggleAttach(physics.state, false);
+    }
+  };
+
+  const applyActiveVehicleAndUpgrades = (vehicleId: VehicleId, reloadModel: boolean): void => {
+    const spec = getVehicleSpec(vehicleId);
+    const paintHex = getPaintSwatch(getVehiclePaintId(progress, vehicleId)).hex;
+    const interiorHex = getInteriorSwatch(getVehicleInteriorId(progress, vehicleId)).hex;
+    const rim = getRimSwatch(getVehicleRimId(progress, vehicleId));
+    const plate = getVehiclePlateConfig(progress, vehicleId);
+    physics.applyConfigOverrides(buildEffectivePhysicsOverrides(spec, progress.upgrades));
+    if (reloadModel) {
+      rig.setVehicle(spec, {
+        paintHex,
+        interiorHex,
+        rim,
+        plate,
+        ownedVehicleIds: progress.ownedVehicles,
+        onLoadingChange: (loading) => hud.setModelLoading(loading),
+      });
+    }
+  };
+
+  const garage = new GarageController(progress, {
+    onVehicleSelected: (vehicleId) => {
+      onFoot.forceEnterVehicle();
+      towSystem.detach();
+      applyActiveVehicleAndUpgrades(vehicleId, true);
+    },
+    onPaintChanged: (vehicleId, paintId) => {
+      if (vehicleId === progress.activeVehicleId) {
+        rig.setPaintColor(getPaintSwatch(paintId).hex);
+      }
+    },
+    onInteriorChanged: (vehicleId, interiorId) => {
+      if (vehicleId === progress.activeVehicleId) {
+        rig.setInteriorColor(getInteriorSwatch(interiorId).hex);
+      }
+    },
+    onRimChanged: (vehicleId, rimId) => {
+      if (vehicleId === progress.activeVehicleId) {
+        rig.setRimColor(getRimSwatch(rimId));
+      }
+    },
+    onPlateChanged: (vehicleId, plate) => {
+      if (vehicleId === progress.activeVehicleId) {
+        rig.setLicensePlate(plate);
+      }
+    },
+    onUpgradesChanged: () => {
+      applyActiveVehicleAndUpgrades(progress.activeVehicleId, false);
+    },
+  });
+
+  const isAnyModalOpen = (): boolean =>
+    garage.isOpen() || Boolean(huntingShop?.isOpen()) || Boolean(mpModal?.isOpen());
+  const closeAllModals = (): void => {
+    garage.close();
+    huntingShop?.close();
+    mpModal?.close();
+  };
+
+  const handleOpenMultiplayer = (): void => {
+    if (!mpModal) return;
+    if (mpModal.isOpen()) {
+      mpModal.close();
+      return;
+    }
+    closeAllModals();
+    exitCanvasPointerLock();
+    weaponSystem?.exitScope();
+    mpModal.open(lastMultiplayerHud);
+  };
+
+  let workshopHintTimer = 0;
+
+  const isPlayerInWorkshopBay = (): boolean => {
+    const px = onFoot.state.active ? onFoot.state.x : physics.state.position.x;
+    const pz = onFoot.state.active ? onFoot.state.z : physics.state.position.z;
+    return Math.hypot(px - WORKSHOP_ZONE.x, pz - WORKSHOP_ZONE.z) <= WORKSHOP_ZONE.radius;
+  };
+
+  const isPlayerInHuntingShop = (): boolean => {
+    const px = onFoot.state.active ? onFoot.state.x : physics.state.position.x;
+    const pz = onFoot.state.active ? onFoot.state.z : physics.state.position.z;
+    return Math.hypot(px - HUNTING_SHOP_ZONE.x, pz - HUNTING_SHOP_ZONE.z) <= HUNTING_SHOP_ZONE.radius;
+  };
+
+  const handleToggleGarage = (): void => {
+    if (garage.isOpen()) {
+      garage.close();
+      return;
+    }
+    if (huntingShop?.isOpen()) {
+      huntingShop.close();
+      return;
+    }
+    if (isPlayerInHuntingShop() && huntingShop) {
+      exitCanvasPointerLock();
+      weaponSystem?.exitScope();
+      huntingShop.open('sell');
+      return;
+    }
+    if (!isPlayerInWorkshopBay()) {
+      // Location-gated: outside workshop bay, do NOT open Garage — show Arabic direction hint instead
+      workshopHintTimer = 5.5;
+      return;
+    }
+    workshopHintTimer = 0;
+    exitCanvasPointerLock();
+    weaponSystem?.exitScope();
+    garage.open();
+  };
+
+  const handleInteractKiosk = (): boolean => {
+    if (!huntingShop || !isPlayerInHuntingShop()) return false;
+    if (huntingShop.isOpen()) {
+      huntingShop.close();
+    } else {
+      exitCanvasPointerLock();
+      weaponSystem?.exitScope();
+      huntingShop.open('sell');
+    }
+    return true;
+  };
+
+  let lastCanServiceBotOnFoot = false;
+  let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+
+  const isDocumentFullscreen = (): boolean => {
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    return Boolean(document.fullscreenElement || doc.webkitFullscreenElement);
+  };
+
+  const handleToggleFullscreen = (): void => {
+    const doc = document as Document & {
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const rootEl = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+
+    try {
+      if (isDocumentFullscreen()) {
+        if (document.exitFullscreen) {
+          void document.exitFullscreen().catch(() => {});
+        } else if (doc.webkitExitFullscreen) {
+          void doc.webkitExitFullscreen();
+        }
+      } else if (rootEl.requestFullscreen) {
+        void rootEl.requestFullscreen().catch(() => {});
+      } else if (rootEl.webkitRequestFullscreen) {
+        void rootEl.webkitRequestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen permission errors cleanly
+    }
+  };
+
+  const handleInstallApp = (): void => {
+    if (!deferredInstallPrompt) return;
+    const promptEvent = deferredInstallPrompt;
+    deferredInstallPrompt = null;
+    void promptEvent
+      .prompt()
+      .then(() => promptEvent.userChoice)
+      .then(() => {
+        hud.setInstallAvailable(false);
+      })
+      .catch(() => {
+        hud.setInstallAvailable(false);
+      });
+  };
+
+  // Controls & HUD
+  const inputController = new InputController({
+    onAirPressureDelta: (delta) => physics.adjustTirePressure(delta),
+    onToggleDiffLock: () => physics.toggleDiffLock(),
+    onToggleTow: () => towSystem.toggleAttach(physics.state, onFoot.state.active),
+    onToggleOnFoot: handleToggleOnFoot,
+    onToggleGarage: handleToggleGarage,
+    onCloseModals: closeAllModals,
+    onRecoverUpright: recoverUpright,
+    onReset: resetRig,
+    onCycleCamera: () => {
+      cameraPresetIdx = (cameraPresetIdx + 1) % CAMERA_PRESETS.length;
+      userOrbitYaw = 0;
+    },
+    onToggleFullscreen: handleToggleFullscreen,
+    onSelectWeapon: selectActiveWeapon,
+    onToggleScope: handleToggleScope,
+    onFireWeapon: handleFireWeapon,
+    onReloadWeapon: () => weaponSystem?.reload(),
+    onHuntingInteract: () => huntingSystem?.triggerOnFootInteract(onFoot.state, physics.state),
+    onInteractKiosk: handleInteractKiosk,
+    isOnFoot: () => onFoot.state.active,
+    canAdjustOwnTiresOnFoot: () =>
+      onFoot.state.active && onFoot.state.canAdjustOwnTires && !lastCanServiceBotOnFoot,
+    isModalOpen: isAnyModalOpen,
+  });
+
+  const hud = new HudController({
+    onAirDown: () => physics.adjustTirePressure(-5),
+    onAirUp: () => physics.adjustTirePressure(5),
+    onToggleDiffLock: () => physics.toggleDiffLock(),
+    onPrimaryRescueAction: handlePrimaryRescueAction,
+    onToggleOnFoot: handleToggleOnFoot,
+    onToggleGarage: handleToggleGarage,
+    onRecoverUpright: recoverUpright,
+    onToggleFullscreen: handleToggleFullscreen,
+    onInstallApp: handleInstallApp,
+    onSelectWeapon: selectActiveWeapon,
+    onReloadWeapon: () => weaponSystem?.reload(),
+    onToggleScope: handleToggleScope,
+    onHuntingInteract: () => huntingSystem?.triggerOnFootInteract(onFoot.state, physics.state),
+    onOpenMultiplayer: handleOpenMultiplayer,
+    onTogglePassengerRide: () => {
+      handleTogglePassengerRide();
+    },
+  });
+
+  // PWA install prompt support ("تثبيت كاشت")
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e as BeforeInstallPromptEvent;
+    hud.setInstallAvailable(true);
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    hud.setInstallAvailable(false);
+  });
+
+  // 4. Mount initial persisted vehicle GLB & sync core rig BEFORE hunting entities are spawned
+  rig.setVehicle(initialSpec, {
+    paintHex: getPaintSwatch(getVehiclePaintId(progress, initialSpec.id)).hex,
+    interiorHex: getInteriorSwatch(getVehicleInteriorId(progress, initialSpec.id)).hex,
+    rim: getRimSwatch(getVehicleRimId(progress, initialSpec.id)),
+    plate: getVehiclePlateConfig(progress, initialSpec.id),
+    ownedVehicleIds: progress.ownedVehicles,
+    onLoadingChange: (loading) => hud.setModelLoading(loading),
+  });
+  rig.update(physics.state);
+
+  // 5. Initialize hunting wildlife, weapons & "بيع الصيد" shop in isolated try/catch guards
+  try {
+    huntingSystem = new DesertHuntingSystem(scene, progress);
+  } catch (err) {
+    logSubsystemError('init-hunting', 'Failed to initialize DesertHuntingSystem:', err);
+    huntingSystem = null;
+  }
+  try {
+    weaponSystem = new WeaponSystem(scene, progress);
+    onFoot.setActiveWeapon(weaponSystem.getActiveWeapon());
+  } catch (err) {
+    logSubsystemError('init-weapons', 'Failed to initialize WeaponSystem:', err);
+    weaponSystem = null;
+  }
+  try {
+    huntingShop = new HuntingShopController(progress, {
+      onUpgradesChanged: () => {
+        applyActiveVehicleAndUpgrades(progress.activeVehicleId, false);
+      },
+      onWeaponSelected: selectActiveWeapon,
+    });
+  } catch (err) {
+    logSubsystemError('init-shop', 'Failed to initialize HuntingShopController:', err);
+    huntingShop = null;
+  }
+  try {
+    multiplayer = new MultiplayerManager(scene, progress);
+    mpModal = new MultiplayerModalController(multiplayer);
+  } catch (err) {
+    logSubsystemError('init-multiplayer', 'Failed to initialize MultiplayerManager:', err);
+    multiplayer = null;
+    mpModal = null;
+  }
+
+  // Resize & Fullscreen sync listener
+  const onResize = (): void => {
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(w, h);
+  };
+  const onFullscreenChange = (): void => {
+    hud.setFullscreenState(isDocumentFullscreen());
+    onResize();
+    requestAnimationFrame(onResize);
+  };
+  window.addEventListener('resize', onResize);
+  document.addEventListener('fullscreenchange', onFullscreenChange);
+  document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+  hud.setFullscreenState(isDocumentFullscreen());
+
+  // Initial HUD sync before first frame
+  try {
+    hud.update(physics.state, physics.config);
+  } catch (err) {
+    logSubsystemError('init-hud', 'Initial HUD sync error:', err);
+  }
+
+  // Main render + fixed-timestep simulation loop
+  let prevTime = performance.now();
+  let elapsedSeconds = 0;
+  let consecutiveRenderFailures = 0;
+
+  const tick = (now: number): void => {
+    requestAnimationFrame(tick);
+
+    const rawDt = (now - prevTime) / 1000;
+    const frameDt = Number.isFinite(rawDt) ? clamp(rawDt, 0, 0.1) : 1 / 60;
+    prevTime = now;
+    elapsedSeconds += frameDt;
+
+    if (webglContextLost) {
+      return;
+    }
+
+    // 1. Update AI bots, on-foot walking, rescue/tow system & fixed-dt vehicle physics
+    const focusX = onFoot.state.active ? onFoot.state.x : physics.state.position.x;
+    const focusZ = onFoot.state.active ? onFoot.state.z : physics.state.position.z;
+
+    let botObstacles: ReturnType<AiBotManager['getObstacles']> = [];
+    try {
+      aiBots.update(frameDt, elapsedSeconds, focusX, focusZ);
+      botObstacles = aiBots.getObstacles();
+      const remoteObstacles = multiplayer?.getRemoteVehicleObstacles() ?? [];
+      physics.setDynamicObstacles(
+        remoteObstacles.length > 0 ? [...botObstacles, ...remoteObstacles] : botObstacles,
+      );
+    } catch (err) {
+      logSubsystemError('tick-aibots', 'AiBotManager.update failed:', err);
+    }
+
+    try {
+      inputController.updateContinuous(frameDt);
+    } catch (err) {
+      logSubsystemError('tick-input', 'InputController.updateContinuous failed:', err);
+    }
+
+    const ridingPose = multiplayer?.getRidingVehiclePose() ?? null;
+    if (ridingPose) {
+      onFoot.setSeatedInRemoteVehicle(ridingPose.seatPos, ridingPose.vehicleYaw);
+    } else if (onFoot.state.active) {
+      try {
+        onFoot.setAimYaw(footYaw);
+        onFoot.setAimPitch(footAimPitch);
+        onFoot.update(
+          frameDt,
+          isAnyModalOpen() ? { moveX: 0, moveZ: 0 } : inputController.getOnFootInput(),
+          camera,
+          physics.state,
+          botObstacles,
+        );
+      } catch (err) {
+        logSubsystemError('tick-onfoot', 'PlayerOnFootController.update failed:', err);
+      }
+    }
+
+    let towResult: ReturnType<TowSystem['update']> | null = null;
+    try {
+      towResult = towSystem.update(
+        frameDt,
+        physics.state,
+        onFoot.state,
+        inputController.isInteractHeld(),
+      );
+      lastCanServiceBotOnFoot = towResult.hud.canServiceOnFoot;
+      physics.setExternalForce(towResult.forceX, towResult.forceZ);
+    } catch (err) {
+      logSubsystemError('tick-tow', 'TowSystem.update failed:', err);
+      physics.setExternalForce(0, 0);
+    }
+
+    // Keep vehicle firmly parked with zero drift while player is outside on foot or browsing Garage/Shop
+    try {
+      const vehicleInput =
+        onFoot.state.active || isAnyModalOpen()
+          ? { throttle: 0, reverse: 0, steer: 0, brake: true, digging: false }
+          : inputController.getVehicleInput();
+      physics.update(frameDt, vehicleInput);
+    } catch (err) {
+      logSubsystemError('tick-physics', 'VehiclePhysics.update failed:', err);
+    }
+
+    const state = physics.state;
+
+    let huntingHud: HuntingHudState | undefined;
+    if (huntingSystem) {
+      try {
+        huntingHud = huntingSystem.update(frameDt, elapsedSeconds, state, onFoot.state);
+      } catch (err) {
+        logSubsystemError('tick-hunting', 'DesertHuntingSystem.update failed:', err);
+      }
+    }
+
+    let weaponHud: WeaponHudState | undefined;
+    if (weaponSystem) {
+      try {
+        weaponHud = weaponSystem.update(
+          frameDt,
+          onFoot.state.active && !ridingPose && !isAnyModalOpen(),
+        );
+      } catch (err) {
+        logSubsystemError('tick-weapons', 'WeaponSystem.update failed:', err);
+      }
+    }
+
+    let multiplayerHud: MultiplayerHudState | undefined;
+    if (multiplayer) {
+      try {
+        multiplayerHud = multiplayer.update(
+          frameDt,
+          state,
+          onFoot.state,
+          weaponSystem?.getActiveWeapon() ?? 'air_rifle',
+          Boolean(weaponHud?.scoped),
+        );
+        lastMultiplayerHud = multiplayerHud;
+        mpModal?.syncHud(multiplayerHud);
+      } catch (err) {
+        logSubsystemError('tick-multiplayer', 'MultiplayerManager.update failed:', err);
+      }
+    }
+
+    // 2. Update 3D visuals, tracks, dust & lighting
+    try {
+      rig.update(state);
+    } catch (err) {
+      logSubsystemError('tick-rig', 'OffroadRig.update failed:', err);
+    }
+    try {
+      tireTracks.update(state);
+      sandDust.update(frameDt, state);
+    } catch (err) {
+      logSubsystemError('tick-effects', 'Effects update failed:', err);
+    }
+    try {
+      environment.update(elapsedSeconds, focusX, focusZ);
+    } catch (err) {
+      logSubsystemError('tick-env', 'DesertEnvironment.update failed:', err);
+    }
+
+    // 3. Smooth third-person camera (passenger ride follow, over-shoulder aim, or vehicle chase)
+    try {
+      if (ridingPose) {
+        // Smooth chase camera following the teammate's vehicle while riding as a passenger
+        const headingDelta = Math.atan2(
+          Math.sin(ridingPose.vehicleYaw - cameraYaw),
+          Math.cos(ridingPose.vehicleYaw - cameraYaw),
+        );
+        cameraYaw += headingDelta * Math.min(1, 6.0 * frameDt);
+        const effYaw = cameraYaw + userOrbitYaw;
+        const fwdX = -Math.sin(effYaw);
+        const fwdZ = -Math.cos(effYaw);
+        const rawCamX = ridingPose.vehiclePos.x - fwdX * 8.6;
+        const rawCamZ = ridingPose.vehiclePos.z - fwdZ * 8.6;
+        const camTerrainY = sampleDriveableHeight(rawCamX, rawCamZ);
+        const rawCamY = Math.max(ridingPose.vehiclePos.y + 3.6, camTerrainY + 1.35);
+
+        const camLerp = Math.min(1, 8.5 * frameDt);
+        smoothCamPos.x += (rawCamX - smoothCamPos.x) * camLerp;
+        smoothCamPos.y += (rawCamY - smoothCamPos.y) * camLerp;
+        smoothCamPos.z += (rawCamZ - smoothCamPos.z) * camLerp;
+
+        const lookLerp = Math.min(1, 10.0 * frameDt);
+        smoothLookAt.x += (ridingPose.vehiclePos.x + fwdX * 1.5 - smoothLookAt.x) * lookLerp;
+        smoothLookAt.y += (ridingPose.vehiclePos.y + 1.15 - smoothLookAt.y) * lookLerp;
+        smoothLookAt.z += (ridingPose.vehiclePos.z + fwdZ * 1.5 - smoothLookAt.z) * lookLerp;
+        camera.fov += (50 - camera.fov) * Math.min(1, 6.0 * frameDt);
+      } else if (onFoot.state.active) {
+        const aimYaw = onFoot.state.heading;
+        const sinY = Math.sin(aimYaw);
+        const cosY = Math.cos(aimYaw);
+        const fwdX = -sinY;
+        const fwdZ = -cosY;
+        const rightX = cosY;
+        const rightZ = -sinY;
+
+        if (weaponHud?.scoped) {
+          // Position scoped eye camera right at the rear ocular of the rifle so the forward barrel &
+          // 3D rifle remain visible in view (never hidden or placed behind the camera) during zoom
+          const eyeX = onFoot.state.x + rightX * 0.31 + fwdX * 0.22;
+          const eyeY = onFoot.state.y + 1.38;
+          const eyeZ = onFoot.state.z + rightZ * 0.31 + fwdZ * 0.22;
+          smoothCamPos.set(eyeX, eyeY, eyeZ);
+
+          const cosP = Math.cos(footAimPitch);
+          const sinP = Math.sin(footAimPitch);
+          smoothLookAt.set(
+            eyeX + fwdX * cosP * 28,
+            eyeY + sinP * 28,
+            eyeZ + fwdZ * cosP * 28,
+          );
+          camera.fov = weaponSystem?.getTargetFov(58) ?? 24;
+        } else {
+          // Over-the-right-shoulder chase camera locked behind the player's current mouse yaw
+          const rawCamX = onFoot.state.x - fwdX * 3.9 + rightX * 0.48;
+          const rawCamZ = onFoot.state.z - fwdZ * 3.9 + rightZ * 0.48;
+          const camTerrainY = sampleDriveableHeight(rawCamX, rawCamZ);
+          const rawCamY = Math.max(onFoot.state.y + 2.05 - footAimPitch * 1.25, camTerrainY + 1.15);
+
+          const footClamped = clampCameraAgainstWorkshop(
+            onFoot.state.x,
+            onFoot.state.y + 1.38,
+            onFoot.state.z,
+            rawCamX,
+            rawCamY,
+            rawCamZ,
+          );
+
+          const camLerp = Math.min(1, (footClamped.obstructed ? 18.0 : 14.0) * frameDt);
+          smoothCamPos.x += (footClamped.x - smoothCamPos.x) * camLerp;
+          smoothCamPos.y += (footClamped.y - smoothCamPos.y) * camLerp;
+          smoothCamPos.z += (footClamped.z - smoothCamPos.z) * camLerp;
+
+          const cosP = Math.cos(footAimPitch);
+          const sinP = Math.sin(footAimPitch);
+          const desiredLookX = onFoot.state.x + rightX * 0.34 + fwdX * cosP * 14;
+          const desiredLookY = onFoot.state.y + 1.42 + sinP * 14;
+          const desiredLookZ = onFoot.state.z + rightZ * 0.34 + fwdZ * cosP * 14;
+          const lookLerp = Math.min(1, 16.0 * frameDt);
+          smoothLookAt.x += (desiredLookX - smoothLookAt.x) * lookLerp;
+          smoothLookAt.y += (desiredLookY - smoothLookAt.y) * lookLerp;
+          smoothLookAt.z += (desiredLookZ - smoothLookAt.z) * lookLerp;
+
+          const targetFootFov = 58;
+          camera.fov += (targetFootFov - camera.fov) * Math.min(1, 9.0 * frameDt);
+        }
+      } else {
+        const preset = CAMERA_PRESETS[cameraPresetIdx];
+        const rigRadius = rig.getBoundingRadius();
+        const camDistance = clamp(rigRadius * preset.distMult, preset.minDist, preset.maxDist);
+        const camHeight = clamp(rigRadius * preset.heightMult, preset.minHeight, preset.maxHeight);
+
+        if (!isDragging && state.speedKmh > 6) {
+          userOrbitYaw *= Math.exp(-2.8 * frameDt);
+        }
+
+        const headingDelta = Math.atan2(
+          Math.sin(state.heading - cameraYaw),
+          Math.cos(state.heading - cameraYaw),
+        );
+        cameraYaw += headingDelta * Math.min(1, 5.2 * frameDt);
+
+        const effectiveYaw = cameraYaw + userOrbitYaw;
+        const sinY = Math.sin(effectiveYaw);
+        const cosY = Math.cos(effectiveYaw);
+        const fwdX = -sinY;
+        const fwdZ = -cosY;
+        const rightX = cosY;
+        const rightZ = -sinY;
+
+        const rawCamX = state.position.x - fwdX * camDistance + rightX * preset.sideOffset;
+        const rawCamZ = state.position.z - fwdZ * camDistance + rightZ * preset.sideOffset;
+        const camTerrainY = sampleDriveableHeight(rawCamX, rawCamZ);
+        const rawCamY = Math.max(state.position.y + camHeight, camTerrainY + 1.35);
+
+        // Ray-vs-OBB pull-in against workshop walls, pillars & roof so orbiting inside the bay never clips
+        const wallClamped = clampCameraAgainstWorkshop(
+          state.position.x,
+          state.position.y + 1.25,
+          state.position.z,
+          rawCamX,
+          rawCamY,
+          rawCamZ,
+        );
+
+        const camLerp = Math.min(1, (wallClamped.obstructed ? 16.5 : 7.5) * frameDt);
+        smoothCamPos.x += (wallClamped.x - smoothCamPos.x) * camLerp;
+        smoothCamPos.y += (wallClamped.y - smoothCamPos.y) * camLerp;
+        smoothCamPos.z += (wallClamped.z - smoothCamPos.z) * camLerp;
+
+        const desiredLookX = state.position.x + fwdX * preset.lookAhead;
+        const desiredLookY = state.position.y + preset.lookHeight;
+        const desiredLookZ = state.position.z + fwdZ * preset.lookAhead;
+        const lookLerp = Math.min(1, 10.0 * frameDt);
+        smoothLookAt.x += (desiredLookX - smoothLookAt.x) * lookLerp;
+        smoothLookAt.y += (desiredLookY - smoothLookAt.y) * lookLerp;
+        smoothLookAt.z += (desiredLookZ - smoothLookAt.z) * lookLerp;
+
+        const targetFov = preset.baseFov + clamp(state.speedKmh / 95, 0, 1) * 5;
+        camera.fov += (targetFov - camera.fov) * Math.min(1, 4.0 * frameDt);
+      }
+
+      // Guard against any non-finite camera coordinate or FOV so WebGL never blanks out
+      if (!isFiniteVec3(smoothCamPos) || !isFiniteVec3(smoothLookAt) || !Number.isFinite(camera.fov)) {
+        const safeX = Number.isFinite(state.position.x) ? state.position.x : 0;
+        const safeY = Number.isFinite(state.position.y) ? state.position.y : 1.5;
+        const safeZ = Number.isFinite(state.position.z) ? state.position.z : 0;
+        smoothCamPos.set(safeX, safeY + 4.0, safeZ + 9.0);
+        smoothLookAt.set(safeX, safeY + 1.1, safeZ - 1.5);
+        camera.fov = CAMERA_PRESETS[0].baseFov;
+        cameraYaw = Number.isFinite(state.heading) ? state.heading : 0;
+        userOrbitYaw = 0;
+        logSubsystemError('camera-nan', 'Recovered from non-finite camera transform.', null);
+      }
+
+      camera.fov = clamp(camera.fov, 12, 85);
+      camera.updateProjectionMatrix();
+      camera.position.copy(smoothCamPos);
+      if (!onFoot.state.active && state.collisionImpact > 0.02) {
+        const shake = state.collisionImpact * 0.14;
+        camera.position.x += Math.sin(elapsedSeconds * 55) * shake;
+        camera.position.y += Math.cos(elapsedSeconds * 68) * shake * 0.7;
+      }
+      camera.lookAt(smoothLookAt);
+    } catch (err) {
+      logSubsystemError('tick-camera', 'Camera update failed:', err);
+    }
+
+    // 4. Compute workshop bay & "بيع الصيد" kiosk proximity, then render + update HUD
+    workshopHintTimer = Math.max(0, workshopHintTimer - frameDt);
+    const workshopDist = Math.hypot(focusX - WORKSHOP_ZONE.x, focusZ - WORKSHOP_ZONE.z);
+    const inWorkshopBay = workshopDist <= WORKSHOP_ZONE.radius;
+    const kioskDist = Math.hypot(focusX - HUNTING_SHOP_ZONE.x, focusZ - HUNTING_SHOP_ZONE.z);
+    const inHuntingShopZone = kioskDist <= HUNTING_SHOP_ZONE.radius;
+
+    if (!inWorkshopBay && garage.isOpen()) {
+      garage.close();
+    }
+    if (!inHuntingShopZone && huntingShop?.isOpen()) {
+      huntingShop.close();
+    }
+    const refHeading = onFoot.state.active ? onFoot.state.heading : state.heading;
+    const angleToWorkshop = Math.atan2(-(WORKSHOP_ZONE.x - focusX), -(WORKSHOP_ZONE.z - focusZ));
+    const workshopRelAngle = Math.atan2(
+      Math.sin(angleToWorkshop - refHeading),
+      Math.cos(angleToWorkshop - refHeading),
+    );
+
+    try {
+      renderer.render(scene, camera);
+      consecutiveRenderFailures = 0;
+    } catch (err) {
+      consecutiveRenderFailures += 1;
+      logSubsystemError('tick-render', 'WebGL renderer.render failed:', err);
+      if (consecutiveRenderFailures >= 5) {
+        recoveryBanner.show(
+          `توقف العرض ثلاثي الأبعاد بسبب خطأ في الرسوميات (${formatErrorSummary(err)}).`,
+        );
+      }
+    }
+
+    try {
+      hud.update(
+        state,
+        physics.config,
+        towResult?.hud,
+        {
+          inWorkshopBay,
+          inHuntingShopZone,
+          distanceM: Math.round(workshopDist),
+          relativeAngleRad: workshopRelAngle,
+          showGoToWorkshopHint: workshopHintTimer > 0,
+          canAdjustOwnTiresOnFoot:
+            onFoot.state.active && onFoot.state.canAdjustOwnTires && !lastCanServiceBotOnFoot,
+          onFootActive: onFoot.state.active,
+        },
+        huntingHud,
+        weaponHud,
+        multiplayerHud,
+      );
+    } catch (err) {
+      logSubsystemError('tick-hud', 'HudController.update failed:', err);
+    }
+  };
+
+  requestAnimationFrame(tick);
+}
+
+try {
+  bootstrap();
+} catch (err) {
+  console.error('[desert-offroad] Fatal startup error during bootstrap():', err);
+  const banner = createRecoveryBannerController();
+  banner.show(`حدث خطأ أثناء تشغيل اللعبة (${formatErrorSummary(err)}). جرّب إعادة التحميل أو إعادة ضبط الحفظ.`);
+}
