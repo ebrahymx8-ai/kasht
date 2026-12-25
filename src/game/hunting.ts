@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { loadCachedGltf, type CachedGltfAsset } from '../lib/glbCache.ts';
 import {
   clamp,
   HUNTING_SHOP_ZONE,
@@ -115,11 +117,92 @@ interface DesertAnimal {
   flightElapsed: number;
   root: THREE.Group;
   bodyGroup: THREE.Group;
+  fallbackBody: THREE.Group;
+  glbWrap?: THREE.Group;
+  mixer?: THREE.AnimationMixer;
+  idleAction?: THREE.AnimationAction;
+  moveAction?: THREE.AnimationAction;
   leftWing?: THREE.Mesh;
   rightWing?: THREE.Mesh;
   burrowMesh?: THREE.Mesh;
   markerMesh: THREE.Mesh;
   markerMat: THREE.MeshBasicMaterial;
+}
+
+interface WildlifeGlbConfig {
+  readonly modelPath: string;
+  /** Y rotation (radians) needed so the model's head/nose faces -Z forward */
+  readonly yawOffset: number;
+  /** Target horizontal length (meters) for realistic desert hunting proportions */
+  readonly targetLengthM: number;
+  /** Uses SkeletonUtils.clone for SkinnedMesh rigs */
+  readonly hasSkinnedMesh: boolean;
+}
+
+const WILDLIFE_GLB_CONFIG: Partial<Record<HuntingSpecies, WildlifeGlbConfig>> = {
+  hare: {
+    modelPath: '/models/rabbit.glb',
+    yawOffset: Math.PI, // nose faces +Z -> rotate PI so front faces -Z forward
+    targetLengthM: 0.78,
+    hasSkinnedMesh: true,
+  },
+  jerboa: {
+    modelPath: '/models/jerboa.glb',
+    yawOffset: 0, // head/whiskers already face -Z, long tail extends +Z
+    targetLengthM: 0.72,
+    hasSkinnedMesh: false,
+  },
+  pigeon: {
+    modelPath: '/models/pigeon.glb',
+    yawOffset: Math.PI / 2, // head faces +X -> rotate +PI/2 so beak faces -Z forward
+    targetLengthM: 0.46,
+    hasSkinnedMesh: false,
+  },
+};
+
+interface NormalizedWildlifeTemplate {
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  offsetZ: number;
+  yawOffset: number;
+}
+
+function computeWildlifeNormalization(
+  scene: THREE.Group,
+  cfg: WildlifeGlbConfig,
+): NormalizedWildlifeTemplate | null {
+  const probe = new THREE.Group();
+  const prevRotY = scene.rotation.y;
+  const prevPos = scene.position.clone();
+  const prevScale = scene.scale.clone();
+
+  scene.position.set(0, 0, 0);
+  scene.scale.set(1, 1, 1);
+  scene.rotation.y = cfg.yawOffset;
+  probe.add(scene);
+  probe.updateMatrixWorld(true);
+
+  const box = new THREE.Box3().setFromObject(probe);
+  probe.remove(scene);
+  scene.rotation.y = prevRotY;
+  scene.position.copy(prevPos);
+  scene.scale.copy(prevScale);
+
+  if (box.isEmpty()) return null;
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const horizLen = Math.max(size.z, size.x, 0.001);
+  if (!Number.isFinite(horizLen) || horizLen < 1e-4) return null;
+
+  const scale = cfg.targetLengthM / horizLen;
+  return {
+    scale,
+    offsetX: -center.x * scale,
+    offsetY: -box.min.y * scale, // Ground contact at exact Y = 0
+    offsetZ: -center.z * scale,
+    yawOffset: cfg.yawOffset,
+  };
 }
 
 export interface HuntingHudState {
@@ -339,6 +422,7 @@ export class DesertHuntingSystem {
   private nearestHarvestTarget: DesertAnimal | null = null;
   private nearestLivePigeon: DesertAnimal | null = null;
   private nearRearTrunk = false;
+  private isDisposed = false;
 
   constructor(scene: THREE.Scene, progress: PlayerProgress) {
     this.scene = scene;
@@ -347,8 +431,99 @@ export class DesertHuntingSystem {
 
     try {
       this.spawnInitialWildlife();
+      this.preloadCustomWildlifeModels();
     } catch (err) {
       console.error('[desert-offroad] Desert wildlife spawner encountered an error:', err);
+    }
+  }
+
+  /**
+   * Loads cached custom wildlife GLBs (rabbit.glb, jerboa.glb, pigeon.glb) once per species
+   * and mounts normalized instances onto all spawned animals of that species, keeping the
+   * procedural fallback intact if any asset fails to load.
+   */
+  private preloadCustomWildlifeModels(): void {
+    const entries = Object.entries(WILDLIFE_GLB_CONFIG) as Array<[HuntingSpecies, WildlifeGlbConfig]>;
+    for (const [species, cfg] of entries) {
+      void loadCachedGltf(cfg.modelPath)
+        .then((asset) => {
+          if (this.isDisposed || !asset) return;
+          this.mountWildlifeAssetForSpecies(species, cfg, asset);
+        })
+        .catch((err) => {
+          console.warn(`[desert-offroad] Custom wildlife GLB fallback active for ${species}:`, err);
+        });
+    }
+  }
+
+  private mountWildlifeAssetForSpecies(
+    species: HuntingSpecies,
+    cfg: WildlifeGlbConfig,
+    asset: CachedGltfAsset,
+  ): void {
+    const norm = computeWildlifeNormalization(asset.scene, cfg);
+    if (!norm) return;
+
+    for (const animal of this.animals) {
+      if (animal.species !== species || animal.glbWrap) continue;
+      try {
+        const cloned = (cfg.hasSkinnedMesh
+          ? cloneSkinned(asset.scene)
+          : asset.scene.clone(true)) as THREE.Group;
+        cloned.rotation.y = norm.yawOffset;
+        cloned.visible = true;
+        cloned.traverse((node) => {
+          node.visible = true;
+          if (node instanceof THREE.Mesh) {
+            node.castShadow = true;
+            node.receiveShadow = true;
+            // Prevent SkinnedMesh bounding-sphere culling glitches on rabbit.glb
+            if (cfg.hasSkinnedMesh) {
+              node.frustumCulled = false;
+            }
+          }
+        });
+
+        const wrap = new THREE.Group();
+        wrap.name = `wildlife_glb_${species}_${animal.id}`;
+        wrap.add(cloned);
+        wrap.scale.setScalar(norm.scale);
+        wrap.position.set(norm.offsetX, norm.offsetY, norm.offsetZ);
+
+        // Attach embedded GLTF AnimationMixer if clips are included
+        if (asset.animations.length > 0) {
+          const mixer = new THREE.AnimationMixer(cloned);
+          const moveClip =
+            asset.animations.find((c) => /run|hop|jump|fly|flap|walk|move/i.test(c.name)) ??
+            asset.animations[0];
+          const idleClip =
+            asset.animations.find((c) => /idle|stand|rest|perch/i.test(c.name)) ??
+            asset.animations.find((c) => c !== moveClip) ??
+            asset.animations[0];
+
+          const idleAction = idleClip ? mixer.clipAction(idleClip) : undefined;
+          const moveAction = moveClip ? mixer.clipAction(moveClip) : undefined;
+          if (idleAction) {
+            idleAction.enabled = true;
+            idleAction.setEffectiveWeight(1);
+            idleAction.play();
+          }
+          if (moveAction && moveAction !== idleAction) {
+            moveAction.enabled = true;
+            moveAction.setEffectiveWeight(0);
+            moveAction.play();
+          }
+          animal.mixer = mixer;
+          animal.idleAction = idleAction;
+          animal.moveAction = moveAction;
+        }
+
+        animal.bodyGroup.add(wrap);
+        animal.glbWrap = wrap;
+        animal.fallbackBody.visible = false;
+      } catch (err) {
+        console.warn(`[desert-offroad] Failed to mount ${cfg.modelPath} on #${animal.id}:`, err);
+      }
     }
   }
 
@@ -396,7 +571,8 @@ export class DesertHuntingSystem {
         }
 
         const root = new THREE.Group();
-        let bodyGroup: THREE.Group;
+        const bodyGroup = new THREE.Group();
+        let fallbackBody: THREE.Group;
         let leftWing: THREE.Mesh | undefined;
         let rightWing: THREE.Mesh | undefined;
         let burrowMesh: THREE.Mesh | undefined;
@@ -406,21 +582,22 @@ export class DesertHuntingSystem {
 
         if (species === 'dhab') {
           const built = buildDhabVisual();
-          bodyGroup = built.body;
+          fallbackBody = built.body;
           burrowMesh = built.burrow;
           burrowMesh.position.set(home.x, startY + 0.08, home.z);
           this.scene.add(burrowMesh);
         } else if (species === 'jerboa') {
-          bodyGroup = buildJerboaVisual();
+          fallbackBody = buildJerboaVisual();
         } else if (species === 'hare') {
-          bodyGroup = buildHareVisual();
+          fallbackBody = buildHareVisual();
         } else {
           const built = buildPigeonVisual();
-          bodyGroup = built.body;
+          fallbackBody = built.body;
           leftWing = built.leftWing;
           rightWing = built.rightWing;
         }
 
+        bodyGroup.add(fallbackBody);
         root.add(bodyGroup);
 
         // Subtle floating diamond marker above animal so desert wildlife is readable across dunes
@@ -458,6 +635,7 @@ export class DesertHuntingSystem {
           flightElapsed: 0,
           root,
           bodyGroup,
+          fallbackBody,
           leftWing,
           rightWing,
           burrowMesh,
@@ -591,8 +769,9 @@ export class DesertHuntingSystem {
       bestAnimal.state = 'downed';
       bestAnimal.stateTimer = 55; // Remains harvestable for 55 seconds
       bestAnimal.y = sampleDriveableHeight(bestAnimal.x, bestAnimal.z);
-      bestAnimal.bodyGroup.rotation.z = Math.PI * 0.48;
-      bestAnimal.bodyGroup.position.y = 0.08;
+      bestAnimal.bodyGroup.rotation.set(0, 0, Math.PI * 0.48);
+      bestAnimal.bodyGroup.position.set(0, 0.12, 0);
+      bestAnimal.bodyGroup.scale.set(1, 1, 1);
       const spec = WILDLIFE_SPECS[bestAnimal.species];
       this.showToast(`أصبت ${spec.nameAr}! اقترب واضغط H لالتقاطه`, 3.4);
       return { hit: true, killed: true, species: bestAnimal.species, hitPoint };
@@ -759,6 +938,7 @@ export class DesertHuntingSystem {
           a.stateTimer = 2.0;
           a.bodyGroup.rotation.set(0, 0, 0);
           a.bodyGroup.position.set(0, 0, 0);
+          a.bodyGroup.scale.set(1, 1, 1);
           a.root.visible = true;
           if (a.burrowMesh) {
             a.burrowMesh.position.set(a.homeX, sampleDuneHeight(a.homeX, a.homeZ) + 0.08, a.homeZ);
@@ -819,7 +999,7 @@ export class DesertHuntingSystem {
       }
 
       if (a.state === 'flying') {
-        // Pigeon graceful elevated flight arc to new perch
+        // Pigeon graceful elevated flight arc with takeoff climb, glide & landing flare
         a.flightElapsed += dt;
         const t = clamp(a.flightElapsed / a.flightDuration, 0, 1);
         const dx = a.targetX - a.x;
@@ -831,16 +1011,28 @@ export class DesertHuntingSystem {
         a.heading = Math.atan2(-dx, -dz);
 
         const groundY = sampleDuneHeight(a.x, a.z);
+        const flap = Math.sin(elapsedTime * 22 + a.id);
         a.y = groundY + Math.sin(t * Math.PI) * a.flightHeight;
 
-        const flap = Math.sin(elapsedTime * 22 + a.id) * 0.78;
-        if (a.leftWing) a.leftWing.rotation.z = flap;
-        if (a.rightWing) a.rightWing.rotation.z = -flap;
+        // Wing flap on fallback mesh + realistic climb/glide/bank/landing posture on pigeon.glb
+        if (a.leftWing) a.leftWing.rotation.z = flap * 0.78;
+        if (a.rightWing) a.rightWing.rotation.z = -flap * 0.78;
+
+        const climbPitch = t < 0.3 ? 0.34 : t > 0.78 ? 0.24 : -0.06;
+        a.bodyGroup.rotation.x = climbPitch;
+        a.bodyGroup.rotation.z = Math.sin(elapsedTime * 2.8 + a.id) * 0.22;
+        a.bodyGroup.position.y = flap * 0.045;
+        if (a.glbWrap && !a.mixer) {
+          a.bodyGroup.scale.set(1 + Math.abs(flap) * 0.16, 1 - Math.abs(flap) * 0.05, 1);
+        }
 
         if (t >= 1 || rem < 1.2) {
           a.state = 'patrol';
           a.stateTimer = 4.0;
           a.y = sampleDuneHeight(a.x, a.z);
+          a.bodyGroup.rotation.set(0, 0, 0);
+          a.bodyGroup.position.set(0, 0, 0);
+          a.bodyGroup.scale.set(1, 1, 1);
           if (a.leftWing) a.leftWing.rotation.z = 0;
           if (a.rightWing) a.rightWing.rotation.z = 0;
         }
@@ -878,7 +1070,11 @@ export class DesertHuntingSystem {
           a.z += Math.cos(awayAng) * spec.speed * dt;
           a.heading = Math.atan2(-Math.sin(awayAng), -Math.cos(awayAng));
           a.animPhase += dt * 14.5;
-          a.bodyGroup.position.y = Math.abs(Math.sin(a.animPhase)) * 0.72;
+          const hop = Math.abs(Math.sin(a.animPhase));
+          a.bodyGroup.position.y = hop * 0.72;
+          a.bodyGroup.rotation.x = Math.cos(a.animPhase) * 0.24;
+          a.bodyGroup.rotation.z = -a.zigSign * 0.14;
+          a.bodyGroup.scale.set(1, 0.92 + hop * 0.14, 1);
         } else {
           // Desert Hare fast bounding sprint with sand dust puffs
           const awayAng = Math.atan2(a.x - threatX, a.z - threatZ) + Math.sin(elapsedTime * 2.6 + a.id) * 0.28;
@@ -886,7 +1082,11 @@ export class DesertHuntingSystem {
           a.z += Math.cos(awayAng) * spec.speed * dt;
           a.heading = Math.atan2(-Math.sin(awayAng), -Math.cos(awayAng));
           a.animPhase += dt * 16;
-          a.bodyGroup.position.y = Math.abs(Math.sin(a.animPhase)) * 0.45;
+          const bound = Math.abs(Math.sin(a.animPhase));
+          a.bodyGroup.position.y = bound * 0.45;
+          a.bodyGroup.rotation.x = Math.cos(a.animPhase) * 0.22;
+          a.bodyGroup.rotation.z = 0;
+          a.bodyGroup.scale.set(1, 0.94 + bound * 0.1, 1.04 - bound * 0.06);
           if (Math.random() < dt * 7.5) {
             this.spawnHareDustPuff(a.x, a.y, a.z);
           }
@@ -895,8 +1095,9 @@ export class DesertHuntingSystem {
         if (a.stateTimer <= 0 && a.state === 'flee') {
           a.state = 'patrol';
           a.stateTimer = 2.5;
-          a.bodyGroup.position.y = 0;
-          a.bodyGroup.rotation.y = 0;
+          a.bodyGroup.position.set(0, 0, 0);
+          a.bodyGroup.rotation.set(0, 0, 0);
+          a.bodyGroup.scale.set(1, 1, 1);
         }
       } else {
         // Patrol near home burrow/scrub
@@ -916,11 +1117,26 @@ export class DesertHuntingSystem {
           a.x += (dx / dist) * pSpeed * dt;
           a.z += (dz / dist) * pSpeed * dt;
           a.heading = Math.atan2(-dx, -dz);
-          a.animPhase += dt * 7;
-          a.bodyGroup.position.y =
-            a.species === 'jerboa' ? Math.abs(Math.sin(a.animPhase)) * 0.26 : 0;
+          a.animPhase += dt * 7.5;
+          if (a.species === 'jerboa') {
+            a.bodyGroup.position.y = Math.abs(Math.sin(a.animPhase)) * 0.26;
+            a.bodyGroup.rotation.x = Math.cos(a.animPhase) * 0.14;
+          } else if (a.species === 'hare') {
+            a.bodyGroup.position.y = Math.abs(Math.sin(a.animPhase)) * 0.16;
+            a.bodyGroup.rotation.x = Math.cos(a.animPhase) * 0.1;
+          } else if (a.species === 'pigeon') {
+            a.bodyGroup.position.y = Math.abs(Math.sin(a.animPhase * 1.4)) * 0.03;
+            a.bodyGroup.rotation.x = Math.sin(a.animPhase * 1.4) * 0.08;
+          } else {
+            a.bodyGroup.position.y = 0;
+            a.bodyGroup.rotation.y = Math.sin(a.animPhase) * 0.12;
+          }
+          a.bodyGroup.rotation.z = 0;
+          a.bodyGroup.scale.set(1, 1, 1);
         } else {
-          a.bodyGroup.position.y = 0;
+          a.bodyGroup.position.set(0, 0, 0);
+          a.bodyGroup.rotation.set(0, 0, 0);
+          a.bodyGroup.scale.set(1, 1, 1);
         }
 
         // Check perched pigeon live-capture proximity on foot
@@ -928,6 +1144,17 @@ export class DesertHuntingSystem {
           closestPigeonDist = distToFoot;
           closestLivePigeon = a;
         }
+      }
+
+      // Drive embedded GLTF AnimationMixer when present
+      if (a.mixer) {
+        const isActiveMove = a.state === 'flee' || a.state === 'flying';
+        if (a.idleAction && a.moveAction && a.moveAction !== a.idleAction) {
+          a.moveAction.setEffectiveWeight(isActiveMove ? 1 : 0.2);
+          a.idleAction.setEffectiveWeight(isActiveMove ? 0 : 0.8);
+          a.moveAction.timeScale = a.state === 'flee' || a.state === 'flying' ? 1.4 : 0.85;
+        }
+        a.mixer.update(dt);
       }
 
       // Keep wildlife outside workshop & kiosk pads and inside desert bounds
@@ -1034,7 +1261,9 @@ export class DesertHuntingSystem {
   }
 
   public dispose(): void {
+    this.isDisposed = true;
     for (const a of this.animals) {
+      a.mixer?.stopAllAction();
       this.scene.remove(a.root);
       if (a.burrowMesh) this.scene.remove(a.burrowMesh);
     }
