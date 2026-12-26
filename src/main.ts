@@ -1129,15 +1129,15 @@ function bootstrap(): void {
         const effYaw = cameraYaw + userOrbitYaw;
         const fwdX = -Math.sin(effYaw);
         const fwdZ = -Math.cos(effYaw);
-        const camDist = mountedHorseState.gait === 'gallop' ? 5.6 : 5.0;
+        const camDist = mountedHorseState.gait === 'gallop' ? 5.8 : 5.2;
         const rawCamX = mountedHorseState.x - fwdX * camDist;
         const rawCamZ = mountedHorseState.z - fwdZ * camDist;
         const camTerrainY = sampleDriveableHeight(rawCamX, rawCamZ);
-        const rawCamY = Math.max(mountedHorseState.y + 2.45, camTerrainY + 1.25);
+        const rawCamY = Math.max(mountedHorseState.y + 2.75, camTerrainY + 1.35);
 
         const wallClamped = clampCameraAgainstWorkshop(
           mountedHorseState.x,
-          mountedHorseState.y + 1.5,
+          mountedHorseState.y + 1.75,
           mountedHorseState.z,
           rawCamX,
           rawCamY,
@@ -1149,9 +1149,9 @@ function bootstrap(): void {
         smoothCamPos.z += (wallClamped.z - smoothCamPos.z) * camLerp;
 
         const lookLerp = Math.min(1, 11.0 * frameDt);
-        smoothLookAt.x += (mountedHorseState.x + fwdX * 1.6 - smoothLookAt.x) * lookLerp;
-        smoothLookAt.y += (mountedHorseState.y + 1.55 - smoothLookAt.y) * lookLerp;
-        smoothLookAt.z += (mountedHorseState.z + fwdZ * 1.6 - smoothLookAt.z) * lookLerp;
+        smoothLookAt.x += (mountedHorseState.x + fwdX * 1.4 - smoothLookAt.x) * lookLerp;
+        smoothLookAt.y += (mountedHorseState.y + 1.78 - smoothLookAt.y) * lookLerp;
+        smoothLookAt.z += (mountedHorseState.z + fwdZ * 1.4 - smoothLookAt.z) * lookLerp;
 
         const targetHorseFov = mountedHorseState.gait === 'gallop' ? 61 : 54;
         camera.fov += (targetHorseFov - camera.fov) * Math.min(1, 5.0 * frameDt);

@@ -306,9 +306,11 @@ function buildRemotePlayerFallback(): THREE.Group {
   const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.78, 5, 10), bodyMat);
   torso.position.y = 0.68;
   torso.castShadow = true;
+  torso.frustumCulled = false;
   const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 10, 10), headMat);
   head.position.y = 1.48;
   head.castShadow = true;
+  head.frustumCulled = false;
   g.add(torso, head);
   return g;
 }
@@ -1326,15 +1328,18 @@ export class MultiplayerManager {
         );
         if (synced) {
           peer.playerRoot.visible = true;
+          peer.playerRoot.scale.set(1, 1, 1);
           peer.avatarGroup.visible = true;
+          if (peer.glbAvatarWrap) peer.glbAvatarWrap.visible = true;
           peer.playerRoot.position.copy(synced.saddlePos);
           peer.playerRoot.quaternion.copy(synced.saddleQuat);
-          configureHumanoidBodyForSeat(peer.avatarGroup, peer.rigBones, true, 0.96);
+          configureHumanoidBodyForSeat(peer.avatarGroup, peer.rigBones, true, 1.0);
+          peer.playerRoot.updateMatrixWorld(true);
           if (peer.glbAvatarWrap && peer.rigBones) {
             applyHorseRiderPose(peer.glbAvatarWrap, peer.rigBones, 0);
           }
           peer.nameSprite.visible = true;
-          peer.nameSprite.position.set(synced.saddlePos.x, synced.saddlePos.y + 1.38, synced.saddlePos.z);
+          peer.nameSprite.position.set(synced.saddlePos.x, synced.saddlePos.y + 1.42, synced.saddlePos.z);
         } else {
           peer.playerRoot.visible = false;
           peer.nameSprite.visible = false;

@@ -112,6 +112,7 @@ export class PlayerOnFootController {
   private glbModelRoot: THREE.Group | null = null;
   private rigBones: HumanoidRigBones | null = null;
   private isSeatedInCabin = true;
+  private isMountedOnHorse = false;
   private seatedIsDriver = true;
   private seatedScale = 0.84;
   private seatedSteerAngle = 0;
@@ -165,21 +166,25 @@ export class PlayerOnFootController {
     torso.position.y = 0.69;
     torso.castShadow = true;
     torso.receiveShadow = true;
+    torso.frustumCulled = false;
     this.fallbackMeshGroup.add(torso);
 
     const vest = new THREE.Mesh(new THREE.CylinderGeometry(0.255, 0.25, 0.48, 12), vestMat);
     vest.position.y = 0.98;
     vest.castShadow = true;
+    vest.frustumCulled = false;
     this.fallbackMeshGroup.add(vest);
 
     const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 10), skinMat);
     head.position.y = 1.5;
     head.castShadow = true;
+    head.frustumCulled = false;
     this.fallbackMeshGroup.add(head);
 
     const headwear = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.21, 0.14, 12), capMat);
     headwear.position.y = 1.58;
     headwear.castShadow = true;
+    headwear.frustumCulled = false;
     this.fallbackMeshGroup.add(headwear);
 
     // Preload /models/player.glb immediately on startup
@@ -272,8 +277,16 @@ export class PlayerOnFootController {
           this.setupAnimations(model, asset.animations);
         }
 
-        if (this.isSeatedInCabin) {
+        if (this.isMountedOnHorse) {
+          this.root.visible = true;
+          this.bodyGroup.visible = true;
+          wrap.visible = true;
           configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, this.seatedScale);
+          this.root.updateMatrixWorld(true);
+          applyHorseRiderPose(wrap, this.rigBones, this.seatedSteerAngle);
+        } else if (this.isSeatedInCabin) {
+          configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, this.seatedScale);
+          this.root.updateMatrixWorld(true);
           applySeatedHumanoidPose(wrap, this.rigBones, this.seatedIsDriver, this.seatedSteerAngle);
         } else if (asset.animations.length === 0) {
           this.applyNaturalArmAndStridePose(0, 0, true);
@@ -528,6 +541,7 @@ export class PlayerOnFootController {
       this.state.canAdjustOwnTires = this.state.distanceToVehicle <= OWN_TIRE_INTERACT_DISTANCE_M;
 
       this.isSeatedInCabin = false;
+      this.isMountedOnHorse = false;
       this.shadowRing.visible = true;
       this.root.quaternion.identity();
       this.root.position.set(this.state.x, this.state.y, this.state.z);
@@ -555,6 +569,7 @@ export class PlayerOnFootController {
     this.state.canReenterVehicle = false;
     this.state.canAdjustOwnTires = false;
     this.isSeatedInCabin = true;
+    this.isMountedOnHorse = false;
     this.seatedIsDriver = true;
     this.shadowRing.visible = false;
     this.weaponRig.mountGroup.visible = false;
@@ -568,6 +583,7 @@ export class PlayerOnFootController {
     this.state.z = z;
     this.state.heading = heading;
     this.isSeatedInCabin = false;
+    this.isMountedOnHorse = false;
     this.shadowRing.visible = true;
     this.root.quaternion.identity();
     this.root.position.set(x, y, z);
@@ -593,6 +609,7 @@ export class PlayerOnFootController {
     steerAngle = 0,
   ): void {
     this.isSeatedInCabin = true;
+    this.isMountedOnHorse = false;
     this.seatedIsDriver = isDriver;
     this.seatedScale = seatScale;
     this.seatedSteerAngle = steerAngle;
@@ -600,10 +617,13 @@ export class PlayerOnFootController {
     this.weaponRig.mountGroup.visible = false;
 
     this.root.visible = true;
+    this.bodyGroup.visible = true;
+    this.root.scale.set(1, 1, 1);
     this.root.position.copy(seatPos);
     this.root.quaternion.copy(vehicleQuat);
 
     configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, seatScale);
+    this.root.updateMatrixWorld(true);
     if (this.glbAvatarWrap && this.rigBones) {
       applySeatedHumanoidPose(this.glbAvatarWrap, this.rigBones, isDriver, steerAngle);
     }
@@ -633,7 +653,7 @@ export class PlayerOnFootController {
     this.syncSeatedInCabin(seatPos, vehicleQuat, seatScale, false, 0);
   }
 
-  /** Locks local player visibly seated in an Arabian horse saddle with equestrian rein pose */
+  /** Locks local player visibly seated ON TOP of an Arabian horse saddle with equestrian rein pose */
   public setMountedOnHorse(
     saddlePos: THREE.Vector3,
     saddleQuat: THREE.Quaternion,
@@ -648,17 +668,30 @@ export class PlayerOnFootController {
     this.state.canReenterVehicle = false;
     this.state.canAdjustOwnTires = false;
 
-    this.isSeatedInCabin = true;
+    this.isSeatedInCabin = false;
+    this.isMountedOnHorse = true;
     this.seatedIsDriver = true;
-    this.seatedScale = 0.96;
+    this.seatedScale = 1.0;
     this.seatedSteerAngle = steer;
     this.shadowRing.visible = false;
     this.weaponRig.mountGroup.visible = false;
 
+    // Force rider hierarchy strictly visible at full world scale (never hidden by vehicle-enter logic)
     this.root.visible = true;
+    this.root.scale.set(1, 1, 1);
+    this.bodyGroup.visible = true;
+    if (this.glbAvatarWrap) {
+      this.glbAvatarWrap.visible = true;
+      this.fallbackMeshGroup.visible = false;
+    } else {
+      this.fallbackMeshGroup.visible = true;
+    }
+
     this.root.position.copy(saddlePos);
     this.root.quaternion.copy(saddleQuat);
-    configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, 0.96);
+    configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, 1.0);
+    // Update root/bodyGroup world matrices BEFORE bone pose so character-space axes align 1:1 with horse heading
+    this.root.updateMatrixWorld(true);
     if (this.glbAvatarWrap && this.rigBones) {
       applyHorseRiderPose(this.glbAvatarWrap, this.rigBones, steer);
     }
@@ -775,6 +808,7 @@ export class PlayerOnFootController {
     this.state.canAdjustOwnTires = this.state.distanceToVehicle <= OWN_TIRE_INTERACT_DISTANCE_M;
 
     this.isSeatedInCabin = false;
+    this.isMountedOnHorse = false;
     this.shadowRing.visible = true;
     this.root.visible = true;
     this.root.quaternion.identity();

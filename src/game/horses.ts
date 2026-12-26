@@ -170,6 +170,11 @@ interface DesertHorseEntity {
   procedural: ProceduralHorseVisual;
   glbWrap: THREE.Group | null;
   spineBone: THREE.Object3D | null;
+  /** Back/withers saddle Y computed from normalized horse Box3 (never unscaled bone origin) */
+  baseSaddleHeightY: number;
+  baseSaddleOffsetZ: number;
+  /** Baseline spine bone local Y recorded at mount so animation drives relative gallop bob only */
+  baseSpineLocalY: number | null;
   mixer: THREE.AnimationMixer | null;
   idleAction: THREE.AnimationAction | null;
   trotAction: THREE.AnimationAction | null;
@@ -201,7 +206,8 @@ const HORSE_GLB_CANDIDATES = [
   '/models/akhal-teke_stallion_rigged_animated_free.glb',
 ];
 const HORSE_TARGET_HEIGHT_M = 2.18;
-const GLB_SADDLE_BACK_OFFSET_Y = 0.16;
+/** Ratio of normalized horse Box3 height where the saddle cushion sits cleanly ON TOP of the back/withers */
+const HORSE_SADDLE_HEIGHT_RATIO = 0.75;
 
 /**
  * Builds a high-craft articulated 3D Arabian desert horse facing -Z forward with grounded
@@ -486,7 +492,7 @@ export class DesertHorseSystem {
       // Dedicated saddle mount socket directly on tiltGroup (stays active when procedural horse hides for GLB!)
       const saddleAnchor = new THREE.Object3D();
       saddleAnchor.name = `saddle_anchor_${spec.id}`;
-      saddleAnchor.position.set(0, 1.54, 0.02);
+      saddleAnchor.position.set(0, 1.6, 0.02);
       tiltGroup.add(saddleAnchor);
 
       this.scene.add(root);
@@ -519,6 +525,9 @@ export class DesertHorseSystem {
         procedural,
         glbWrap: null,
         spineBone: null,
+        baseSaddleHeightY: 1.58,
+        baseSaddleOffsetZ: 0.02,
+        baseSpineLocalY: null,
         mixer: null,
         idleAction: null,
         trotAction: null,
@@ -610,6 +619,39 @@ export class DesertHorseSystem {
             wrap.scale.setScalar(sc);
             wrap.position.set(-c.x * sc, -b.min.y * sc, -c.z * sc);
           }
+          wrap.updateMatrixWorld(true);
+
+          // Compute saddle back height directly from the normalized horse's actual Box3
+          // so the rider always sits visibly ON TOP of the withers/back regardless of GLB bone scale
+          const normalizedBox = new THREE.Box3().setFromObject(wrap);
+          const normalizedSize = normalizedBox.getSize(new THREE.Vector3());
+          const normalizedCenter = normalizedBox.getCenter(new THREE.Vector3());
+          const boxSaddleY = clamp(
+            normalizedBox.min.y + normalizedSize.y * HORSE_SADDLE_HEIGHT_RATIO,
+            1.52,
+            1.78,
+          );
+          h.baseSaddleHeightY = boxSaddleY;
+          h.baseSaddleOffsetZ = normalizedCenter.z + 0.02;
+          h.baseSpineLocalY = null;
+
+          // Attach a sleek Najdi leather saddle pad directly beneath saddleAnchor on the stallion's back
+          const glbSaddlePad = new THREE.Group();
+          glbSaddlePad.name = `horse_glb_saddle_${h.spec.id}`;
+          const padBlanket = new THREE.Mesh(
+            new THREE.BoxGeometry(0.5, 0.08, 0.56),
+            new THREE.MeshStandardMaterial({ color: h.spec.blanketHex, roughness: 0.88 }),
+          );
+          padBlanket.position.y = -0.07;
+          padBlanket.castShadow = true;
+          const padSeat = new THREE.Mesh(
+            new THREE.BoxGeometry(0.4, 0.08, 0.44),
+            new THREE.MeshStandardMaterial({ color: '#4a2815', roughness: 0.62, metalness: 0.08 }),
+          );
+          padSeat.position.y = -0.02;
+          padSeat.castShadow = true;
+          glbSaddlePad.add(padBlanket, padSeat);
+          h.saddleAnchor.add(glbSaddlePad);
 
           // Bind all embedded GLB animation clips (Chewing/Idle, Trot/Walk, Run_Gallop)
           if (asset.animations.length > 0) {
@@ -714,26 +756,28 @@ export class DesertHorseSystem {
     };
   }
 
-  /** Syncs the dedicated saddleAnchor socket to the live animated spine bone (or procedural saddle) */
+  /**
+   * Syncs the dedicated saddleAnchor socket cleanly ON TOP of the horse's normalized Box3 back
+   * height plus real-time relative vertical gallop bob from the animated spine bone (or procedural body).
+   */
   private syncHorseSaddleSocket(h: DesertHorseEntity): void {
     h.root.updateMatrixWorld(true);
-    if (h.glbWrap && h.spineBone) {
-      h.spineBone.getWorldPosition(this.tmpSpineWorld);
-      h.tiltGroup.worldToLocal(this.tmpSpineWorld);
-      if (
-        Number.isFinite(this.tmpSpineWorld.x) &&
-        Number.isFinite(this.tmpSpineWorld.y) &&
-        Number.isFinite(this.tmpSpineWorld.z)
-      ) {
-        h.saddleAnchor.position.set(
-          this.tmpSpineWorld.x,
-          this.tmpSpineWorld.y + GLB_SADDLE_BACK_OFFSET_Y,
-          this.tmpSpineWorld.z + 0.04,
-        );
+    if (h.glbWrap) {
+      let bobY = 0;
+      if (h.spineBone) {
+        h.spineBone.getWorldPosition(this.tmpSpineWorld);
+        h.tiltGroup.worldToLocal(this.tmpSpineWorld);
+        if (Number.isFinite(this.tmpSpineWorld.y)) {
+          if (h.baseSpineLocalY === null) {
+            h.baseSpineLocalY = this.tmpSpineWorld.y;
+          }
+          bobY = clamp(this.tmpSpineWorld.y - h.baseSpineLocalY, -0.09, 0.14);
+        }
       }
+      h.saddleAnchor.position.set(0, h.baseSaddleHeightY + bobY, h.baseSaddleOffsetZ);
     } else {
       // Procedural horse fallback: mirror animated bodyPivot vertical gallop bob
-      h.saddleAnchor.position.set(0, 1.56 + h.procedural.bodyPivot.position.y, 0.04);
+      h.saddleAnchor.position.set(0, h.baseSaddleHeightY + h.procedural.bodyPivot.position.y, 0.04);
     }
     h.saddleAnchor.updateMatrixWorld(true);
   }
