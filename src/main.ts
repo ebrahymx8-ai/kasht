@@ -455,6 +455,9 @@ function bootstrap(): void {
     return false;
   };
 
+  const tmpRiderHandLeft = new THREE.Vector3();
+  const tmpRiderHandRight = new THREE.Vector3();
+
   const handleToggleHorseMount = (): boolean => {
     if (!horseSystem) return false;
     const res = horseSystem.toggleMount(onFoot.state);
@@ -464,10 +467,20 @@ function bootstrap(): void {
       userOrbitYaw = 0;
       const ms = horseSystem.getMountedHorseState();
       if (ms) cameraYaw = ms.heading;
-      // Physically attach rider to the horse's saddle socket on this exact frame (zero standing ghost!)
+      // Physically attach rider to the horse's saddle socket & snap leather reins to hands on this exact frame!
       const saddlePose = horseSystem.getMountedSaddlePose();
       if (saddlePose) {
-        onFoot.setMountedOnHorse(saddlePose.pos, saddlePose.quat, saddlePose.heading, 0);
+        onFoot.setMountedOnHorse(
+          saddlePose.pos,
+          saddlePose.quat,
+          saddlePose.heading,
+          0,
+          saddlePose.pitch,
+          saddlePose.speedRatio,
+        );
+        if (onFoot.getRiderHandWorldPositions(tmpRiderHandLeft, tmpRiderHandRight)) {
+          horseSystem.updateMountedReins(tmpRiderHandLeft, tmpRiderHandRight, 0);
+        }
       }
       return true;
     }
@@ -1049,7 +1062,12 @@ function bootstrap(): void {
             saddlePose.quat,
             saddlePose.heading,
             horseInput.steer,
+            saddlePose.pitch,
+            saddlePose.speedRatio,
           );
+          if (onFoot.getRiderHandWorldPositions(tmpRiderHandLeft, tmpRiderHandRight)) {
+            horseSystem.updateMountedReins(tmpRiderHandLeft, tmpRiderHandRight, horseInput.steer);
+          }
         }
       } catch (err) {
         logSubsystemError('tick-horses', 'DesertHorseSystem.update failed:', err);

@@ -138,6 +138,20 @@ interface ProceduralHorseVisual {
   tailPivot: THREE.Group;
   legs: ArticulatedHorseLeg[];
   saddleAnchor: THREE.Object3D;
+  bitAnchorLeft: THREE.Object3D;
+  bitAnchorRight: THREE.Object3D;
+}
+
+interface HorseBridleRig {
+  group: THREE.Group;
+  bitAnchorLeft: THREE.Object3D;
+  bitAnchorRight: THREE.Object3D;
+}
+
+interface DynamicReinMesh {
+  mesh: THREE.Mesh;
+  geo: THREE.BufferGeometry;
+  mat: THREE.MeshStandardMaterial;
 }
 
 interface DesertHorseEntity {
@@ -169,6 +183,12 @@ interface DesertHorseEntity {
   procedural: ProceduralHorseVisual;
   glbWrap: THREE.Group | null;
   spineBone: THREE.Object3D | null;
+  /** World-tracked left & right bridle bit ring anchors (attached to DEF-head on GLB or neckPivot on procedural) */
+  bitAnchorLeft: THREE.Object3D;
+  bitAnchorRight: THREE.Object3D;
+  /** Pre-allocated curved 3D leather rein tubes running from bridle bit rings to rider hands / pommel */
+  leftRein: DynamicReinMesh;
+  rightRein: DynamicReinMesh;
   /** Back/withers saddle Y computed from normalized horse Box3 (never unscaled bone origin) */
   baseSaddleHeightY: number;
   baseSaddleOffsetZ: number;
@@ -215,6 +235,220 @@ const HORSE_FOOTPRINT_HALF_WID = 0.42;
 /** Clamped pitch/roll limits (~24 deg pitch, ~20 deg roll) so the horse never nosedives on steep dunes */
 const HORSE_MAX_PITCH_RAD = 0.42;
 const HORSE_MAX_ROLL_RAD = 0.35;
+
+const REIN_SEGMENTS = 14;
+const REIN_RADIAL_SEGMENTS = 6;
+const REIN_RADIUS_M = 0.0085;
+
+// Scratch vectors for zero-allocation per-frame curved rein tube updates
+const reinTmpP = new THREE.Vector3();
+const reinTmpT = new THREE.Vector3();
+const reinTmpN = new THREE.Vector3();
+const reinTmpB = new THREE.Vector3();
+const reinTmpUp = new THREE.Vector3(0, 1, 0);
+const reinTmpAltUp = new THREE.Vector3(1, 0, 0);
+
+/**
+ * Builds an anatomical dark-leather Arabian bridle/headstall (crownpiece, browband, cheekpieces,
+ * noseband/cavesson, throatlatch, and two brass bit rings) in `DEF-head` local space so it follows
+ * every head nod, chew, trot, and gallop animation on `/models/horse.glb`.
+ */
+function buildHorseBridle(): HorseBridleRig {
+  const group = new THREE.Group();
+  group.name = 'horse_leather_bridle';
+
+  const leatherMat = new THREE.MeshStandardMaterial({
+    color: '#341b0e',
+    roughness: 0.56,
+    metalness: 0.08,
+  });
+  const brassMat = new THREE.MeshStandardMaterial({
+    color: '#c89b44',
+    roughness: 0.34,
+    metalness: 0.76,
+  });
+
+  // 1. Noseband (Cavesson) wrapping cleanly around the horse's muzzle bridge (+Y runs poll -> muzzle)
+  const nosebandGeo = new THREE.TorusGeometry(0.08, 0.0085, 7, 18);
+  nosebandGeo.rotateX(Math.PI / 2);
+  const noseband = new THREE.Mesh(nosebandGeo, leatherMat);
+  noseband.position.set(0.004, 0.345, -0.052);
+  noseband.scale.set(0.92, 1.0, 1.24);
+  noseband.castShadow = true;
+  group.add(noseband);
+
+  // 2. Crownpiece / Headstall strap behind the ears + throatlatch under the jaw
+  const crownGeo = new THREE.TorusGeometry(0.095, 0.0085, 7, 16, Math.PI * 1.12);
+  const crown = new THREE.Mesh(crownGeo, leatherMat);
+  crown.position.set(0, 0.035, 0.02);
+  crown.rotation.x = Math.PI * 0.42;
+  crown.rotation.z = -Math.PI * 0.06;
+  crown.castShadow = true;
+  group.add(crown);
+
+  const throatGeo = new THREE.TorusGeometry(0.098, 0.007, 6, 16, Math.PI * 1.05);
+  const throat = new THREE.Mesh(throatGeo, leatherMat);
+  throat.position.set(0, 0.085, -0.02);
+  throat.rotation.x = -Math.PI * 0.52;
+  throat.rotation.z = Math.PI;
+  group.add(throat);
+
+  // 3. Browband curving cleanly across the forehead below the ears + subtle brass centerpiece
+  const browGeo = new THREE.TorusGeometry(0.086, 0.0075, 6, 14, Math.PI * 0.92);
+  const brow = new THREE.Mesh(browGeo, leatherMat);
+  brow.position.set(0, 0.118, 0.048);
+  brow.rotation.x = Math.PI * 0.48;
+  brow.rotation.z = Math.PI * 0.04;
+  group.add(brow);
+
+  const browMedallion = new THREE.Mesh(new THREE.SphereGeometry(0.011, 8, 6), brassMat);
+  browMedallion.position.set(0, 0.118, 0.132);
+  browMedallion.scale.set(1.2, 0.9, 0.5);
+  group.add(browMedallion);
+
+  // 4. Left & right leather cheekpieces running along the cheeks down to the mouth bit rings
+  const buildCheekStrap = (start: THREE.Vector3, end: THREE.Vector3): THREE.Mesh => {
+    const dir = new THREE.Vector3().subVectors(end, start);
+    const len = dir.length();
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.0075, 0.007, len, 6), leatherMat);
+    mesh.position.copy(start).add(end).multiplyScalar(0.5);
+    mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+    mesh.castShadow = true;
+    return mesh;
+  };
+
+  const leftTop = new THREE.Vector3(-0.082, 0.055, 0.02);
+  const rightTop = new THREE.Vector3(0.082, 0.055, 0.02);
+  const leftBitPos = new THREE.Vector3(-0.068, 0.402, -0.116);
+  const rightBitPos = new THREE.Vector3(0.076, 0.402, -0.116);
+
+  group.add(buildCheekStrap(leftTop, leftBitPos));
+  group.add(buildCheekStrap(rightTop, rightBitPos));
+
+  // 5. Left & right brass bit rings + rein attachment anchors right at the mouth corners
+  const bitRingGeo = new THREE.TorusGeometry(0.022, 0.0045, 7, 14);
+  bitRingGeo.rotateY(Math.PI / 2);
+
+  const leftRing = new THREE.Mesh(bitRingGeo, brassMat);
+  leftRing.position.copy(leftBitPos);
+  leftRing.castShadow = true;
+  group.add(leftRing);
+
+  const rightRing = new THREE.Mesh(bitRingGeo, brassMat);
+  rightRing.position.copy(rightBitPos);
+  rightRing.castShadow = true;
+  group.add(rightRing);
+
+  const bitAnchorLeft = new THREE.Object3D();
+  bitAnchorLeft.name = 'bit_anchor_left';
+  bitAnchorLeft.position.set(leftBitPos.x - 0.005, leftBitPos.y - 0.014, leftBitPos.z - 0.006);
+  group.add(bitAnchorLeft);
+
+  const bitAnchorRight = new THREE.Object3D();
+  bitAnchorRight.name = 'bit_anchor_right';
+  bitAnchorRight.position.set(rightBitPos.x + 0.005, rightBitPos.y - 0.014, rightBitPos.z - 0.006);
+  group.add(bitAnchorRight);
+
+  return { group, bitAnchorLeft, bitAnchorRight };
+}
+
+/**
+ * Allocates a reusable curved 3D leather rein tube mesh (updated in-place every frame with zero GC).
+ */
+function createDynamicReinTube(name: string): DynamicReinMesh {
+  const ringVerts = REIN_RADIAL_SEGMENTS;
+  const vertCount = (REIN_SEGMENTS + 1) * ringVerts;
+  const positions = new Float32Array(vertCount * 3);
+  const indices: number[] = [];
+
+  for (let i = 0; i < REIN_SEGMENTS; i++) {
+    const rowA = i * ringVerts;
+    const rowB = (i + 1) * ringVerts;
+    for (let j = 0; j < ringVerts; j++) {
+      const nextJ = (j + 1) % ringVerts;
+      const a = rowA + j;
+      const b = rowA + nextJ;
+      const c = rowB + nextJ;
+      const d = rowB + j;
+      indices.push(a, d, b);
+      indices.push(b, d, c);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+
+  const mat = new THREE.MeshStandardMaterial({
+    color: '#381e10',
+    roughness: 0.56,
+    metalness: 0.08,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = name;
+  mesh.castShadow = true;
+  mesh.receiveShadow = false;
+  mesh.frustumCulled = false;
+  return { mesh, geo, mat };
+}
+
+/**
+ * Updates a pre-allocated leather rein tube along a smooth quadratic Bezier catenary `p0 -> p1 -> p2`.
+ */
+function updateReinTubeGeometry(
+  rein: DynamicReinMesh,
+  p0: THREE.Vector3,
+  p1: THREE.Vector3,
+  p2: THREE.Vector3,
+  radius = REIN_RADIUS_M,
+): void {
+  const posAttr = rein.geo.getAttribute('position') as THREE.BufferAttribute;
+  const arr = posAttr.array as Float32Array;
+  const ringVerts = REIN_RADIAL_SEGMENTS;
+  let ptr = 0;
+
+  for (let i = 0; i <= REIN_SEGMENTS; i++) {
+    const t = i / REIN_SEGMENTS;
+    const omt = 1 - t;
+    const w0 = omt * omt;
+    const w1 = 2 * omt * t;
+    const w2 = t * t;
+
+    reinTmpP.set(
+      w0 * p0.x + w1 * p1.x + w2 * p2.x,
+      w0 * p0.y + w1 * p1.y + w2 * p2.y,
+      w0 * p0.z + w1 * p1.z + w2 * p2.z,
+    );
+
+    reinTmpT.set(
+      2 * omt * (p1.x - p0.x) + 2 * t * (p2.x - p1.x),
+      2 * omt * (p1.y - p0.y) + 2 * t * (p2.y - p1.y),
+      2 * omt * (p1.z - p0.z) + 2 * t * (p2.z - p1.z),
+    );
+    if (reinTmpT.lengthSq() < 1e-8) {
+      reinTmpT.set(0, 0, 1);
+    } else {
+      reinTmpT.normalize();
+    }
+
+    const refUp = Math.abs(reinTmpT.y) > 0.94 ? reinTmpAltUp : reinTmpUp;
+    reinTmpN.crossVectors(reinTmpT, refUp).normalize();
+    reinTmpB.crossVectors(reinTmpT, reinTmpN).normalize();
+
+    for (let j = 0; j < ringVerts; j++) {
+      const ang = (j / ringVerts) * Math.PI * 2;
+      const ca = Math.cos(ang) * radius;
+      const sa = Math.sin(ang) * radius;
+      arr[ptr++] = reinTmpP.x + reinTmpN.x * ca + reinTmpB.x * sa;
+      arr[ptr++] = reinTmpP.y + reinTmpN.y * ca + reinTmpB.y * sa;
+      arr[ptr++] = reinTmpP.z + reinTmpN.z * ca + reinTmpB.z * sa;
+    }
+  }
+
+  posAttr.needsUpdate = true;
+  rein.geo.computeVertexNormals();
+}
 
 /**
  * Builds a sleek, curved dark-leather Arabian desert saddle (NO green or rectangular boxes)
@@ -428,6 +662,33 @@ function buildArticulatedArabianHorse(spec: HorseCoatSpec): ProceduralHorseVisua
   bridle.rotation.x = 0.52;
   neckPivot.add(bridle);
 
+  const procHeadstall = new THREE.Mesh(new THREE.TorusGeometry(0.13, 0.012, 6, 12), leatherMat);
+  procHeadstall.position.set(0, 0.67, -0.43);
+  procHeadstall.rotation.x = 0.32;
+  neckPivot.add(procHeadstall);
+
+  const procBitMat = new THREE.MeshStandardMaterial({
+    color: '#c89b44',
+    roughness: 0.34,
+    metalness: 0.76,
+  });
+  const procBitGeo = new THREE.TorusGeometry(0.024, 0.005, 6, 12);
+  procBitGeo.rotateY(Math.PI / 2);
+
+  const procBitLeft = new THREE.Mesh(procBitGeo, procBitMat);
+  procBitLeft.position.set(-0.095, 0.49, -0.66);
+  neckPivot.add(procBitLeft);
+  const bitAnchorLeft = new THREE.Object3D();
+  bitAnchorLeft.position.set(-0.095, 0.49, -0.65);
+  neckPivot.add(bitAnchorLeft);
+
+  const procBitRight = new THREE.Mesh(procBitGeo, procBitMat);
+  procBitRight.position.set(0.095, 0.49, -0.66);
+  neckPivot.add(procBitRight);
+  const bitAnchorRight = new THREE.Object3D();
+  bitAnchorRight.position.set(0.095, 0.49, -0.65);
+  neckPivot.add(bitAnchorRight);
+
   // 4. Flowing Animated Tail
   const tailPivot = new THREE.Group();
   tailPivot.position.set(0, 1.32, 0.86);
@@ -489,7 +750,7 @@ function buildArticulatedArabianHorse(spec: HorseCoatSpec): ProceduralHorseVisua
     });
   }
 
-  return { group, bodyPivot, neckPivot, tailPivot, legs, saddleAnchor };
+  return { group, bodyPivot, neckPivot, tailPivot, legs, saddleAnchor, bitAnchorLeft, bitAnchorRight };
 }
 
 /**
@@ -515,6 +776,11 @@ export class DesertHorseSystem {
   private readonly tmpSaddlePos = new THREE.Vector3();
   private readonly tmpSaddleQuat = new THREE.Quaternion();
   private readonly tmpSpineWorld = new THREE.Vector3();
+  private readonly tmpBitLeft = new THREE.Vector3();
+  private readonly tmpBitRight = new THREE.Vector3();
+  private readonly tmpReinCtrl = new THREE.Vector3();
+  private readonly tmpPommelLeft = new THREE.Vector3();
+  private readonly tmpPommelRight = new THREE.Vector3();
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -555,6 +821,10 @@ export class DesertHorseSystem {
       saddleAnchor.position.set(0, 1.6, 0.02);
       tiltGroup.add(saddleAnchor);
 
+      const leftRein = createDynamicReinTube(`horse_rein_left_${spec.id}`);
+      const rightRein = createDynamicReinTube(`horse_rein_right_${spec.id}`);
+      this.scene.add(leftRein.mesh, rightRein.mesh);
+
       this.scene.add(root);
 
       this.horses.push({
@@ -585,6 +855,10 @@ export class DesertHorseSystem {
         procedural,
         glbWrap: null,
         spineBone: null,
+        bitAnchorLeft: procedural.bitAnchorLeft,
+        bitAnchorRight: procedural.bitAnchorRight,
+        leftRein,
+        rightRein,
         baseSaddleHeightY: 1.58,
         baseSaddleOffsetZ: 0.02,
         baseSpineLocalY: null,
@@ -632,12 +906,16 @@ export class DesertHorseSystem {
           // Akhal-Teke stallion head faces +Z -> rotate PI so front faces -Z forward
           cloned.rotation.y = Math.PI;
           let spineBone: THREE.Object3D | null = null;
+          let headBone: THREE.Object3D | null = null;
 
           cloned.traverse((n) => {
             n.visible = true;
-            if ((n instanceof THREE.Bone || n.type === 'Bone') && !spineBone) {
-              if (/spine_02|spine2|^spine$/i.test(n.name)) {
+            if (n instanceof THREE.Bone || n.type === 'Bone') {
+              if (!spineBone && /spine_02|spine2|^spine$/i.test(n.name)) {
                 spineBone = n;
+              }
+              if (!headBone && /def-head|^head(_\d+)?$/i.test(n.name)) {
+                headBone = n;
               }
             }
             if (n instanceof THREE.Mesh) {
@@ -747,6 +1025,14 @@ export class DesertHorseSystem {
             h.gallopWeight = 0;
           }
 
+          // Attach anatomical dark-leather bridle & brass bit rings directly to DEF-head so it tracks head movement!
+          if (headBone) {
+            const bridleRig = buildHorseBridle();
+            (headBone as THREE.Object3D).add(bridleRig.group);
+            h.bitAnchorLeft = bridleRig.bitAnchorLeft;
+            h.bitAnchorRight = bridleRig.bitAnchorRight;
+          }
+
           h.tiltGroup.add(wrap);
           h.glbWrap = wrap;
           h.spineBone = spineBone;
@@ -845,11 +1131,13 @@ export class DesertHorseSystem {
     return true;
   }
 
-  /** Returns world-space saddle transform for the currently locally mounted horse */
+  /** Returns world-space saddle transform + pitch/speed for the currently locally mounted horse */
   public getMountedSaddlePose(): {
     pos: THREE.Vector3;
     quat: THREE.Quaternion;
     heading: number;
+    pitch: number;
+    speedRatio: number;
   } | null {
     if (!this.mountedHorse) return null;
     this.getHorseSaddleWorldTransform(
@@ -861,7 +1149,101 @@ export class DesertHorseSystem {
       pos: this.tmpSaddlePos,
       quat: this.tmpSaddleQuat,
       heading: this.mountedHorse.heading,
+      pitch: this.mountedHorse.pitch,
+      speedRatio: clamp(Math.abs(this.mountedHorse.speedMs) / GALLOP_MAX_MS, 0, 1),
     };
+  }
+
+  /**
+   * Updates both curved 3D leather rein tubes for a horse from its live bridle bit rings to the
+   * provided left & right target world positions (rider hands when mounted, saddle pommel when idle),
+   * flexing naturally with speed, gallop bounce, and steering turns while sweeping clear of the neck.
+   */
+  private updateHorseReinsGeometry(
+    h: DesertHorseEntity,
+    leftEndWorld: THREE.Vector3,
+    rightEndWorld: THREE.Vector3,
+    steer: number,
+    isMounted: boolean,
+  ): void {
+    h.root.updateMatrixWorld(true);
+    h.bitAnchorLeft.getWorldPosition(this.tmpBitLeft);
+    h.bitAnchorRight.getWorldPosition(this.tmpBitRight);
+
+    if (
+      !Number.isFinite(this.tmpBitLeft.x) ||
+      !Number.isFinite(this.tmpBitRight.x) ||
+      !Number.isFinite(leftEndWorld.x) ||
+      !Number.isFinite(rightEndWorld.x)
+    ) {
+      return;
+    }
+
+    const speedRatio = clamp(Math.abs(h.speedMs) / GALLOP_MAX_MS, 0, 1);
+    const clampedSteer = clamp(steer, -1, 1);
+    const cosH = Math.cos(h.heading);
+    const sinH = Math.sin(h.heading);
+    // Horse right (+X) in world XZ
+    const rightX = cosH;
+    const rightZ = -sinH;
+
+    const bounce = isMounted && speedRatio > 0.05 ? Math.sin(h.animPhase) * 0.032 * speedRatio : 0;
+    const baseSag = isMounted ? 0.145 - speedRatio * 0.065 : 0.21;
+    // Steering left (+1) pulls the left rein tauter and eases the right rein; steering right (-1) reverses
+    const leftSag = clamp(baseSag - clampedSteer * 0.055 + bounce, 0.045, 0.24);
+    const rightSag = clamp(baseSag + clampedSteer * 0.055 - bounce, 0.045, 0.24);
+
+    // Sweep midpoint slightly outward along each side of the horse's neck so reins never clip through the mane
+    const sideSweep = isMounted ? 0.105 : 0.125;
+
+    // Left rein (bit left -> rider left hand)
+    this.tmpReinCtrl
+      .copy(this.tmpBitLeft)
+      .lerp(leftEndWorld, 0.46)
+      .addScaledVector(reinTmpUp, -leftSag);
+    this.tmpReinCtrl.x -= rightX * (sideSweep + Math.max(0, clampedSteer) * 0.03);
+    this.tmpReinCtrl.z -= rightZ * (sideSweep + Math.max(0, clampedSteer) * 0.03);
+    updateReinTubeGeometry(h.leftRein, this.tmpBitLeft, this.tmpReinCtrl, leftEndWorld);
+
+    // Right rein (bit right -> rider right hand)
+    this.tmpReinCtrl
+      .copy(this.tmpBitRight)
+      .lerp(rightEndWorld, 0.46)
+      .addScaledVector(reinTmpUp, -rightSag);
+    this.tmpReinCtrl.x += rightX * (sideSweep + Math.max(0, -clampedSteer) * 0.03);
+    this.tmpReinCtrl.z += rightZ * (sideSweep + Math.max(0, -clampedSteer) * 0.03);
+    updateReinTubeGeometry(h.rightRein, this.tmpBitRight, this.tmpReinCtrl, rightEndWorld);
+  }
+
+  /** Connects the locally mounted horse's leather reins directly to the rider's posed hands */
+  public updateMountedReins(
+    leftHandWorld: THREE.Vector3,
+    rightHandWorld: THREE.Vector3,
+    steer = 0,
+  ): void {
+    if (!this.mountedHorse) return;
+    this.updateHorseReinsGeometry(this.mountedHorse, leftHandWorld, rightHandWorld, steer, true);
+  }
+
+  /** Connects a remotely ridden horse's leather reins directly to the online teammate's hands */
+  public updateRemoteHorseReins(
+    horseId: string,
+    leftHandWorld: THREE.Vector3,
+    rightHandWorld: THREE.Vector3,
+    steer = 0,
+  ): void {
+    const h = this.horses.find((e) => e.spec.id === horseId);
+    if (!h || h === this.mountedHorse) return;
+    this.updateHorseReinsGeometry(h, leftHandWorld, rightHandWorld, steer, true);
+  }
+
+  /** Drapes an unmounted horse's leather reins naturally from its bridle bit rings onto the saddle pommel */
+  private updateIdleHorseReins(h: DesertHorseEntity): void {
+    this.tmpPommelLeft.set(-0.055, 0.035, -0.155);
+    this.tmpPommelRight.set(0.055, 0.035, -0.155);
+    h.saddleAnchor.localToWorld(this.tmpPommelLeft);
+    h.saddleAnchor.localToWorld(this.tmpPommelRight);
+    this.updateHorseReinsGeometry(h, this.tmpPommelLeft, this.tmpPommelRight, 0, false);
   }
 
   public getNearbyHorseInfo(): { id: string; nameAr: string; distM: number; occupied: boolean } | null {
@@ -948,7 +1330,13 @@ export class DesertHorseSystem {
     speedMs: number,
     dt: number,
     remoteGait?: HorseGait,
-  ): { saddlePos: THREE.Vector3; saddleQuat: THREE.Quaternion; horseY: number } | null {
+  ): {
+    saddlePos: THREE.Vector3;
+    saddleQuat: THREE.Quaternion;
+    horseY: number;
+    pitch: number;
+    speedRatio: number;
+  } | null {
     const h = this.horses.find((e) => e.spec.id === horseId);
     if (!h) return null;
     // Never overwrite if local player is actively riding this same horse
@@ -975,6 +1363,8 @@ export class DesertHorseSystem {
       saddlePos: this.tmpSaddlePos,
       saddleQuat: this.tmpSaddleQuat,
       horseY: h.y,
+      pitch: h.pitch,
+      speedRatio: clamp(Math.abs(h.speedMs) / GALLOP_MAX_MS, 0, 1),
     };
   }
 
@@ -1351,6 +1741,7 @@ export class DesertHorseSystem {
         }
 
         this.updateHorseVisualTransform(h, safeDt);
+        this.updateIdleHorseReins(h);
       }
 
       // Check mount proximity when player is walking on foot
@@ -1414,6 +1805,11 @@ export class DesertHorseSystem {
     for (const h of this.horses) {
       h.mixer?.stopAllAction();
       this.scene.remove(h.root);
+      this.scene.remove(h.leftRein.mesh, h.rightRein.mesh);
+      h.leftRein.geo.dispose();
+      h.leftRein.mat.dispose();
+      h.rightRein.geo.dispose();
+      h.rightRein.mat.dispose();
     }
     for (const p of this.dustPuffs) {
       this.scene.remove(p.mesh);

@@ -304,41 +304,115 @@ export function applySeatedHumanoidPose(
 }
 
 /**
- * Poses a normalized /models/player.glb skeleton cleanly into a horseback riding posture:
- * legs straddling the saddle cleanly into the stirrups, torso slightly upright, and hands
- * holding the reins forward (NEVER T-pose or standing on the horse's back).
+ * Poses a normalized /models/player.glb skeleton cleanly into a natural horseback riding posture:
+ * - Resets all captured bones first to override any conflicting idle/walk pose
+ * - Upright/slightly forward equestrian torso lean with dynamic pitch counter-compensation & gallop lean
+ * - Knees bent snugly along the saddle flaps with shins tucked gently inward toward the stirrups
+ * - Elbows relaxed down beside the ribs and forearms bent forward & inward so both hands sit
+ *   naturally together just above the withers/mane holding the reins (never leaning back or arms wide)
  */
 export function applyHorseRiderPose(
   referenceWrap: THREE.Object3D,
   bones: HumanoidRigBones | null,
   steerAngle = 0,
+  horsePitch = 0,
+  speedRatio = 0,
 ): void {
   if (!bones) return;
   resetHumanoidRigBones(bones);
 
-  // Upright equestrian torso leaning very slightly forward into the stride
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.spine, 1, 0, 0, 0.08);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.neck, 1, 0, 0, -0.06);
+  const clampedSteer = clamp(steerAngle, -1, 1);
+  const clampedSpeed = clamp(speedRatio, 0, 1);
+  // Counter-compensate uphill/rearing horse pitch (+pitch lifts nose -Z up & pushes +Y back)
+  // Negative rotation around +X tilts the +Y torso FORWARD toward -Z!
+  const pitchComp = clamp(horsePitch * 0.65, -0.28, 0.28);
+  const gallopLean = clampedSpeed * 0.14;
 
-  // Legs straddling the horse's barrel (splayed outward around Z, angled forward around X, shins tucked down)
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftUpLeg, 0, 0, -1, 0.44);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightUpLeg, 0, 0, 1, 0.44);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftUpLeg, 1, 0, 0, 0.78);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightUpLeg, 1, 0, 0, 0.78);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftLeg, 1, 0, 0, -0.92);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightLeg, 1, 0, 0, -0.92);
+  // 1. Upright/slightly forward torso lean + subtle turn into steering + level head gaze
+  applyCharacterSpaceBoneRotation(
+    referenceWrap,
+    bones.spine,
+    1,
+    0,
+    0,
+    -0.1 - pitchComp * 0.55 - gallopLean * 0.55,
+  );
+  applyCharacterSpaceBoneRotation(
+    referenceWrap,
+    bones.spine1,
+    1,
+    0,
+    0,
+    -0.08 - pitchComp * 0.45 - gallopLean * 0.45,
+  );
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.spine1, 0, 1, 0, clampedSteer * 0.08);
+  applyCharacterSpaceBoneRotation(
+    referenceWrap,
+    bones.neck,
+    1,
+    0,
+    0,
+    0.16 + pitchComp * 0.72 + gallopLean * 0.65,
+  );
 
-  // Arms lowered out of A/T-pose, hands holding the bridle reins cleanly in front
-  const reinPull = clamp(steerAngle, -1, 1) * 0.16;
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftArm, 0, 0, 1, 0.46);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftArm, 1, 0, 0, 0.54 - reinPull);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftForeArm, 1, 0, 0, 0.72);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftForeArm, 0, 1, 0, 0.22);
+  // 2. Legs hugging the saddle flaps, knees bent back & shins tucked gently inward near the stirrups
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftUpLeg, 0, 0, -1, 0.36);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightUpLeg, 0, 0, 1, 0.36);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftUpLeg, 1, 0, 0, 0.64);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightUpLeg, 1, 0, 0, 0.64);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftLeg, 1, 0, 0, -0.88);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightLeg, 1, 0, 0, -0.88);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftLeg, 0, 0, 1, 0.24);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightLeg, 0, 0, -1, 0.24);
 
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightArm, 0, 0, -1, 0.46);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightArm, 1, 0, 0, 0.54 + reinPull);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightForeArm, 1, 0, 0, 0.72);
-  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightForeArm, 0, 1, 0, -0.22);
+  // 3. Arms: upper arms relaxed downward beside ribs, elbows bent forward & INWARD so both hands
+  // sit naturally close together just above the withers/mane holding the leather reins.
+  // Note: for a -Z forward forearm, -Y rotation brings LEFT hand inward (+X), +Y brings RIGHT hand inward (-X).
+  const reinPull = clampedSteer * 0.14;
+  const forwardReach = 0.24 + gallopLean * 0.35;
+
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftArm, 0, 0, 1, 0.56);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftArm, 1, 0, 0, forwardReach - reinPull);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftForeArm, 1, 0, 0, 1.04 - reinPull * 0.25);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftForeArm, 0, 1, 0, -0.44);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftHand, 0, 0, 1, 0.34);
+
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightArm, 0, 0, -1, 0.56);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightArm, 1, 0, 0, forwardReach + reinPull);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightForeArm, 1, 0, 0, 1.04 + reinPull * 0.25);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightForeArm, 0, 1, 0, 0.44);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightHand, 0, 0, -1, 0.34);
+}
+
+/**
+ * Extracts world-space left & right hand palm positions for a posed humanoid (used to connect
+ * dynamic horse reins cleanly to the rider's hands, with a saddle-relative fallback if bones aren't loaded).
+ */
+export function getHumanoidHandWorldPositions(
+  riderRoot: THREE.Object3D,
+  bones: HumanoidRigBones | null,
+  outLeft: THREE.Vector3,
+  outRight: THREE.Vector3,
+): boolean {
+  riderRoot.updateMatrixWorld(true);
+  if (bones?.leftHand && bones?.rightHand) {
+    bones.leftHand.getWorldPosition(outLeft);
+    bones.rightHand.getWorldPosition(outRight);
+    if (
+      Number.isFinite(outLeft.x) &&
+      Number.isFinite(outLeft.y) &&
+      Number.isFinite(outRight.x) &&
+      Number.isFinite(outRight.y)
+    ) {
+      return true;
+    }
+  }
+  // Clean fallback hand anchor in riderRoot local space (just in front of torso above pommel/withers)
+  outLeft.set(-0.08, 0.21, -0.27);
+  outRight.set(0.08, 0.21, -0.27);
+  riderRoot.localToWorld(outLeft);
+  riderRoot.localToWorld(outRight);
+  return true;
 }
 
 /**

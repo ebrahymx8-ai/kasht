@@ -18,6 +18,7 @@ import {
   applySeatedHumanoidPose,
   captureHumanoidRigBones,
   configureHumanoidBodyForSeat,
+  getHumanoidHandWorldPositions,
   type HumanoidRigBones,
 } from './cabinOccupant.ts';
 import type { OffroadRigVisual } from './offroadRig.ts';
@@ -116,6 +117,8 @@ export class PlayerOnFootController {
   private seatedIsDriver = true;
   private seatedScale = 0.84;
   private seatedSteerAngle = 0;
+  private mountedHorsePitch = 0;
+  private mountedSpeedRatio = 0;
   private sanitizedClipArmSwing = false;
   private glbLoadAttempted = false;
   private walkPhase = 0;
@@ -283,7 +286,14 @@ export class PlayerOnFootController {
           wrap.visible = true;
           configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, this.seatedScale);
           this.root.updateMatrixWorld(true);
-          applyHorseRiderPose(wrap, this.rigBones, this.seatedSteerAngle);
+          applyHorseRiderPose(
+            wrap,
+            this.rigBones,
+            this.seatedSteerAngle,
+            this.mountedHorsePitch,
+            this.mountedSpeedRatio,
+          );
+          this.root.updateMatrixWorld(true);
         } else if (this.isSeatedInCabin) {
           configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, this.seatedScale);
           this.root.updateMatrixWorld(true);
@@ -659,6 +669,8 @@ export class PlayerOnFootController {
     saddleQuat: THREE.Quaternion,
     horseHeading: number,
     steer = 0,
+    horsePitch = 0,
+    speedRatio = 0,
   ): void {
     this.state.active = true;
     this.state.x = saddlePos.x;
@@ -673,6 +685,8 @@ export class PlayerOnFootController {
     this.seatedIsDriver = true;
     this.seatedScale = 1.0;
     this.seatedSteerAngle = steer;
+    this.mountedHorsePitch = horsePitch;
+    this.mountedSpeedRatio = speedRatio;
     this.shadowRing.visible = false;
     this.weaponRig.mountGroup.visible = false;
 
@@ -693,8 +707,15 @@ export class PlayerOnFootController {
     // Update root/bodyGroup world matrices BEFORE bone pose so character-space axes align 1:1 with horse heading
     this.root.updateMatrixWorld(true);
     if (this.glbAvatarWrap && this.rigBones) {
-      applyHorseRiderPose(this.glbAvatarWrap, this.rigBones, steer);
+      applyHorseRiderPose(this.glbAvatarWrap, this.rigBones, steer, horsePitch, speedRatio);
+      // Refresh bone world matrices so rein anchors lock directly to posed hands on this exact frame
+      this.root.updateMatrixWorld(true);
     }
+  }
+
+  /** Returns the posed world-space left & right hand positions for dynamic horse rein attachment */
+  public getRiderHandWorldPositions(outLeft: THREE.Vector3, outRight: THREE.Vector3): boolean {
+    return getHumanoidHandWorldPositions(this.root, this.rigBones, outLeft, outRight);
   }
 
   private resolveOrientedBox(box: OrientedBoxObstacle): void {

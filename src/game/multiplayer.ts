@@ -52,6 +52,7 @@ import {
   applySeatedHumanoidPose,
   captureHumanoidRigBones,
   configureHumanoidBodyForSeat,
+  getHumanoidHandWorldPositions,
   type HumanoidRigBones,
 } from '../scene/cabinOccupant.ts';
 import type { OnFootState } from '../scene/playerOnFoot.ts';
@@ -443,6 +444,8 @@ export class MultiplayerManager {
 
   private readonly tmpSeatWorld = new THREE.Vector3();
   private readonly tmpSeatQuat = new THREE.Quaternion();
+  private readonly tmpRemoteHandLeft = new THREE.Vector3();
+  private readonly tmpRemoteHandRight = new THREE.Vector3();
   private readonly tmpTargetQuat = new THREE.Quaternion();
   private readonly tmpTargetEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
@@ -1336,7 +1339,23 @@ export class MultiplayerManager {
           configureHumanoidBodyForSeat(peer.avatarGroup, peer.rigBones, true, 1.0);
           peer.playerRoot.updateMatrixWorld(true);
           if (peer.glbAvatarWrap && peer.rigBones) {
-            applyHorseRiderPose(peer.glbAvatarWrap, peer.rigBones, 0);
+            applyHorseRiderPose(peer.glbAvatarWrap, peer.rigBones, 0, synced.pitch, synced.speedRatio);
+            peer.playerRoot.updateMatrixWorld(true);
+          }
+          if (
+            getHumanoidHandWorldPositions(
+              peer.playerRoot,
+              peer.rigBones,
+              this.tmpRemoteHandLeft,
+              this.tmpRemoteHandRight,
+            )
+          ) {
+            this.horseSystem.updateRemoteHorseReins(
+              snap.horseId,
+              this.tmpRemoteHandLeft,
+              this.tmpRemoteHandRight,
+              0,
+            );
           }
           peer.nameSprite.visible = true;
           peer.nameSprite.position.set(synced.saddlePos.x, synced.saddlePos.y + 1.42, synced.saddlePos.z);
