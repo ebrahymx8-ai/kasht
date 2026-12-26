@@ -55,7 +55,7 @@ import {
   type HumanoidRigBones,
 } from '../scene/cabinOccupant.ts';
 import type { OnFootState } from '../scene/playerOnFoot.ts';
-import type { DesertHorseSystem } from './horses.ts';
+import type { DesertHorseSystem, HorseGait } from './horses.ts';
 
 export const MAX_ROOM_PLAYERS = 4;
 /** Responsive Firestore sync: ~9 Hz while moving/steering, immediate on stop/mode change, 3.5s idle heartbeat */
@@ -148,6 +148,7 @@ export interface MultiplayerPlayerState {
   horsePos?: [number, number, number];
   horseYaw?: number;
   horseSpeed?: number;
+  horseGait?: HorseGait;
   lastSeen: number;
 }
 
@@ -1321,6 +1322,7 @@ export class MultiplayerManager {
           hYaw,
           hSpeed,
           safeDt,
+          snap.horseGait,
         );
         if (synced) {
           peer.playerRoot.visible = true;
@@ -1470,7 +1472,7 @@ export class MultiplayerManager {
         Math.hypot(vehicleState.velocity.x, vehicleState.velocity.z) > 0.25 ||
         Math.hypot(curX - this.lastSentPos.x, curZ - this.lastSentPos.z) > 0.04;
 
-      const sig = `${localMode}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${horseSync?.horseId ?? ''}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}`;
+      const sig = `${localMode}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${horseSync?.horseId ?? ''}|${horseSync?.gait ?? ''}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}`;
       const movedEnough =
         Math.hypot(curX - this.lastSentPos.x, curY - this.lastSentPos.y, curZ - this.lastSentPos.z) > 0.035 ||
         Math.abs(Math.atan2(Math.sin(curYaw - this.lastSentYaw), Math.cos(curYaw - this.lastSentYaw))) > 0.025 ||
@@ -1536,6 +1538,7 @@ export class MultiplayerManager {
           horsePos: horseSync ? [round3(horseSync.x), round3(horseSync.y), round3(horseSync.z)] : undefined,
           horseYaw: horseSync ? round3(horseSync.yaw) : undefined,
           horseSpeed: horseSync ? round3(horseSync.speedMs) : undefined,
+          horseGait: horseSync ? horseSync.gait : undefined,
           lastSeen: Date.now(),
         };
 

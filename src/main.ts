@@ -464,6 +464,11 @@ function bootstrap(): void {
       userOrbitYaw = 0;
       const ms = horseSystem.getMountedHorseState();
       if (ms) cameraYaw = ms.heading;
+      // Physically attach rider to the horse's saddle socket on this exact frame (zero standing ghost!)
+      const saddlePose = horseSystem.getMountedSaddlePose();
+      if (saddlePose) {
+        onFoot.setMountedOnHorse(saddlePose.pos, saddlePose.quat, saddlePose.heading, 0);
+      }
       return true;
     }
     if (res.action === 'dismounted' && res.exitPos) {

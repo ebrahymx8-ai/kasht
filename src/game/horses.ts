@@ -51,12 +51,15 @@ export interface MountedHorseSyncState {
   z: number;
   yaw: number;
   speedMs: number;
+  gait: HorseGait;
 }
 
 interface HorseCoatSpec {
   readonly id: string;
   readonly nameAr: string;
   readonly coatHex: string;
+  /** Subtle tint multiplier applied to cloned Akhal_Teke_Baked_Mat so each stallion is distinct */
+  readonly glbCoatTintHex: string;
   readonly maneHex: string;
   readonly muzzleHex: string;
   readonly blanketHex: string;
@@ -72,6 +75,7 @@ const ARABIAN_HORSE_SPECS: readonly HorseCoatSpec[] = [
     id: 'saqr',
     nameAr: 'صقر',
     coatHex: '#6b3b20',
+    glbCoatTintHex: '#cf9e7c',
     maneHex: '#1b1410',
     muzzleHex: '#4f2c18',
     blanketHex: '#9c2d1f',
@@ -84,6 +88,7 @@ const ARABIAN_HORSE_SPECS: readonly HorseCoatSpec[] = [
     id: 'shihab',
     nameAr: 'شهاب',
     coatHex: '#ebe4da',
+    glbCoatTintHex: '#eef2f5',
     maneHex: '#cfc6b8',
     muzzleHex: '#b8ada0',
     blanketHex: '#1d4d6b',
@@ -96,6 +101,7 @@ const ARABIAN_HORSE_SPECS: readonly HorseCoatSpec[] = [
     id: 'adham',
     nameAr: 'أدهم',
     coatHex: '#201e1d',
+    glbCoatTintHex: '#736358',
     maneHex: '#121111',
     muzzleHex: '#191716',
     blanketHex: '#8c1d18',
@@ -108,6 +114,7 @@ const ARABIAN_HORSE_SPECS: readonly HorseCoatSpec[] = [
     id: 'obayan',
     nameAr: 'عبيان',
     coatHex: '#bc8844',
+    glbCoatTintHex: '#ffffff',
     maneHex: '#e8dcc4',
     muzzleHex: '#966b34',
     blanketHex: '#165a37',
@@ -162,7 +169,15 @@ interface DesertHorseEntity {
   tiltGroup: THREE.Group;
   procedural: ProceduralHorseVisual;
   glbWrap: THREE.Group | null;
+  spineBone: THREE.Object3D | null;
   mixer: THREE.AnimationMixer | null;
+  idleAction: THREE.AnimationAction | null;
+  trotAction: THREE.AnimationAction | null;
+  gallopAction: THREE.AnimationAction | null;
+  idleWeight: number;
+  trotWeight: number;
+  gallopWeight: number;
+  /** Dedicated saddle mount socket attached to tiltGroup, tracked to live spine bone or procedural saddle */
   saddleAnchor: THREE.Object3D;
 }
 
@@ -181,7 +196,12 @@ const HORSE_RADIUS = 0.85;
 const WALK_MAX_MS = 3.2;
 const TROT_MAX_MS = 7.4;
 const GALLOP_MAX_MS = 13.0; // ~46.8 km/h exhilarating desert gallop!
-const OPTIONAL_HORSE_GLB_URL = '/models/horse.glb';
+const HORSE_GLB_CANDIDATES = [
+  '/models/horse.glb',
+  '/models/akhal-teke_stallion_rigged_animated_free.glb',
+];
+const HORSE_TARGET_HEIGHT_M = 2.18;
+const GLB_SADDLE_BACK_OFFSET_Y = 0.16;
 
 /**
  * Builds a high-craft articulated 3D Arabian desert horse facing -Z forward with grounded
@@ -426,6 +446,7 @@ export class DesertHorseSystem {
 
   private readonly tmpSaddlePos = new THREE.Vector3();
   private readonly tmpSaddleQuat = new THREE.Quaternion();
+  private readonly tmpSpineWorld = new THREE.Vector3();
   private readonly tmpUp = new THREE.Vector3(0, 1, 0);
   private readonly tmpNormal = new THREE.Vector3();
   private readonly tmpFwd = new THREE.Vector3();
@@ -461,6 +482,13 @@ export class DesertHorseSystem {
 
       const procedural = buildArticulatedArabianHorse(spec);
       tiltGroup.add(procedural.group);
+
+      // Dedicated saddle mount socket directly on tiltGroup (stays active when procedural horse hides for GLB!)
+      const saddleAnchor = new THREE.Object3D();
+      saddleAnchor.name = `saddle_anchor_${spec.id}`;
+      saddleAnchor.position.set(0, 1.54, 0.02);
+      tiltGroup.add(saddleAnchor);
+
       this.scene.add(root);
 
       this.horses.push({
@@ -490,66 +518,153 @@ export class DesertHorseSystem {
         tiltGroup,
         procedural,
         glbWrap: null,
+        spineBone: null,
         mixer: null,
-        saddleAnchor: procedural.saddleAnchor,
+        idleAction: null,
+        trotAction: null,
+        gallopAction: null,
+        idleWeight: 1,
+        trotWeight: 0,
+        gallopWeight: 0,
+        saddleAnchor,
       });
     }
   }
 
   /**
-   * Silently checks if an optional custom `/models/horse.glb` exists in `public/models/`.
-   * If present, loads and normalizes it with caching; if absent, keeps procedural Arabian horses silently.
+   * Loads the rigged/animated horse GLB (`/models/horse.glb` or fallback Akhal-Teke filename),
+   * normalizes scale & ground contact (`min.y = 0`), binds embedded idle/trot/gallop clips
+   * with smooth crossfading, and links `DEF-spine_02` to the live `saddleAnchor` socket.
    */
   private tryLoadOptionalHorseGlb(): void {
     if (typeof fetch !== 'function') return;
-    void fetch(OPTIONAL_HORSE_GLB_URL, { method: 'HEAD' })
-      .then((res) => {
-        const ct = res.headers.get('content-type') ?? '';
-        if (!res.ok || ct.includes('text/html') || this.isDisposed) return null;
-        return loadCachedGltf(OPTIONAL_HORSE_GLB_URL);
-      })
-      .then((asset: CachedGltfAsset | null) => {
-        if (!asset || this.isDisposed) return;
-        for (const h of this.horses) {
-          try {
-            const cloned = cloneSkinned(asset.scene) as THREE.Group;
-            cloned.rotation.y = Math.PI;
-            cloned.traverse((n) => {
-              n.visible = true;
-              if (n instanceof THREE.Mesh) {
-                n.castShadow = true;
-                n.receiveShadow = true;
-                n.frustumCulled = false;
-              }
-            });
-            const wrap = new THREE.Group();
-            wrap.add(cloned);
-            wrap.updateMatrixWorld(true);
-            const b = new THREE.Box3().setFromObject(wrap);
-            const s = b.getSize(new THREE.Vector3());
-            const c = b.getCenter(new THREE.Vector3());
-            if (s.y > 0.05) {
-              const sc = 1.85 / s.y;
-              wrap.scale.setScalar(sc);
-              wrap.position.set(-c.x * sc, -b.min.y * sc, -c.z * sc);
-            }
-            if (asset.animations.length > 0) {
-              const mixer = new THREE.AnimationMixer(cloned);
-              const action = mixer.clipAction(asset.animations[0]);
-              action.play();
-              h.mixer = mixer;
-            }
-            h.tiltGroup.add(wrap);
-            h.glbWrap = wrap;
-            h.procedural.group.visible = false;
-          } catch {
-            // Keep procedural Arabian horse cleanly
-          }
+
+    const resolveAsset = async (): Promise<CachedGltfAsset | null> => {
+      for (const url of HORSE_GLB_CANDIDATES) {
+        try {
+          const res = await fetch(url, { method: 'HEAD' });
+          const ct = res.headers.get('content-type') ?? '';
+          if (!res.ok || ct.includes('text/html')) continue;
+          const loaded = await loadCachedGltf(url);
+          if (loaded) return loaded;
+        } catch {
+          // Try next candidate or fall back cleanly to procedural horses
         }
-      })
-      .catch(() => {
-        // Optional GLB absent; procedural horses remain active
-      });
+      }
+      return null;
+    };
+
+    void resolveAsset().then((asset) => {
+      if (!asset || this.isDisposed) return;
+
+      for (const h of this.horses) {
+        try {
+          const cloned = cloneSkinned(asset.scene) as THREE.Group;
+          // Akhal-Teke stallion head faces +Z -> rotate PI so front faces -Z forward
+          cloned.rotation.y = Math.PI;
+          let spineBone: THREE.Object3D | null = null;
+
+          cloned.traverse((n) => {
+            n.visible = true;
+            if ((n instanceof THREE.Bone || n.type === 'Bone') && !spineBone) {
+              if (/spine_02|spine2|^spine$/i.test(n.name)) {
+                spineBone = n;
+              }
+            }
+            if (n instanceof THREE.Mesh) {
+              n.castShadow = true;
+              n.receiveShadow = true;
+              n.frustumCulled = false; // Prevent SkinnedMesh bounding-sphere culling glitches
+              // Apply subtle distinct coat tint to cloned main body material only
+              const tintHex = h.spec.glbCoatTintHex;
+              if (tintHex && tintHex.toLowerCase() !== '#ffffff') {
+                const mats = Array.isArray(n.material) ? n.material : [n.material];
+                const nextMats = mats.map((m) => {
+                  if (
+                    m instanceof THREE.MeshStandardMaterial &&
+                    /akhal_teke|coat|body/i.test(m.name) &&
+                    !/eye|hair|tongue/i.test(m.name)
+                  ) {
+                    const copy = m.clone();
+                    copy.color.set(tintHex);
+                    copy.needsUpdate = true;
+                    return copy;
+                  }
+                  return m;
+                });
+                n.material = Array.isArray(n.material) ? nextMats : nextMats[0];
+              }
+            }
+          });
+
+          const wrap = new THREE.Group();
+          wrap.name = `horse_glb_${h.spec.id}`;
+          wrap.add(cloned);
+          wrap.updateMatrixWorld(true);
+
+          const b = new THREE.Box3().setFromObject(wrap);
+          const s = b.getSize(new THREE.Vector3());
+          const c = b.getCenter(new THREE.Vector3());
+          if (s.y > 0.05) {
+            const sc = HORSE_TARGET_HEIGHT_M / s.y;
+            wrap.scale.setScalar(sc);
+            wrap.position.set(-c.x * sc, -b.min.y * sc, -c.z * sc);
+          }
+
+          // Bind all embedded GLB animation clips (Chewing/Idle, Trot/Walk, Run_Gallop)
+          if (asset.animations.length > 0) {
+            const mixer = new THREE.AnimationMixer(cloned);
+            const clips = asset.animations;
+            const idleClip =
+              clips.find((cl) => /chew|idle|stand|breath|graze/i.test(cl.name)) ?? clips[0];
+            const gallopClip =
+              clips.find((cl) => /gallop|run|sprint|canter/i.test(cl.name)) ??
+              clips.find((cl) => cl !== idleClip) ??
+              clips[0];
+            const trotClip =
+              clips.find((cl) => /trot|walk|jog/i.test(cl.name)) ??
+              clips.find((cl) => cl !== idleClip && cl !== gallopClip) ??
+              gallopClip;
+
+            const idleAction = idleClip ? mixer.clipAction(idleClip) : null;
+            const trotAction = trotClip ? mixer.clipAction(trotClip) : null;
+            const gallopAction = gallopClip ? mixer.clipAction(gallopClip) : null;
+
+            if (idleAction) {
+              idleAction.enabled = true;
+              idleAction.setEffectiveWeight(1);
+              idleAction.time = (h.idlePhase % 5) * 1.1;
+              idleAction.play();
+            }
+            if (trotAction && trotAction !== idleAction) {
+              trotAction.enabled = true;
+              trotAction.setEffectiveWeight(0);
+              trotAction.play();
+            }
+            if (gallopAction && gallopAction !== idleAction && gallopAction !== trotAction) {
+              gallopAction.enabled = true;
+              gallopAction.setEffectiveWeight(0);
+              gallopAction.play();
+            }
+
+            h.mixer = mixer;
+            h.idleAction = idleAction;
+            h.trotAction = trotAction;
+            h.gallopAction = gallopAction;
+            h.idleWeight = 1;
+            h.trotWeight = 0;
+            h.gallopWeight = 0;
+          }
+
+          h.tiltGroup.add(wrap);
+          h.glbWrap = wrap;
+          h.spineBone = spineBone;
+          h.procedural.group.visible = false;
+        } catch (err) {
+          console.warn(`[desert-offroad] Failed to mount horse GLB on ${h.spec.id}:`, err);
+        }
+      }
+    });
   }
 
   private showToast(msg: string, duration = 3.0): void {
@@ -595,7 +710,32 @@ export class DesertHorseSystem {
       z: h.z,
       yaw: h.heading,
       speedMs: h.speedMs,
+      gait: h.gait,
     };
+  }
+
+  /** Syncs the dedicated saddleAnchor socket to the live animated spine bone (or procedural saddle) */
+  private syncHorseSaddleSocket(h: DesertHorseEntity): void {
+    h.root.updateMatrixWorld(true);
+    if (h.glbWrap && h.spineBone) {
+      h.spineBone.getWorldPosition(this.tmpSpineWorld);
+      h.tiltGroup.worldToLocal(this.tmpSpineWorld);
+      if (
+        Number.isFinite(this.tmpSpineWorld.x) &&
+        Number.isFinite(this.tmpSpineWorld.y) &&
+        Number.isFinite(this.tmpSpineWorld.z)
+      ) {
+        h.saddleAnchor.position.set(
+          this.tmpSpineWorld.x,
+          this.tmpSpineWorld.y + GLB_SADDLE_BACK_OFFSET_Y,
+          this.tmpSpineWorld.z + 0.04,
+        );
+      }
+    } else {
+      // Procedural horse fallback: mirror animated bodyPivot vertical gallop bob
+      h.saddleAnchor.position.set(0, 1.56 + h.procedural.bodyPivot.position.y, 0.04);
+    }
+    h.saddleAnchor.updateMatrixWorld(true);
   }
 
   /** Returns the world-space saddle transform of any horse (for seating local or remote riders cleanly) */
@@ -606,7 +746,7 @@ export class DesertHorseSystem {
   ): boolean {
     const h = this.horses.find((e) => e.spec.id === horseId);
     if (!h) return false;
-    h.root.updateMatrixWorld(true);
+    this.syncHorseSaddleSocket(h);
     h.saddleAnchor.getWorldPosition(outPos);
     h.tiltGroup.getWorldQuaternion(outQuat);
     return true;
@@ -652,8 +792,26 @@ export class DesertHorseSystem {
       const h = this.mountedHorse;
       const rightX = Math.cos(h.heading);
       const rightZ = -Math.sin(h.heading);
-      const exitX = h.x - rightX * 1.45;
-      const exitZ = h.z - rightZ * 1.45;
+      // Try left dismount side first, then right side if blocked by rock or workshop wall
+      const isSpotBlocked = (sx: number, sz: number): boolean => {
+        if (DESERT_ROCKS.some((r) => Math.hypot(sx - r.x, sz - r.z) < r.radius + 0.85)) return true;
+        return WORKSHOP_WALL_OBSTACLES.some((box) => {
+          const dx = sx - box.cx;
+          const dz = sz - box.cz;
+          const cosY = Math.cos(box.yaw);
+          const sinY = Math.sin(box.yaw);
+          const lx = dx * cosY - dz * sinY;
+          const lz = dx * sinY + dz * cosY;
+          return Math.abs(lx) < box.halfW + 0.65 && Math.abs(lz) < box.halfD + 0.65;
+        });
+      };
+
+      let exitX = h.x - rightX * 1.55;
+      let exitZ = h.z - rightZ * 1.55;
+      if (isSpotBlocked(exitX, exitZ)) {
+        exitX = h.x + rightX * 1.55;
+        exitZ = h.z + rightZ * 1.55;
+      }
       const exitY = sampleDriveableHeight(exitX, exitZ);
       const exitYaw = h.heading;
       h.speedMs = 0;
@@ -696,6 +854,7 @@ export class DesertHorseSystem {
     yaw: number,
     speedMs: number,
     dt: number,
+    remoteGait?: HorseGait,
   ): { saddlePos: THREE.Vector3; saddleQuat: THREE.Quaternion; horseY: number } | null {
     const h = this.horses.find((e) => e.spec.id === horseId);
     if (!h) return null;
@@ -714,6 +873,9 @@ export class DesertHorseSystem {
     const yawDiff = Math.atan2(Math.sin(yaw - h.heading), Math.cos(yaw - h.heading));
     h.heading += yawDiff * alpha;
     h.speedMs += (h.remoteSpeedMs - h.speedMs) * alpha;
+    if (remoteGait) {
+      h.gait = remoteGait;
+    }
 
     this.updateHorseVisualTransform(h, dt);
     this.getHorseSaddleWorldTransform(horseId, this.tmpSaddlePos, this.tmpSaddleQuat);
@@ -880,9 +1042,39 @@ export class DesertHorseSystem {
     }
 
     if (h.mixer) {
-      h.mixer.timeScale = h.gait === 'gallop' ? 1.65 : h.gait === 'trot' ? 1.1 : h.gait === 'walk' ? 0.7 : 0.2;
+      // Smoothly crossfade Chewing (idle), Trot (walk/trot), and Run_Gallop (gallop) based on riding speed
+      const blendAlpha = 1 - Math.exp(-8.5 * Math.max(dt, 0.001));
+      const targetIdle = h.gait === 'idle' ? 1 : 0;
+      const targetTrot = h.gait === 'walk' || h.gait === 'trot' ? 1 : 0;
+      const targetGallop = h.gait === 'gallop' ? 1 : 0;
+
+      h.idleWeight += (targetIdle - h.idleWeight) * blendAlpha;
+      h.trotWeight += (targetTrot - h.trotWeight) * blendAlpha;
+      h.gallopWeight += (targetGallop - h.gallopWeight) * blendAlpha;
+
+      const sum = h.idleWeight + h.trotWeight + h.gallopWeight || 1;
+      const wIdle = h.idleWeight / sum;
+      const wTrot = h.trotWeight / sum;
+      const wGallop = h.gallopWeight / sum;
+
+      if (h.idleAction) {
+        h.idleAction.setEffectiveWeight(wIdle);
+        h.idleAction.timeScale = 1.0;
+      }
+      if (h.trotAction && h.trotAction !== h.idleAction) {
+        h.trotAction.setEffectiveWeight(wTrot);
+        const dirSign = h.speedMs < -0.15 ? -1 : 1;
+        h.trotAction.timeScale = dirSign * clamp(0.55 + (absSpeed / TROT_MAX_MS) * 0.72, 0.52, 1.35);
+      }
+      if (h.gallopAction && h.gallopAction !== h.idleAction && h.gallopAction !== h.trotAction) {
+        h.gallopAction.setEffectiveWeight(wGallop);
+        h.gallopAction.timeScale = clamp(0.95 + (absSpeed / GALLOP_MAX_MS) * 0.45, 0.95, 1.45);
+      }
       h.mixer.update(dt);
     }
+
+    // Keep the dedicated saddle mount socket locked onto the stallion's live animated spine every frame
+    this.syncHorseSaddleSocket(h);
     this.tmpUp.set(0, 1, 0);
   }
 
