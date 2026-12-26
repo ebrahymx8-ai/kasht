@@ -249,7 +249,14 @@ export class MultiplayerModalController {
     for (const p of hud.players) {
       const row = document.createElement('div');
       row.className = 'mp-player-row';
-      const modeAr = p.mode === 'passenger' ? 'راكب' : p.mode === 'foot' ? 'على القدم' : 'قيادة';
+      const modeAr =
+        p.mode === 'horse'
+          ? 'راكب خيل'
+          : p.mode === 'passenger'
+            ? 'راكب'
+            : p.mode === 'foot'
+              ? 'على القدم'
+              : 'قيادة';
       const carAr = getVehicleSpec(p.vehicleId).nameAr;
       row.innerHTML = `
         <div class="mp-player-name">

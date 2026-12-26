@@ -66,7 +66,33 @@
         <strong id="workshop-distance" class="workshop-dist" dir="ltr">0 م</strong>
       </div>
 
-      <!-- Co-op Shared Ride Prompt Banner (Board / Exit teammate's vehicle) -->
+      <!-- Subtle Stable Landmark Compass Pill (Top-Left) -->
+      <div id="stable-marker" class="stable-marker" dir="rtl" aria-label="اتجاه إسطبل الخيول">
+        <span id="stable-arrow" class="stable-arrow" aria-hidden="true">▲</span>
+        <span class="stable-label">إسطبل الخيول</span>
+        <strong id="stable-distance" class="stable-dist" dir="ltr">0 م</strong>
+      </div>
+
+      <!-- Horseback Riding Telemetry & Stamina Pill (visible only while riding a horse) -->
+      <div id="horse-hud" class="horse-hud hidden" dir="rtl" aria-label="بيانات ركوب الخيل">
+        <div class="horse-hud-top">
+          <strong id="horse-hud-name" class="horse-hud-name">صقر</strong>
+          <span id="horse-hud-gait" class="horse-hud-gait">وقوف</span>
+          <span id="horse-hud-speed" class="horse-hud-speed" dir="ltr">0 كم/س</span>
+        </div>
+        <div class="horse-stamina-row">
+          <span class="hud-label">لياقة الخيل</span>
+          <div class="hud-bar-track horse-stamina-track">
+            <div id="horse-stamina-bar" class="hud-bar-fill horse-stamina-fill"></div>
+          </div>
+        </div>
+        <div class="horse-hud-hint">
+          <span><kbd dir="ltr">Shift</kbd> / <kbd dir="ltr">Space</kbd> عدو سريع</span>
+          <span><kbd dir="ltr">V</kbd> نزول</span>
+        </div>
+      </div>
+
+      <!-- Co-op Shared Ride / Horse Mount Prompt Banner -->
       <div id="ride-offer-banner" class="ride-offer-banner hidden" role="status" aria-live="polite" dir="rtl">
         <button id="btn-ride-offer" class="hud-tow-btn ready-tow" type="button">
           <span id="ride-offer-text">اركب مع اللاعب</span>

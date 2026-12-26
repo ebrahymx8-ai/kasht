@@ -7,6 +7,7 @@ import {
   isInsideWorkshopBay,
   sampleDriveableHeight,
   sampleDuneHeight,
+  STABLE_ZONE,
   WORKSHOP_ZONE,
   WORLD_RADIUS,
 } from '../lib/terrain.ts';
@@ -19,6 +20,7 @@ import {
 import { getEffectiveCargoCapacity, getVehicleSpec } from '../lib/vehicles.ts';
 import type { VehicleState } from '../lib/vehiclePhysics.ts';
 import type { OnFootState } from '../scene/playerOnFoot.ts';
+import { getHarmonizedDustColorHex } from '../scene/desertEnvironment.ts';
 
 export interface WildlifeSpec {
   readonly species: HuntingSpecies;
@@ -540,6 +542,9 @@ export class DesertHuntingSystem {
       if (Math.hypot(x - HUNTING_SHOP_ZONE.x, z - HUNTING_SHOP_ZONE.z) < HUNTING_SHOP_ZONE.radius + 8) {
         continue;
       }
+      if (Math.hypot(x - STABLE_ZONE.x, z - STABLE_ZONE.z) < STABLE_ZONE.radius + 6) {
+        continue;
+      }
       return { x, z };
     }
     return { x: 45, z: -48 };
@@ -656,7 +661,7 @@ export class DesertHuntingSystem {
   private spawnHareDustPuff(x: number, y: number, z: number): void {
     if (this.dustPuffs.length >= 28) return;
     const mat = new THREE.MeshBasicMaterial({
-      color: '#d8be92',
+      color: getHarmonizedDustColorHex(),
       transparent: true,
       opacity: 0.46,
       depthWrite: false,

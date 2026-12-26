@@ -98,6 +98,10 @@ export function sampleDuneHeight(x: number, z: number): number {
   const kioskFlatBlend = smoothstep(7.5, 15.0, distFromKiosk);
   rawHeight *= kioskFlatBlend;
 
+  const distFromStable = Math.hypot(x - STABLE_ZONE.x, z - STABLE_ZONE.z);
+  const stableFlatBlend = smoothstep(13.5, 22.0, distFromStable);
+  rawHeight *= stableFlatBlend;
+
   // Gentle bowl rise near the outer world boundary to naturally turn players back in
   const edgeStart = WORLD_RADIUS - 38;
   if (distFromOrigin > edgeStart) {
@@ -211,6 +215,14 @@ export const HUNTING_SHOP_ZONE: WorkshopZone = {
   z: -10,
   yaw: -0.34,
   radius: 10.5,
+};
+
+/** Physical 3D Arabian Desert Stable ("إسطبل الخيول") & shaded horse corral near the starting basin */
+export const STABLE_ZONE: WorkshopZone = {
+  x: 32,
+  z: 18,
+  yaw: -2.42,
+  radius: 15.5,
 };
 
 /** Exact concrete workshop slab & drive-in ramp dimensions shared between 3D mesh and physics */
@@ -352,8 +364,9 @@ function buildDesertRocks(): DesertRock[] {
     const rx = Math.cos(angle) * radius;
     const rz = Math.sin(angle) * radius;
 
-    // Keep spawn area & main showcase climb corridor clear
+    // Keep spawn area, stable corral, & main showcase climb corridor clear
     if (Math.hypot(rx, rz) < 30) continue;
+    if (Math.hypot(rx - STABLE_ZONE.x, rz - STABLE_ZONE.z) < STABLE_ZONE.radius + 7) continue;
     if (Math.abs(rx - 4) < 16 && rz < 14 && rz > -115) continue;
 
     // Avoid overlapping waypoint flags

@@ -1,0 +1,1082 @@
+import * as THREE from 'three';
+import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { loadCachedGltf, type CachedGltfAsset } from '../lib/glbCache.ts';
+import {
+  clamp,
+  DESERT_ROCKS,
+  sampleDriveableHeight,
+  sampleDuneNormal,
+  STABLE_ZONE,
+  WORKSHOP_WALL_OBSTACLES,
+  WORLD_RADIUS,
+  type OrientedBoxObstacle,
+} from '../lib/terrain.ts';
+import type { RockObstacle } from '../lib/vehiclePhysics.ts';
+import { getHarmonizedDustColorHex } from '../scene/desertEnvironment.ts';
+import type { OnFootState } from '../scene/playerOnFoot.ts';
+
+export type HorseGait = 'idle' | 'walk' | 'trot' | 'gallop';
+
+export interface HorseRideInput {
+  /** +1 forward, -1 reverse/back */
+  moveZ: number;
+  /** +1 steer left, -1 steer right */
+  steer: number;
+  /** True when Shift/Space/touch gallop button is held */
+  sprint: boolean;
+}
+
+export interface HorseHudState {
+  mounted: boolean;
+  mountedHorseId: string | null;
+  mountedHorseNameAr: string;
+  speedKmh: number;
+  gait: HorseGait;
+  /** 0..1 horse stamina */
+  stamina: number;
+  nearbyHorseId: string | null;
+  nearbyHorseNameAr: string;
+  nearbyHorseDistM: number;
+  nearbyHorseOccupiedByRemote: boolean;
+  /** Distance & relative heading arrow to the Desert Stable landmark ("إسطبل الخيول") */
+  stableDistanceM: number;
+  stableRelativeAngleRad: number;
+  toastMessage: string | null;
+}
+
+export interface MountedHorseSyncState {
+  horseId: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  speedMs: number;
+}
+
+interface HorseCoatSpec {
+  readonly id: string;
+  readonly nameAr: string;
+  readonly coatHex: string;
+  readonly maneHex: string;
+  readonly muzzleHex: string;
+  readonly blanketHex: string;
+  readonly hasWhiteBlaze: boolean;
+  /** Initial spawn offset in STABLE_ZONE local space */
+  readonly localX: number;
+  readonly localZ: number;
+  readonly localYaw: number;
+}
+
+const ARABIAN_HORSE_SPECS: readonly HorseCoatSpec[] = [
+  {
+    id: 'saqr',
+    nameAr: 'صقر',
+    coatHex: '#6b3b20',
+    maneHex: '#1b1410',
+    muzzleHex: '#4f2c18',
+    blanketHex: '#9c2d1f',
+    hasWhiteBlaze: true,
+    localX: -3.8,
+    localZ: 1.6,
+    localYaw: 0.35,
+  },
+  {
+    id: 'shihab',
+    nameAr: 'شهاب',
+    coatHex: '#ebe4da',
+    maneHex: '#cfc6b8',
+    muzzleHex: '#b8ada0',
+    blanketHex: '#1d4d6b',
+    hasWhiteBlaze: false,
+    localX: 0.2,
+    localZ: 3.4,
+    localYaw: -0.25,
+  },
+  {
+    id: 'adham',
+    nameAr: 'أدهم',
+    coatHex: '#201e1d',
+    maneHex: '#121111',
+    muzzleHex: '#191716',
+    blanketHex: '#8c1d18',
+    hasWhiteBlaze: true,
+    localX: 3.9,
+    localZ: 2.0,
+    localYaw: -0.65,
+  },
+  {
+    id: 'obayan',
+    nameAr: 'عبيان',
+    coatHex: '#bc8844',
+    maneHex: '#e8dcc4',
+    muzzleHex: '#966b34',
+    blanketHex: '#165a37',
+    hasWhiteBlaze: true,
+    localX: -0.8,
+    localZ: 9.8,
+    localYaw: 0.9,
+  },
+];
+
+interface ArticulatedHorseLeg {
+  upperPivot: THREE.Group;
+  lowerPivot: THREE.Group;
+  isFront: boolean;
+  isLeft: boolean;
+}
+
+interface ProceduralHorseVisual {
+  group: THREE.Group;
+  bodyPivot: THREE.Group;
+  neckPivot: THREE.Group;
+  tailPivot: THREE.Group;
+  legs: ArticulatedHorseLeg[];
+  saddleAnchor: THREE.Object3D;
+}
+
+interface DesertHorseEntity {
+  spec: HorseCoatSpec;
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+  pitch: number;
+  roll: number;
+  speedMs: number;
+  stamina: number;
+  exhausted: boolean;
+  gait: HorseGait;
+  animPhase: number;
+  idlePhase: number;
+  homeX: number;
+  homeZ: number;
+  wanderTargetX: number;
+  wanderTargetZ: number;
+  wanderTimer: number;
+  /** Set when a remote online player currently rides this horse */
+  remoteRiderId: string | null;
+  remoteTargetPos: THREE.Vector3;
+  remoteTargetYaw: number;
+  remoteSpeedMs: number;
+  root: THREE.Group;
+  tiltGroup: THREE.Group;
+  procedural: ProceduralHorseVisual;
+  glbWrap: THREE.Group | null;
+  mixer: THREE.AnimationMixer | null;
+  saddleAnchor: THREE.Object3D;
+}
+
+interface HoofDustPuff {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  vx: number;
+  vy: number;
+  vz: number;
+  age: number;
+  maxAge: number;
+}
+
+const MOUNT_RANGE_M = 4.2;
+const HORSE_RADIUS = 0.85;
+const WALK_MAX_MS = 3.2;
+const TROT_MAX_MS = 7.4;
+const GALLOP_MAX_MS = 13.0; // ~46.8 km/h exhilarating desert gallop!
+const OPTIONAL_HORSE_GLB_URL = '/models/horse.glb';
+
+/**
+ * Builds a high-craft articulated 3D Arabian desert horse facing -Z forward with grounded
+ * hooves at y = 0, arched neck/head pivot, flowing mane & tail, embroidered Najdi saddle,
+ * and 4 dual-joint legs ready for idle, walk, trot, and gallop animation.
+ */
+function buildArticulatedArabianHorse(spec: HorseCoatSpec): ProceduralHorseVisual {
+  const group = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  group.add(bodyPivot);
+
+  const coatMat = new THREE.MeshStandardMaterial({
+    color: spec.coatHex,
+    roughness: 0.72,
+    metalness: 0.04,
+  });
+  const maneMat = new THREE.MeshStandardMaterial({
+    color: spec.maneHex,
+    roughness: 0.86,
+    metalness: 0.02,
+  });
+  const muzzleMat = new THREE.MeshStandardMaterial({
+    color: spec.muzzleHex,
+    roughness: 0.78,
+    metalness: 0.04,
+  });
+  const hoofMat = new THREE.MeshStandardMaterial({
+    color: '#1b1816',
+    roughness: 0.55,
+    metalness: 0.12,
+  });
+  const leatherMat = new THREE.MeshStandardMaterial({
+    color: '#4a2815',
+    roughness: 0.62,
+    metalness: 0.08,
+  });
+  const blanketMat = new THREE.MeshStandardMaterial({
+    color: spec.blanketHex,
+    roughness: 0.88,
+    metalness: 0.02,
+  });
+  const brassMat = new THREE.MeshStandardMaterial({
+    color: '#c89b44',
+    roughness: 0.36,
+    metalness: 0.7,
+  });
+  const whiteMat = new THREE.MeshStandardMaterial({
+    color: '#f5f0e6',
+    roughness: 0.8,
+  });
+
+  // 1. Muscular barrel torso + broad chest + rounded hindquarters (nose faces -Z)
+  const barrel = new THREE.Mesh(new THREE.CapsuleGeometry(0.32, 0.94, 7, 14), coatMat);
+  barrel.rotation.x = Math.PI / 2;
+  barrel.scale.set(0.88, 1.0, 1.06);
+  barrel.position.set(0, 1.18, 0.02);
+  barrel.castShadow = true;
+  barrel.receiveShadow = true;
+  bodyPivot.add(barrel);
+
+  const chest = new THREE.Mesh(new THREE.SphereGeometry(0.32, 12, 10), coatMat);
+  chest.scale.set(0.88, 1.06, 1.05);
+  chest.position.set(0, 1.2, -0.52);
+  chest.castShadow = true;
+  bodyPivot.add(chest);
+
+  const croup = new THREE.Mesh(new THREE.SphereGeometry(0.33, 12, 10), coatMat);
+  croup.scale.set(0.92, 1.02, 1.12);
+  croup.position.set(0, 1.21, 0.56);
+  croup.castShadow = true;
+  bodyPivot.add(croup);
+
+  // 2. Traditional Najdi saddle blanket, leather saddle, pommel, cantle & stirrups
+  const blanket = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.12, 0.72), blanketMat);
+  blanket.position.set(0, 1.44, 0.04);
+  blanket.castShadow = true;
+  bodyPivot.add(blanket);
+
+  const saddleSeat = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.1, 0.52), leatherMat);
+  saddleSeat.position.set(0, 1.5, 0.04);
+  saddleSeat.castShadow = true;
+  bodyPivot.add(saddleSeat);
+
+  const pommel = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, 0.14, 8), leatherMat);
+  pommel.position.set(0, 1.59, -0.18);
+  const cantle = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.15, 0.09), leatherMat);
+  cantle.position.set(0, 1.58, 0.28);
+  cantle.rotation.x = -0.25;
+  bodyPivot.add(pommel, cantle);
+
+  const strapGeo = new THREE.BoxGeometry(0.03, 0.54, 0.045);
+  const stirrupGeo = new THREE.TorusGeometry(0.065, 0.014, 6, 12);
+  for (const sx of [-0.31, 0.31]) {
+    const strap = new THREE.Mesh(strapGeo, leatherMat);
+    strap.position.set(sx, 1.2, 0.02);
+    const stirrup = new THREE.Mesh(stirrupGeo, brassMat);
+    stirrup.position.set(sx, 0.92, 0.02);
+    stirrup.rotation.y = Math.PI / 2;
+    bodyPivot.add(strap, stirrup);
+  }
+
+  // Exact saddle cushion anchor for seated rider placement
+  const saddleAnchor = new THREE.Object3D();
+  saddleAnchor.position.set(0, 1.56, 0.04);
+  bodyPivot.add(saddleAnchor);
+
+  // 3. Arched Arabian neck, head, tapered muzzle, ears, mane & bridle
+  const neckPivot = new THREE.Group();
+  neckPivot.position.set(0, 1.32, -0.64);
+  bodyPivot.add(neckPivot);
+
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.24, 0.78, 10), coatMat);
+  neck.position.set(0, 0.28, -0.2);
+  neck.rotation.x = 0.62;
+  neck.castShadow = true;
+  neckPivot.add(neck);
+
+  // Flowing mane crest along top of neck
+  const mane = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.72, 0.18), maneMat);
+  mane.position.set(0, 0.34, -0.12);
+  mane.rotation.x = 0.62;
+  neckPivot.add(mane);
+
+  // Head & sculpted Arabian dish muzzle
+  const skull = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.26, 0.38), coatMat);
+  skull.position.set(0, 0.62, -0.45);
+  skull.rotation.x = 0.42;
+  skull.castShadow = true;
+  neckPivot.add(skull);
+
+  const muzzle = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.17, 0.3), muzzleMat);
+  muzzle.position.set(0, 0.51, -0.68);
+  muzzle.rotation.x = 0.55;
+  muzzle.castShadow = true;
+  neckPivot.add(muzzle);
+
+  if (spec.hasWhiteBlaze) {
+    const blaze = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.03, 0.34), whiteMat);
+    blaze.position.set(0, 0.64, -0.58);
+    blaze.rotation.x = 0.48;
+    neckPivot.add(blaze);
+  }
+
+  // Alert Arabian ears + bridle cheekpieces
+  const earGeo = new THREE.ConeGeometry(0.04, 0.16, 6);
+  for (const ex of [-0.08, 0.08]) {
+    const ear = new THREE.Mesh(earGeo, coatMat);
+    ear.position.set(ex, 0.78, -0.36);
+    ear.rotation.x = -0.15;
+    ear.rotation.z = -ex * 1.4;
+    neckPivot.add(ear);
+  }
+
+  const bridle = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.015, 6, 12), leatherMat);
+  bridle.position.set(0, 0.52, -0.66);
+  bridle.rotation.x = 0.52;
+  neckPivot.add(bridle);
+
+  // 4. Flowing Animated Tail
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(0, 1.32, 0.86);
+  bodyPivot.add(tailPivot);
+
+  const tailUpper = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.08, 0.52, 7), maneMat);
+  tailUpper.position.set(0, -0.22, 0.14);
+  tailUpper.rotation.x = -0.52;
+  tailUpper.castShadow = true;
+  const tailLower = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.55, 7), maneMat);
+  tailLower.position.set(0, -0.62, 0.25);
+  tailLower.rotation.x = Math.PI;
+  tailLower.castShadow = true;
+  tailPivot.add(tailUpper, tailLower);
+
+  // 5. Four Articulated Dual-Joint Legs (ground contact at y = 0)
+  const legs: ArticulatedHorseLeg[] = [];
+  const legPlacements: Array<{ x: number; z: number; isFront: boolean; isLeft: boolean }> = [
+    { x: -0.19, z: -0.56, isFront: true, isLeft: true },
+    { x: 0.19, z: -0.56, isFront: true, isLeft: false },
+    { x: -0.2, z: 0.58, isFront: false, isLeft: true },
+    { x: 0.2, z: 0.58, isFront: false, isLeft: false },
+  ];
+
+  const upperFrontGeo = new THREE.CylinderGeometry(0.085, 0.062, 0.52, 8);
+  const upperRearGeo = new THREE.CylinderGeometry(0.11, 0.068, 0.54, 8);
+  const lowerGeo = new THREE.CylinderGeometry(0.052, 0.042, 0.48, 8);
+  const hoofGeo = new THREE.CylinderGeometry(0.054, 0.064, 0.09, 8);
+
+  for (const lp of legPlacements) {
+    const upperPivot = new THREE.Group();
+    upperPivot.position.set(lp.x, 1.02, lp.z);
+    bodyPivot.add(upperPivot);
+
+    const upperMesh = new THREE.Mesh(lp.isFront ? upperFrontGeo : upperRearGeo, coatMat);
+    upperMesh.position.y = -0.25;
+    upperMesh.castShadow = true;
+    upperPivot.add(upperMesh);
+
+    const lowerPivot = new THREE.Group();
+    lowerPivot.position.set(0, -0.5, 0);
+    upperPivot.add(lowerPivot);
+
+    const lowerMesh = new THREE.Mesh(lowerGeo, coatMat);
+    lowerMesh.position.y = -0.24;
+    lowerMesh.castShadow = true;
+    lowerPivot.add(lowerMesh);
+
+    const hoof = new THREE.Mesh(hoofGeo, hoofMat);
+    hoof.position.y = -0.475;
+    hoof.castShadow = true;
+    lowerPivot.add(hoof);
+
+    legs.push({
+      upperPivot,
+      lowerPivot,
+      isFront: lp.isFront,
+      isLeft: lp.isLeft,
+    });
+  }
+
+  return { group, bodyPivot, neckPivot, tailPivot, legs, saddleAnchor };
+}
+
+/**
+ * Manages the interactive Arabian Desert Stable horses:
+ * - Spawns 4 distinct horses in/around the stable corral (with optional `/models/horse.glb` support & clean procedural fallback)
+ * - Full walk/trot/gallop riding physics, stamina bar, terrain-following pitch/roll, dust puffs & solid collisions
+ * - Clean local mounting/dismounting & online Firestore multiplayer remote-rider sync
+ */
+export class DesertHorseSystem {
+  private readonly scene: THREE.Scene;
+  private readonly horses: DesertHorseEntity[] = [];
+  private readonly dustPuffs: HoofDustPuff[] = [];
+  private readonly dustGeo: THREE.SphereGeometry;
+
+  private mountedHorse: DesertHorseEntity | null = null;
+  private nearbyHorse: DesertHorseEntity | null = null;
+  private nearbyHorseDist = Infinity;
+
+  private toastMessage: string | null = null;
+  private toastTimer = 0;
+  private isDisposed = false;
+
+  private readonly tmpSaddlePos = new THREE.Vector3();
+  private readonly tmpSaddleQuat = new THREE.Quaternion();
+  private readonly tmpUp = new THREE.Vector3(0, 1, 0);
+  private readonly tmpNormal = new THREE.Vector3();
+  private readonly tmpFwd = new THREE.Vector3();
+  private readonly tmpRight = new THREE.Vector3();
+
+  constructor(scene: THREE.Scene) {
+    this.scene = scene;
+    this.dustGeo = new THREE.SphereGeometry(0.16, 6, 6);
+    this.spawnStableHorses();
+    this.tryLoadOptionalHorseGlb();
+  }
+
+  private spawnStableHorses(): void {
+    const cosY = Math.cos(STABLE_ZONE.yaw);
+    const sinY = Math.sin(STABLE_ZONE.yaw);
+
+    for (const spec of ARABIAN_HORSE_SPECS) {
+      // Transform STABLE_ZONE local corral offset to world XZ
+      const wx = STABLE_ZONE.x + spec.localX * cosY + spec.localZ * sinY;
+      const wz = STABLE_ZONE.z - spec.localX * sinY + spec.localZ * cosY;
+      const wy = sampleDriveableHeight(wx, wz);
+      const heading = STABLE_ZONE.yaw + spec.localYaw;
+
+      const root = new THREE.Group();
+      root.name = `arabian_horse_${spec.id}`;
+      root.position.set(wx, wy, wz);
+      root.rotation.order = 'YXZ';
+      root.rotation.y = heading;
+
+      const tiltGroup = new THREE.Group();
+      tiltGroup.rotation.order = 'YXZ';
+      root.add(tiltGroup);
+
+      const procedural = buildArticulatedArabianHorse(spec);
+      tiltGroup.add(procedural.group);
+      this.scene.add(root);
+
+      this.horses.push({
+        spec,
+        x: wx,
+        y: wy,
+        z: wz,
+        heading,
+        pitch: 0,
+        roll: 0,
+        speedMs: 0,
+        stamina: 1,
+        exhausted: false,
+        gait: 'idle',
+        animPhase: Math.random() * Math.PI * 2,
+        idlePhase: Math.random() * Math.PI * 2,
+        homeX: wx,
+        homeZ: wz,
+        wanderTargetX: wx,
+        wanderTargetZ: wz,
+        wanderTimer: 2 + Math.random() * 4,
+        remoteRiderId: null,
+        remoteTargetPos: new THREE.Vector3(wx, wy, wz),
+        remoteTargetYaw: heading,
+        remoteSpeedMs: 0,
+        root,
+        tiltGroup,
+        procedural,
+        glbWrap: null,
+        mixer: null,
+        saddleAnchor: procedural.saddleAnchor,
+      });
+    }
+  }
+
+  /**
+   * Silently checks if an optional custom `/models/horse.glb` exists in `public/models/`.
+   * If present, loads and normalizes it with caching; if absent, keeps procedural Arabian horses silently.
+   */
+  private tryLoadOptionalHorseGlb(): void {
+    if (typeof fetch !== 'function') return;
+    void fetch(OPTIONAL_HORSE_GLB_URL, { method: 'HEAD' })
+      .then((res) => {
+        const ct = res.headers.get('content-type') ?? '';
+        if (!res.ok || ct.includes('text/html') || this.isDisposed) return null;
+        return loadCachedGltf(OPTIONAL_HORSE_GLB_URL);
+      })
+      .then((asset: CachedGltfAsset | null) => {
+        if (!asset || this.isDisposed) return;
+        for (const h of this.horses) {
+          try {
+            const cloned = cloneSkinned(asset.scene) as THREE.Group;
+            cloned.rotation.y = Math.PI;
+            cloned.traverse((n) => {
+              n.visible = true;
+              if (n instanceof THREE.Mesh) {
+                n.castShadow = true;
+                n.receiveShadow = true;
+                n.frustumCulled = false;
+              }
+            });
+            const wrap = new THREE.Group();
+            wrap.add(cloned);
+            wrap.updateMatrixWorld(true);
+            const b = new THREE.Box3().setFromObject(wrap);
+            const s = b.getSize(new THREE.Vector3());
+            const c = b.getCenter(new THREE.Vector3());
+            if (s.y > 0.05) {
+              const sc = 1.85 / s.y;
+              wrap.scale.setScalar(sc);
+              wrap.position.set(-c.x * sc, -b.min.y * sc, -c.z * sc);
+            }
+            if (asset.animations.length > 0) {
+              const mixer = new THREE.AnimationMixer(cloned);
+              const action = mixer.clipAction(asset.animations[0]);
+              action.play();
+              h.mixer = mixer;
+            }
+            h.tiltGroup.add(wrap);
+            h.glbWrap = wrap;
+            h.procedural.group.visible = false;
+          } catch {
+            // Keep procedural Arabian horse cleanly
+          }
+        }
+      })
+      .catch(() => {
+        // Optional GLB absent; procedural horses remain active
+      });
+  }
+
+  private showToast(msg: string, duration = 3.0): void {
+    this.toastMessage = msg;
+    this.toastTimer = duration;
+  }
+
+  public isMounted(): boolean {
+    return this.mountedHorse !== null;
+  }
+
+  public getMountedHorseId(): string | null {
+    return this.mountedHorse?.spec.id ?? null;
+  }
+
+  public getMountedHorseState(): {
+    x: number;
+    y: number;
+    z: number;
+    heading: number;
+    speedMs: number;
+    gait: HorseGait;
+  } | null {
+    const h = this.mountedHorse;
+    if (!h) return null;
+    return {
+      x: h.x,
+      y: h.y,
+      z: h.z,
+      heading: h.heading,
+      speedMs: h.speedMs,
+      gait: h.gait,
+    };
+  }
+
+  public getMountedSyncSnapshot(): MountedHorseSyncState | null {
+    const h = this.mountedHorse;
+    if (!h) return null;
+    return {
+      horseId: h.spec.id,
+      x: h.x,
+      y: h.y,
+      z: h.z,
+      yaw: h.heading,
+      speedMs: h.speedMs,
+    };
+  }
+
+  /** Returns the world-space saddle transform of any horse (for seating local or remote riders cleanly) */
+  public getHorseSaddleWorldTransform(
+    horseId: string,
+    outPos: THREE.Vector3,
+    outQuat: THREE.Quaternion,
+  ): boolean {
+    const h = this.horses.find((e) => e.spec.id === horseId);
+    if (!h) return false;
+    h.root.updateMatrixWorld(true);
+    h.saddleAnchor.getWorldPosition(outPos);
+    h.tiltGroup.getWorldQuaternion(outQuat);
+    return true;
+  }
+
+  /** Returns world-space saddle transform for the currently locally mounted horse */
+  public getMountedSaddlePose(): {
+    pos: THREE.Vector3;
+    quat: THREE.Quaternion;
+    heading: number;
+  } | null {
+    if (!this.mountedHorse) return null;
+    this.getHorseSaddleWorldTransform(
+      this.mountedHorse.spec.id,
+      this.tmpSaddlePos,
+      this.tmpSaddleQuat,
+    );
+    return {
+      pos: this.tmpSaddlePos,
+      quat: this.tmpSaddleQuat,
+      heading: this.mountedHorse.heading,
+    };
+  }
+
+  public getNearbyHorseInfo(): { id: string; nameAr: string; distM: number; occupied: boolean } | null {
+    if (!this.nearbyHorse) return null;
+    return {
+      id: this.nearbyHorse.spec.id,
+      nameAr: this.nearbyHorse.spec.nameAr,
+      distM: this.nearbyHorseDist,
+      occupied: this.nearbyHorse.remoteRiderId !== null,
+    };
+  }
+
+  /** Attempts to mount the nearest available horse while on foot, or dismount safely beside the horse */
+  public toggleMount(
+    onFoot: OnFootState,
+  ): {
+    action: 'mounted' | 'dismounted' | 'none';
+    exitPos?: { x: number; y: number; z: number; yaw: number };
+  } {
+    if (this.mountedHorse) {
+      const h = this.mountedHorse;
+      const rightX = Math.cos(h.heading);
+      const rightZ = -Math.sin(h.heading);
+      const exitX = h.x - rightX * 1.45;
+      const exitZ = h.z - rightZ * 1.45;
+      const exitY = sampleDriveableHeight(exitX, exitZ);
+      const exitYaw = h.heading;
+      h.speedMs = 0;
+      h.gait = 'idle';
+      this.mountedHorse = null;
+      this.showToast(`نزلت عن ${h.spec.nameAr}`, 2.2);
+      return {
+        action: 'dismounted',
+        exitPos: { x: exitX, y: exitY, z: exitZ, yaw: exitYaw },
+      };
+    }
+
+    if (!onFoot.active || !this.nearbyHorse) {
+      return { action: 'none' };
+    }
+    if (this.nearbyHorse.remoteRiderId) {
+      this.showToast(`${this.nearbyHorse.spec.nameAr} يركبه لاعب آخر حالياً`, 2.6);
+      return { action: 'none' };
+    }
+
+    this.mountedHorse = this.nearbyHorse;
+    this.mountedHorse.speedMs = 0;
+    this.showToast(`ركبت ${this.mountedHorse.spec.nameAr} — Shift/Space للعدو السريع · V للنزول`, 3.4);
+    return { action: 'mounted' };
+  }
+
+  public forceDismount(): void {
+    if (this.mountedHorse) {
+      this.mountedHorse.speedMs = 0;
+      this.mountedHorse.gait = 'idle';
+      this.mountedHorse = null;
+    }
+  }
+
+  /** Syncs a shared world horse smoothly to an online remote rider's Firestore state */
+  public applyRemoteHorseRider(
+    horseId: string,
+    riderId: string,
+    pos: [number, number, number],
+    yaw: number,
+    speedMs: number,
+    dt: number,
+  ): { saddlePos: THREE.Vector3; saddleQuat: THREE.Quaternion; horseY: number } | null {
+    const h = this.horses.find((e) => e.spec.id === horseId);
+    if (!h) return null;
+    // Never overwrite if local player is actively riding this same horse
+    if (this.mountedHorse === h) return null;
+
+    h.remoteRiderId = riderId;
+    h.remoteTargetPos.set(pos[0], pos[1], pos[2]);
+    h.remoteTargetYaw = yaw;
+    h.remoteSpeedMs = Math.max(0, speedMs);
+
+    const alpha = 1 - Math.exp(-12 * Math.max(dt, 0.001));
+    h.x += (h.remoteTargetPos.x - h.x) * alpha;
+    h.z += (h.remoteTargetPos.z - h.z) * alpha;
+    h.y = sampleDriveableHeight(h.x, h.z);
+    const yawDiff = Math.atan2(Math.sin(yaw - h.heading), Math.cos(yaw - h.heading));
+    h.heading += yawDiff * alpha;
+    h.speedMs += (h.remoteSpeedMs - h.speedMs) * alpha;
+
+    this.updateHorseVisualTransform(h, dt);
+    this.getHorseSaddleWorldTransform(horseId, this.tmpSaddlePos, this.tmpSaddleQuat);
+    return {
+      saddlePos: this.tmpSaddlePos,
+      saddleQuat: this.tmpSaddleQuat,
+      horseY: h.y,
+    };
+  }
+
+  /** Releases remote rider locks for any horse no longer ridden by an online peer */
+  public syncActiveRemoteHorseIds(activeRemoteHorseIds: Set<string>): void {
+    for (const h of this.horses) {
+      if (h.remoteRiderId && !activeRemoteHorseIds.has(h.spec.id)) {
+        h.remoteRiderId = null;
+        h.remoteSpeedMs = 0;
+      }
+    }
+  }
+
+  /** Circle obstacles for horses so vehicles & walking players don't clip through them */
+  public getHorseObstacles(excludeMounted = true): RockObstacle[] {
+    const out: RockObstacle[] = [];
+    for (const h of this.horses) {
+      if (excludeMounted && h === this.mountedHorse) continue;
+      out.push({ x: h.x, z: h.z, radius: HORSE_RADIUS });
+    }
+    return out;
+  }
+
+  private spawnHoofDust(x: number, y: number, z: number, intensity: number): void {
+    if (this.dustPuffs.length >= 34) return;
+    const mat = new THREE.MeshBasicMaterial({
+      color: getHarmonizedDustColorHex(),
+      transparent: true,
+      opacity: 0.36 * intensity,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(this.dustGeo, mat);
+    mesh.position.set(x + (Math.random() - 0.5) * 0.45, y + 0.12, z + (Math.random() - 0.5) * 0.45);
+    this.scene.add(mesh);
+    this.dustPuffs.push({
+      mesh,
+      mat,
+      vx: (Math.random() - 0.5) * 0.9,
+      vy: 0.55 + Math.random() * 0.55 * intensity,
+      vz: (Math.random() - 0.5) * 0.9,
+      age: 0,
+      maxAge: 0.55 + Math.random() * 0.25,
+    });
+  }
+
+  private resolveOrientedBox(h: DesertHorseEntity, box: OrientedBoxObstacle): void {
+    const cosY = Math.cos(box.yaw);
+    const sinY = Math.sin(box.yaw);
+    const dx = h.x - box.cx;
+    const dz = h.z - box.cz;
+    const localX = dx * cosY - dz * sinY;
+    const localZ = dx * sinY + dz * cosY;
+
+    const clampedX = clamp(localX, -box.halfW, box.halfW);
+    const clampedZ = clamp(localZ, -box.halfD, box.halfD);
+    const diffX = localX - clampedX;
+    const diffZ = localZ - clampedZ;
+    const distSq = diffX * diffX + diffZ * diffZ;
+    if (distSq >= HORSE_RADIUS * HORSE_RADIUS) return;
+
+    let pushX = 0;
+    let pushZ = 0;
+    if (distSq > 1e-6) {
+      const dist = Math.sqrt(distSq);
+      const pen = HORSE_RADIUS - dist;
+      pushX = (diffX / dist) * pen;
+      pushZ = (diffZ / dist) * pen;
+    } else {
+      const penX = box.halfW - Math.abs(localX) + HORSE_RADIUS;
+      const penZ = box.halfD - Math.abs(localZ) + HORSE_RADIUS;
+      if (penX < penZ) pushX = localX >= 0 ? penX : -penX;
+      else pushZ = localZ >= 0 ? penZ : -penZ;
+    }
+    h.x += pushX * cosY + pushZ * sinY;
+    h.z += -pushX * sinY + pushZ * cosY;
+  }
+
+  private updateHorseVisualTransform(h: DesertHorseEntity, dt: number): void {
+    // Terrain-following pitch & roll alignment from surface normal
+    const n = sampleDuneNormal(h.x, h.z);
+    this.tmpNormal.set(n.x, n.y, n.z).normalize();
+    const sinH = Math.sin(h.heading);
+    const cosH = Math.cos(h.heading);
+    this.tmpFwd.set(-sinH, 0, -cosH);
+    this.tmpRight.set(cosH, 0, -sinH);
+
+    const targetPitch = clamp(Math.asin(clamp(this.tmpNormal.dot(this.tmpFwd), -0.5, 0.5)), -0.36, 0.36);
+    const targetRoll = clamp(-Math.asin(clamp(this.tmpNormal.dot(this.tmpRight), -0.5, 0.5)), -0.28, 0.28);
+    const tiltAlpha = 1 - Math.exp(-9.0 * dt);
+    h.pitch += (targetPitch - h.pitch) * tiltAlpha;
+    h.roll += (targetRoll - h.roll) * tiltAlpha;
+
+    h.root.position.set(h.x, h.y, h.z);
+    h.root.rotation.set(0, h.heading, 0);
+    h.tiltGroup.rotation.set(h.pitch, 0, h.roll);
+
+    // Determine gait from speed
+    const absSpeed = Math.abs(h.speedMs);
+    if (absSpeed < 0.25) h.gait = 'idle';
+    else if (absSpeed < 4.2) h.gait = 'walk';
+    else if (absSpeed < 8.6) h.gait = 'trot';
+    else h.gait = 'gallop';
+
+    h.idlePhase += dt;
+    const p = h.procedural;
+
+    if (h.gait === 'idle') {
+      // Gentle breathing, alert head nod/look & soft tail swish
+      p.bodyPivot.position.y = Math.sin(h.idlePhase * 1.9) * 0.012;
+      p.bodyPivot.rotation.x = 0;
+      p.neckPivot.rotation.x = Math.sin(h.idlePhase * 1.15 + 0.4) * 0.09;
+      p.neckPivot.rotation.y = Math.sin(h.idlePhase * 0.65) * 0.14;
+      p.tailPivot.rotation.z = Math.sin(h.idlePhase * 2.4) * 0.16;
+      p.tailPivot.rotation.x = 0.06;
+      for (const leg of p.legs) {
+        leg.upperPivot.rotation.x *= Math.exp(-10 * dt);
+        leg.lowerPivot.rotation.x *= Math.exp(-10 * dt);
+      }
+    } else {
+      const freq = h.gait === 'gallop' ? 14.5 : h.gait === 'trot' ? 10.2 : 6.4;
+      const amp = h.gait === 'gallop' ? 0.72 : h.gait === 'trot' ? 0.48 : 0.3;
+      h.animPhase += dt * freq * Math.sign(h.speedMs || 1);
+
+      const bounceAmp = h.gait === 'gallop' ? 0.11 : h.gait === 'trot' ? 0.055 : 0.025;
+      p.bodyPivot.position.y = Math.abs(Math.sin(h.animPhase)) * bounceAmp;
+      p.bodyPivot.rotation.x = h.gait === 'gallop' ? Math.cos(h.animPhase) * 0.085 : 0;
+
+      // Dynamic head-bob & streaming tail
+      p.neckPivot.rotation.x =
+        (h.gait === 'gallop' ? 0.14 : 0.04) + Math.sin(h.animPhase) * (h.gait === 'gallop' ? 0.14 : 0.06);
+      p.neckPivot.rotation.y *= Math.exp(-6 * dt);
+      p.tailPivot.rotation.x = h.gait === 'gallop' ? 0.55 : 0.25;
+      p.tailPivot.rotation.z = Math.sin(h.animPhase * 0.5) * 0.14;
+
+      for (const leg of p.legs) {
+        let phaseOffset = 0;
+        if (h.gait === 'gallop') {
+          // Asymmetric 3-beat bounding gallop (front pair slightly staggered, rear pair opposite)
+          phaseOffset = leg.isFront ? (leg.isLeft ? 0 : 0.55) : leg.isLeft ? Math.PI : Math.PI + 0.55;
+        } else {
+          // Diagonal trot / 4-beat walk
+          phaseOffset = leg.isFront === leg.isLeft ? 0 : Math.PI;
+        }
+        const s = Math.sin(h.animPhase + phaseOffset);
+        const c = Math.cos(h.animPhase + phaseOffset);
+        leg.upperPivot.rotation.x = s * amp;
+        const kneeBend = Math.max(0, c) * (h.gait === 'gallop' ? 0.85 : 0.52);
+        leg.lowerPivot.rotation.x = leg.isFront ? -kneeBend : kneeBend * 0.75;
+      }
+
+      // Hoof dust puffs at trot & gallop
+      if ((h.gait === 'trot' || h.gait === 'gallop') && Math.random() < dt * (h.gait === 'gallop' ? 16 : 6)) {
+        const backX = h.x + sinH * 0.6;
+        const backZ = h.z + cosH * 0.6;
+        this.spawnHoofDust(backX, h.y, backZ, h.gait === 'gallop' ? 1.0 : 0.55);
+      }
+    }
+
+    if (h.mixer) {
+      h.mixer.timeScale = h.gait === 'gallop' ? 1.65 : h.gait === 'trot' ? 1.1 : h.gait === 'walk' ? 0.7 : 0.2;
+      h.mixer.update(dt);
+    }
+    this.tmpUp.set(0, 1, 0);
+  }
+
+  public update(
+    dt: number,
+    rideInput: HorseRideInput,
+    onFoot: OnFootState,
+    focusX: number,
+    focusZ: number,
+    refHeading: number,
+    vehiclePos: { x: number; z: number },
+  ): HorseHudState {
+    const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 0;
+    this.toastTimer = Math.max(0, this.toastTimer - safeDt);
+    if (this.toastTimer <= 0) this.toastMessage = null;
+
+    let bestNearby: DesertHorseEntity | null = null;
+    let bestDist = MOUNT_RANGE_M;
+
+    for (const h of this.horses) {
+      if (h === this.mountedHorse) {
+        // Active locally ridden horse physics
+        const wantsSprint = rideInput.sprint && rideInput.moveZ > 0.15;
+        if (h.exhausted && h.stamina >= 0.24) {
+          h.exhausted = false;
+        }
+        const canGallop = wantsSprint && !h.exhausted && h.stamina > 0.02;
+
+        if (canGallop) {
+          h.stamina = Math.max(0, h.stamina - 0.15 * safeDt);
+          if (h.stamina <= 0.01) h.exhausted = true;
+        } else {
+          const regen = Math.abs(h.speedMs) > 4 ? 0.11 : 0.24;
+          h.stamina = Math.min(1, h.stamina + regen * safeDt);
+        }
+
+        // Gentle terrain uphill drag (Arabian horses climb dunes confidently without bogging!)
+        const targetSpeed =
+          rideInput.moveZ > 0.05
+            ? canGallop
+              ? GALLOP_MAX_MS
+              : TROT_MAX_MS
+            : rideInput.moveZ < -0.05
+              ? -WALK_MAX_MS * 0.7
+              : 0;
+
+        const accelRate = targetSpeed !== 0 ? (canGallop ? 4.8 : 6.2) : 7.5;
+        h.speedMs += (targetSpeed - h.speedMs) * Math.min(1, accelRate * safeDt);
+        if (Math.abs(h.speedMs) < 0.05 && targetSpeed === 0) h.speedMs = 0;
+
+        // Smooth responsive steering (tighter at walk/trot, wide graceful arcs at full gallop)
+        const turnRate = h.gait === 'gallop' ? 1.65 : 2.35;
+        const steerDir = h.speedMs < -0.2 ? -rideInput.steer : rideInput.steer;
+        h.heading += steerDir * turnRate * safeDt;
+
+        const fwdX = -Math.sin(h.heading);
+        const fwdZ = -Math.cos(h.heading);
+        h.x += fwdX * h.speedMs * safeDt;
+        h.z += fwdZ * h.speedMs * safeDt;
+
+        // Solid collisions: rocks, parked player vehicle, workshop walls & desert bounds
+        for (const r of DESERT_ROCKS) {
+          const dx = h.x - r.x;
+          const dz = h.z - r.z;
+          const d = Math.hypot(dx, dz);
+          const minD = r.radius + HORSE_RADIUS;
+          if (d < minD && d > 0.001) {
+            h.x = r.x + (dx / d) * minD;
+            h.z = r.z + (dz / d) * minD;
+            h.speedMs *= 0.65;
+          }
+        }
+        {
+          const dx = h.x - vehiclePos.x;
+          const dz = h.z - vehiclePos.z;
+          const d = Math.hypot(dx, dz);
+          const minD = 1.9 + HORSE_RADIUS;
+          if (d < minD && d > 0.001) {
+            h.x = vehiclePos.x + (dx / d) * minD;
+            h.z = vehiclePos.z + (dz / d) * minD;
+          }
+        }
+        for (const wall of WORKSHOP_WALL_OBSTACLES) {
+          this.resolveOrientedBox(h, wall);
+        }
+
+        const rad = Math.hypot(h.x, h.z);
+        if (rad > WORLD_RADIUS - 12) {
+          const s = (WORLD_RADIUS - 12) / rad;
+          h.x *= s;
+          h.z *= s;
+        }
+        h.y = sampleDriveableHeight(h.x, h.z);
+        this.updateHorseVisualTransform(h, safeDt);
+      } else if (h.remoteRiderId) {
+        // Driven by MultiplayerManager.applyRemoteHorseRider()
+      } else {
+        // Peaceful unmounted corral idle/stroll AI & stamina recovery
+        h.stamina = Math.min(1, h.stamina + 0.25 * safeDt);
+        h.exhausted = false;
+        h.wanderTimer -= safeDt;
+        if (h.wanderTimer <= 0) {
+          h.wanderTimer = 3.5 + Math.random() * 5.0;
+          const ang = Math.random() * Math.PI * 2;
+          const r = 1.2 + Math.random() * 3.4;
+          h.wanderTargetX = h.homeX + Math.cos(ang) * r;
+          h.wanderTargetZ = h.homeZ + Math.sin(ang) * r;
+        }
+
+        const dx = h.wanderTargetX - h.x;
+        const dz = h.wanderTargetZ - h.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > 0.45) {
+          const desiredYaw = Math.atan2(-dx, -dz);
+          const diff = Math.atan2(Math.sin(desiredYaw - h.heading), Math.cos(desiredYaw - h.heading));
+          h.heading += diff * Math.min(1, 2.5 * safeDt);
+          h.speedMs = Math.min(1.45, dist * 0.9);
+          h.x += -Math.sin(h.heading) * h.speedMs * safeDt;
+          h.z += -Math.cos(h.heading) * h.speedMs * safeDt;
+        } else {
+          h.speedMs *= Math.exp(-8 * safeDt);
+          if (h.speedMs < 0.05) h.speedMs = 0;
+        }
+
+        h.y = sampleDriveableHeight(h.x, h.z);
+        this.updateHorseVisualTransform(h, safeDt);
+      }
+
+      // Check mount proximity when player is walking on foot
+      if (onFoot.active && !this.mountedHorse) {
+        const dFoot = Math.hypot(onFoot.x - h.x, onFoot.z - h.z);
+        if (dFoot < bestDist) {
+          bestDist = dFoot;
+          bestNearby = h;
+        }
+      }
+    }
+
+    this.nearbyHorse = bestNearby;
+    this.nearbyHorseDist = bestDist;
+
+    // Update hoof dust puffs
+    for (let i = this.dustPuffs.length - 1; i >= 0; i--) {
+      const p = this.dustPuffs[i];
+      p.age += safeDt;
+      if (p.age >= p.maxAge) {
+        this.scene.remove(p.mesh);
+        p.mat.dispose();
+        this.dustPuffs.splice(i, 1);
+        continue;
+      }
+      const t = p.age / p.maxAge;
+      p.mesh.position.x += p.vx * safeDt;
+      p.mesh.position.y += p.vy * safeDt;
+      p.mesh.position.z += p.vz * safeDt;
+      p.mesh.scale.setScalar(1 + t * 2.5);
+      p.mat.opacity = 0.36 * (1 - t);
+    }
+
+    const stableDist = Math.hypot(focusX - STABLE_ZONE.x, focusZ - STABLE_ZONE.z);
+    const angleToStable = Math.atan2(-(STABLE_ZONE.x - focusX), -(STABLE_ZONE.z - focusZ));
+    const stableRelAngle = Math.atan2(
+      Math.sin(angleToStable - refHeading),
+      Math.cos(angleToStable - refHeading),
+    );
+
+    const mounted = this.mountedHorse;
+    return {
+      mounted: mounted !== null,
+      mountedHorseId: mounted?.spec.id ?? null,
+      mountedHorseNameAr: mounted?.spec.nameAr ?? '',
+      speedKmh: mounted ? Math.abs(mounted.speedMs) * 3.6 : 0,
+      gait: mounted?.gait ?? 'idle',
+      stamina: mounted?.stamina ?? 1,
+      nearbyHorseId: bestNearby?.spec.id ?? null,
+      nearbyHorseNameAr: bestNearby?.spec.nameAr ?? '',
+      nearbyHorseDistM: bestDist,
+      nearbyHorseOccupiedByRemote: Boolean(bestNearby?.remoteRiderId),
+      stableDistanceM: Math.round(stableDist),
+      stableRelativeAngleRad: stableRelAngle,
+      toastMessage: this.toastMessage,
+    };
+  }
+
+  public dispose(): void {
+    this.isDisposed = true;
+    for (const h of this.horses) {
+      h.mixer?.stopAllAction();
+      this.scene.remove(h.root);
+    }
+    for (const p of this.dustPuffs) {
+      this.scene.remove(p.mesh);
+      p.mat.dispose();
+    }
+    this.dustGeo.dispose();
+  }
+}

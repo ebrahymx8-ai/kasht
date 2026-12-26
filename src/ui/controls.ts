@@ -1,3 +1,4 @@
+import type { HorseRideInput } from '../game/horses.ts';
 import type { WeaponId } from '../lib/progression.ts';
 import type { VehicleInput } from '../lib/vehiclePhysics.ts';
 import type { OnFootInput } from '../scene/playerOnFoot.ts';
@@ -47,6 +48,22 @@ type TouchTapAction =
   | 'multiplayer';
 
 /**
+ * Detects actual touch/mobile devices via coarse-pointer + no-hover / touch capability
+ * (never triggers on narrow desktop or PWA windows with mouse/trackpad).
+ */
+export function isTouchMobileDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const coarsePointer =
+    typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  const noHover =
+    typeof window.matchMedia === 'function' && window.matchMedia('(hover: none)').matches;
+  const hasTouchCapability =
+    (typeof navigator !== 'undefined' && (navigator.maxTouchPoints ?? 0) > 0) ||
+    'ontouchstart' in window;
+  return (coarsePointer && noHover) || (coarsePointer && hasTouchCapability);
+}
+
+/**
  * Unified keyboard + dedicated multi-touch mobile input controller.
  * Supports simultaneous multi-touch (e.g. left D-pad steering + gas/brake or aiming + firing).
  */
@@ -58,11 +75,25 @@ export class InputController {
   private readonly activeTouches = new Map<number, { action: TouchHoldAction; el: HTMLElement }>();
   private readonly activePointers = new Map<number, { action: TouchHoldAction; el: HTMLElement }>();
   private readonly touchRootEl: HTMLElement | null;
+  private readonly coarseMql: MediaQueryList | null;
+  private readonly hoverMql: MediaQueryList | null;
 
   constructor(callbacks: ControlCallbacks) {
     this.callbacks = callbacks;
     this.touchRootEl =
       typeof document !== 'undefined' ? document.getElementById('mobile-touch-controls') : null;
+    this.coarseMql =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(pointer: coarse)')
+        : null;
+    this.hoverMql =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(hover: none)')
+        : null;
+
+    this.syncTouchDeviceVisibility();
+    this.coarseMql?.addEventListener?.('change', this.syncTouchDeviceVisibility);
+    this.hoverMql?.addEventListener?.('change', this.syncTouchDeviceVisibility);
 
     window.addEventListener('keydown', this.handleKeyDown, { passive: false });
     window.addEventListener('keyup', this.handleKeyUp);
@@ -78,6 +109,22 @@ export class InputController {
       window.addEventListener('pointercancel', this.handlePointerUp);
     }
   }
+
+  private readonly syncTouchDeviceVisibility = (): void => {
+    const isTouch = isTouchMobileDevice();
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('is-touch-device', isTouch);
+    }
+    if (this.touchRootEl) {
+      this.touchRootEl.hidden = !isTouch;
+      this.touchRootEl.setAttribute('aria-hidden', String(!isTouch));
+      if (!isTouch) {
+        this.activeTouches.clear();
+        this.activePointers.clear();
+        this.syncPressedClasses();
+      }
+    }
+  };
 
   private hasTouchHold(action: TouchHoldAction): boolean {
     for (const entry of this.activeTouches.values()) {
@@ -426,6 +473,28 @@ export class InputController {
     };
   }
 
+  public getHorseInput(): HorseRideInput {
+    const fwd =
+      this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.hasTouchHold('forward') ? 1 : 0;
+    const back =
+      this.keys.has('KeyS') || this.keys.has('ArrowDown') || this.hasTouchHold('backward') ? 1 : 0;
+    const left =
+      this.keys.has('KeyA') || this.keys.has('ArrowLeft') || this.hasTouchHold('left') ? 1 : 0;
+    const right =
+      this.keys.has('KeyD') || this.keys.has('ArrowRight') || this.hasTouchHold('right') ? 1 : 0;
+    const sprint =
+      this.keys.has('ShiftLeft') ||
+      this.keys.has('ShiftRight') ||
+      this.keys.has('Space') ||
+      this.hasTouchHold('primary_action');
+
+    return {
+      moveZ: fwd - back,
+      steer: left - right, // +1 steer left, -1 steer right
+      sprint,
+    };
+  }
+
   public getVehicleInput(): VehicleInput {
     const throttle =
       this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.hasTouchHold('forward') ? 1 : 0;
@@ -448,6 +517,8 @@ export class InputController {
   }
 
   public dispose(): void {
+    this.coarseMql?.removeEventListener?.('change', this.syncTouchDeviceVisibility);
+    this.hoverMql?.removeEventListener?.('change', this.syncTouchDeviceVisibility);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleBlur);

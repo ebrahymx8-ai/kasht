@@ -47,6 +47,7 @@ import {
 } from '../lib/vehicles.ts';
 import { createOffroadRig, type OffroadRigVisual } from '../scene/offroadRig.ts';
 import {
+  applyHorseRiderPose,
   applyRelaxedStandingPose,
   applySeatedHumanoidPose,
   captureHumanoidRigBones,
@@ -54,6 +55,7 @@ import {
   type HumanoidRigBones,
 } from '../scene/cabinOccupant.ts';
 import type { OnFootState } from '../scene/playerOnFoot.ts';
+import type { DesertHorseSystem } from './horses.ts';
 
 export const MAX_ROOM_PLAYERS = 4;
 /** Responsive Firestore sync: ~9 Hz while moving/steering, immediate on stop/mode change, 3.5s idle heartbeat */
@@ -115,7 +117,7 @@ function getOrInitFirestore(): Firestore | null {
   }
 }
 
-export type PlayerMode = 'foot' | 'driver' | 'passenger';
+export type PlayerMode = 'foot' | 'driver' | 'passenger' | 'horse';
 
 export interface RemoteCustomization {
   paintId: PaintColorId;
@@ -142,6 +144,10 @@ export interface MultiplayerPlayerState {
   customization: RemoteCustomization;
   vehiclePos: [number, number, number];
   vehicleRot: [number, number, number];
+  horseId?: string | null;
+  horsePos?: [number, number, number];
+  horseYaw?: number;
+  horseSpeed?: number;
   lastSeen: number;
 }
 
@@ -386,6 +392,7 @@ export class MultiplayerManager {
   private readonly scene: THREE.Scene;
   private readonly progress: PlayerProgress;
   private readonly localVehicleRig: OffroadRigVisual | null;
+  private readonly horseSystem: DesertHorseSystem | null;
   private readonly db: Firestore | null;
   private readonly backendConfigured: boolean;
 
@@ -442,10 +449,16 @@ export class MultiplayerManager {
     }
   };
 
-  constructor(scene: THREE.Scene, progress: PlayerProgress, localVehicleRig: OffroadRigVisual | null = null) {
+  constructor(
+    scene: THREE.Scene,
+    progress: PlayerProgress,
+    localVehicleRig: OffroadRigVisual | null = null,
+    horseSystem: DesertHorseSystem | null = null,
+  ) {
     this.scene = scene;
     this.progress = progress;
     this.localVehicleRig = localVehicleRig;
+    this.horseSystem = horseSystem;
     this.lastObservedCashSar = progress.cashSar;
     this.localPlayerName = loadSavedPlayerName();
     this.localPlayerId =
@@ -1204,6 +1217,7 @@ export class MultiplayerManager {
     const footPosAlpha = 1 - Math.exp(-14.0 * safeDt);
     let bestOffer: NearbyRideOffer | null = null;
     const passengerPeers: RemotePeerRuntime[] = [];
+    const activeRemoteHorseIds = new Set<string>();
 
     for (const peer of this.peers.values()) {
       const snap = peer.latest;
@@ -1294,6 +1308,35 @@ export class MultiplayerManager {
 
         peer.nameSprite.visible = true;
         peer.nameSprite.position.set(peer.playerPos.x, peer.playerPos.y + 2.22, peer.playerPos.z);
+      } else if (snap.mode === 'horse' && snap.horseId && this.horseSystem) {
+        // Remote player riding a shared desert horse: sync horse transform & seat rider in saddle
+        activeRemoteHorseIds.add(snap.horseId);
+        const hPos = Array.isArray(snap.horsePos) ? snap.horsePos : snap.pos;
+        const hYaw = typeof snap.horseYaw === 'number' ? snap.horseYaw : snap.rot?.[1] ?? 0;
+        const hSpeed = typeof snap.horseSpeed === 'number' ? snap.horseSpeed : 0;
+        const synced = this.horseSystem.applyRemoteHorseRider(
+          snap.horseId,
+          peer.id,
+          [hPos?.[0] ?? 0, hPos?.[1] ?? 0, hPos?.[2] ?? 0],
+          hYaw,
+          hSpeed,
+          safeDt,
+        );
+        if (synced) {
+          peer.playerRoot.visible = true;
+          peer.avatarGroup.visible = true;
+          peer.playerRoot.position.copy(synced.saddlePos);
+          peer.playerRoot.quaternion.copy(synced.saddleQuat);
+          configureHumanoidBodyForSeat(peer.avatarGroup, peer.rigBones, true, 0.96);
+          if (peer.glbAvatarWrap && peer.rigBones) {
+            applyHorseRiderPose(peer.glbAvatarWrap, peer.rigBones, 0);
+          }
+          peer.nameSprite.visible = true;
+          peer.nameSprite.position.set(synced.saddlePos.x, synced.saddlePos.y + 1.38, synced.saddlePos.z);
+        } else {
+          peer.playerRoot.visible = false;
+          peer.nameSprite.visible = false;
+        }
       } else {
         // Remote driver visibly SEATED inside the cabin (seat 0 behind steering wheel, never on roof / never T-pose!)
         const seatInfo = peer.vehicleRig.getSeatWorldTransform(0, this.tmpSeatWorld, this.tmpSeatQuat);
@@ -1364,14 +1407,18 @@ export class MultiplayerManager {
         peer.nameSprite.visible = false;
       }
     }
+    this.horseSystem?.syncActiveRemoteHorseIds(activeRemoteHorseIds);
     this.nearbyRideOffer = bestOffer;
 
     // 4. Responsive Firestore state writes (~9 Hz moving, immediate on stop/direction/mode change, 3.5s idle heartbeat)
+    const horseSync = this.horseSystem?.getMountedSyncSnapshot() ?? null;
     const localMode: PlayerMode = this.ridingDriverId
       ? 'passenger'
-      : onFoot.active
-        ? 'foot'
-        : 'driver';
+      : horseSync
+        ? 'horse'
+        : onFoot.active
+          ? 'foot'
+          : 'driver';
 
     // Safety release if an earlier Firestore write stalled > 1.2s on flaky mobile network
     if (this.writeInFlight && nowMs - this.writeStartedMs > 1200) {
@@ -1389,16 +1436,41 @@ export class MultiplayerManager {
       const plate = getVehiclePlateConfig(this.progress, vid);
       const ridePose = this.getRidingVehiclePose();
 
-      const curX = ridePose ? ridePose.seatPos.x : onFoot.active ? onFoot.x : vehicleState.position.x;
-      const curY = ridePose ? ridePose.seatPos.y : onFoot.active ? onFoot.y : vehicleState.position.y;
-      const curZ = ridePose ? ridePose.seatPos.z : onFoot.active ? onFoot.z : vehicleState.position.z;
-      const curYaw = ridePose ? ridePose.vehicleYaw : onFoot.active ? onFoot.heading : vehicleState.heading;
+      const curX = horseSync
+        ? horseSync.x
+        : ridePose
+          ? ridePose.seatPos.x
+          : onFoot.active
+            ? onFoot.x
+            : vehicleState.position.x;
+      const curY = horseSync
+        ? horseSync.y
+        : ridePose
+          ? ridePose.seatPos.y
+          : onFoot.active
+            ? onFoot.y
+            : vehicleState.position.y;
+      const curZ = horseSync
+        ? horseSync.z
+        : ridePose
+          ? ridePose.seatPos.z
+          : onFoot.active
+            ? onFoot.z
+            : vehicleState.position.z;
+      const curYaw = horseSync
+        ? horseSync.yaw
+        : ridePose
+          ? ridePose.vehicleYaw
+          : onFoot.active
+            ? onFoot.heading
+            : vehicleState.heading;
       const curSteer = vehicleState.steerAngle;
       const isMovingNow =
+        (horseSync ? Math.abs(horseSync.speedMs) > 0.25 : false) ||
         Math.hypot(vehicleState.velocity.x, vehicleState.velocity.z) > 0.25 ||
         Math.hypot(curX - this.lastSentPos.x, curZ - this.lastSentPos.z) > 0.04;
 
-      const sig = `${localMode}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}`;
+      const sig = `${localMode}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${horseSync?.horseId ?? ''}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}`;
       const movedEnough =
         Math.hypot(curX - this.lastSentPos.x, curY - this.lastSentPos.y, curZ - this.lastSentPos.z) > 0.035 ||
         Math.abs(Math.atan2(Math.sin(curYaw - this.lastSentYaw), Math.cos(curYaw - this.lastSentYaw))) > 0.025 ||
@@ -1460,6 +1532,10 @@ export class MultiplayerManager {
             round3(vehicleState.heading),
             round3(vehicleState.roll),
           ],
+          horseId: horseSync?.horseId ?? null,
+          horsePos: horseSync ? [round3(horseSync.x), round3(horseSync.y), round3(horseSync.z)] : undefined,
+          horseYaw: horseSync ? round3(horseSync.yaw) : undefined,
+          horseSpeed: horseSync ? round3(horseSync.speedMs) : undefined,
           lastSeen: Date.now(),
         };
 

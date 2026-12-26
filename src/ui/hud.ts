@@ -1,3 +1,4 @@
+import type { HorseHudState } from '../game/horses.ts';
 import type { HuntingHudState } from '../game/hunting.ts';
 import type { MultiplayerHudState } from '../game/multiplayer.ts';
 import type { WeaponHudState } from '../game/weapons.ts';
@@ -35,6 +36,7 @@ export interface HudActions {
   onHuntingInteract(): void;
   onOpenMultiplayer(): void;
   onTogglePassengerRide(): void;
+  onToggleHorseMount(): void;
 }
 
 export class HudController {
@@ -101,6 +103,14 @@ export class HudController {
   private readonly rideOfferBannerEl: HTMLElement;
   private readonly rideOfferBtnEl: HTMLButtonElement;
   private readonly rideOfferTextEl: HTMLElement;
+  private readonly stableArrowEl: HTMLElement | null;
+  private readonly stableDistEl: HTMLElement | null;
+  private readonly horseHudEl: HTMLElement | null;
+  private readonly horseNameEl: HTMLElement | null;
+  private readonly horseGaitEl: HTMLElement | null;
+  private readonly horseSpeedEl: HTMLElement | null;
+  private readonly horseStaminaBarEl: HTMLElement | null;
+  private rideBannerAction: 'passenger' | 'horse' = 'passenger';
   // Mobile touch deck synced elements
   private readonly touchPrimaryBtnEl: HTMLButtonElement | null;
   private readonly touchOnFootBtnEl: HTMLButtonElement | null;
@@ -186,6 +196,13 @@ export class HudController {
     this.rideOfferBannerEl = document.getElementById('ride-offer-banner')!;
     this.rideOfferBtnEl = document.getElementById('btn-ride-offer') as HTMLButtonElement;
     this.rideOfferTextEl = document.getElementById('ride-offer-text')!;
+    this.stableArrowEl = document.getElementById('stable-arrow');
+    this.stableDistEl = document.getElementById('stable-distance');
+    this.horseHudEl = document.getElementById('horse-hud');
+    this.horseNameEl = document.getElementById('horse-hud-name');
+    this.horseGaitEl = document.getElementById('horse-hud-gait');
+    this.horseSpeedEl = document.getElementById('horse-hud-speed');
+    this.horseStaminaBarEl = document.getElementById('horse-stamina-bar');
     this.touchPrimaryBtnEl = document.getElementById('touch-btn-primary') as HTMLButtonElement | null;
     this.touchOnFootBtnEl = document.getElementById('touch-btn-onfoot') as HTMLButtonElement | null;
     this.touchScopeBtnEl = document.getElementById('touch-btn-scope') as HTMLButtonElement | null;
@@ -203,7 +220,11 @@ export class HudController {
       this.mpBtnEl.blur();
     });
     this.rideOfferBtnEl?.addEventListener('click', () => {
-      actions.onTogglePassengerRide();
+      if (this.rideBannerAction === 'horse') {
+        actions.onToggleHorseMount();
+      } else {
+        actions.onTogglePassengerRide();
+      }
       this.rideOfferBtnEl.blur();
     });
 
@@ -301,6 +322,7 @@ export class HudController {
     hunting?: HuntingHudState,
     weapon?: WeaponHudState,
     multiplayer?: MultiplayerHudState,
+    horse?: HorseHudState,
   ): void {
     const speedDisplay = Math.round(state.speedKmh);
     this.speedEl.textContent = String(speedDisplay);
@@ -501,8 +523,9 @@ export class HudController {
       }
     }
 
-    // On-foot Hunting Weapons, Fullscreen Optical Scope Reticle & Trunk Bar (independent of tow/hunting)
-    const isOnFoot = Boolean(workshop?.onFootActive ?? tow?.onFootActive);
+    // On-foot Hunting Weapons, Fullscreen Optical Scope Reticle & Trunk Bar (hidden while riding a horse)
+    const isHorseMounted = Boolean(horse?.mounted);
+    const isOnFoot = Boolean(workshop?.onFootActive ?? tow?.onFootActive) && !isHorseMounted;
     const showHuntingBar = Boolean(isOnFoot && weapon);
     const showScopeOverlay = Boolean(isOnFoot && weapon?.scoped);
 
@@ -541,31 +564,84 @@ export class HudController {
       }
     }
 
-    // Online Co-op Multiplayer status button & shared passenger ride prompt
+    // Stable Landmark Compass & Horseback Telemetry HUD
+    if (horse) {
+      if (this.stableDistEl) {
+        this.stableDistEl.textContent = `${horse.stableDistanceM} م`;
+      }
+      if (this.stableArrowEl) {
+        const deg = (-horse.stableRelativeAngleRad * 180) / Math.PI;
+        this.stableArrowEl.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+      }
+      if (this.horseHudEl) {
+        this.horseHudEl.classList.toggle('hidden', !horse.mounted);
+        if (horse.mounted) {
+          if (this.horseNameEl) this.horseNameEl.textContent = horse.mountedHorseNameAr;
+          if (this.horseGaitEl) {
+            this.horseGaitEl.textContent =
+              horse.gait === 'gallop'
+                ? 'عدو سريع'
+                : horse.gait === 'trot'
+                  ? 'خبب'
+                  : horse.gait === 'walk'
+                    ? 'مشي'
+                    : 'وقوف';
+          }
+          if (this.horseSpeedEl) {
+            this.horseSpeedEl.textContent = `${Math.round(horse.speedKmh)} كم/س`;
+          }
+          if (this.horseStaminaBarEl) {
+            this.horseStaminaBarEl.style.width = `${Math.round(clamp(horse.stamina, 0, 1) * 100)}%`;
+          }
+        }
+      }
+      if (horse.toastMessage && !tow?.toastMessage && !hunting?.toastMessage && !multiplayer?.toastMessage) {
+        this.rescueToastEl.classList.remove('hidden');
+        this.rescueToastTextEl.textContent = horse.toastMessage;
+      }
+    }
+
+    // Online Co-op Multiplayer status button & shared ride / horse mount prompt banner
     if (multiplayer && this.mpBtnEl && this.mpLabelEl) {
       this.mpBtnEl.classList.toggle('is-online', multiplayer.connected);
       this.mpLabelEl.textContent = multiplayer.connected
         ? `أونلاين · ${multiplayer.players.length}/4 (${multiplayer.roomCode})`
         : 'أونلاين (4 لاعبين)';
+    }
 
-      const isPassenger = multiplayer.localMode === 'passenger';
-      const offer = multiplayer.nearbyRideOffer;
-      const showRidePrompt = isPassenger || Boolean(offer);
-      this.rideOfferBannerEl?.classList.toggle('hidden', !showRidePrompt);
-      if (isPassenger && this.rideOfferTextEl) {
-        this.rideOfferTextEl.textContent = `راكب مع ${multiplayer.ridingDriverName ?? 'السائق'} — نزول`;
-      } else if (offer && this.rideOfferTextEl) {
-        this.rideOfferTextEl.textContent = `اركب مع ${offer.driverName} (${offer.vehicleNameAr})`;
-      }
+    const isPassenger = multiplayer?.localMode === 'passenger';
+    const offer = multiplayer?.nearbyRideOffer ?? null;
+    const hasHorseMountPrompt =
+      Boolean(horse && !horse.mounted && isOnFoot && horse.nearbyHorseId && !horse.nearbyHorseOccupiedByRemote);
+    const showRideBanner = isPassenger || Boolean(offer) || isHorseMounted || hasHorseMountPrompt;
+    this.rideOfferBannerEl?.classList.toggle('hidden', !showRideBanner);
+    if (isHorseMounted && horse && this.rideOfferTextEl) {
+      this.rideBannerAction = 'horse';
+      this.rideOfferTextEl.textContent = `راكب ${horse.mountedHorseNameAr} — نزول`;
+    } else if (isPassenger && this.rideOfferTextEl) {
+      this.rideBannerAction = 'passenger';
+      this.rideOfferTextEl.textContent = `راكب مع ${multiplayer?.ridingDriverName ?? 'السائق'} — نزول`;
+    } else if (hasHorseMountPrompt && horse && this.rideOfferTextEl) {
+      this.rideBannerAction = 'horse';
+      this.rideOfferTextEl.textContent = `ركوب الخيل (${horse.nearbyHorseNameAr})`;
+    } else if (offer && this.rideOfferTextEl) {
+      this.rideBannerAction = 'passenger';
+      this.rideOfferTextEl.textContent = `اركب مع ${offer.driverName} (${offer.vehicleNameAr})`;
     }
 
     // Sync dedicated mobile touch deck labels & active states
     if (this.touchPrimaryBtnEl) {
-      this.touchPrimaryBtnEl.textContent = isOnFoot ? 'إطلاق' : 'فرامل';
+      this.touchPrimaryBtnEl.textContent = isHorseMounted ? 'عدو سريع' : isOnFoot ? 'إطلاق' : 'فرامل';
     }
     if (this.touchOnFootBtnEl) {
-      this.touchOnFootBtnEl.textContent = isOnFoot ? 'ركوب' : 'نزول';
-      this.touchOnFootBtnEl.classList.toggle('is-active', isOnFoot);
+      this.touchOnFootBtnEl.textContent = isHorseMounted
+        ? 'نزول'
+        : hasHorseMountPrompt
+          ? 'ركوب الخيل'
+          : isOnFoot
+            ? 'ركوب'
+            : 'نزول';
+      this.touchOnFootBtnEl.classList.toggle('is-active', isOnFoot || isHorseMounted);
     }
     if (this.touchScopeBtnEl) {
       this.touchScopeBtnEl.classList.toggle('hidden', !isOnFoot);

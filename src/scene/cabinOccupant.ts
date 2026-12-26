@@ -304,6 +304,44 @@ export function applySeatedHumanoidPose(
 }
 
 /**
+ * Poses a normalized /models/player.glb skeleton cleanly into a horseback riding posture:
+ * legs straddling the saddle cleanly into the stirrups, torso slightly upright, and hands
+ * holding the reins forward (NEVER T-pose or standing on the horse's back).
+ */
+export function applyHorseRiderPose(
+  referenceWrap: THREE.Object3D,
+  bones: HumanoidRigBones | null,
+  steerAngle = 0,
+): void {
+  if (!bones) return;
+  resetHumanoidRigBones(bones);
+
+  // Upright equestrian torso leaning very slightly forward into the stride
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.spine, 1, 0, 0, 0.08);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.neck, 1, 0, 0, -0.06);
+
+  // Legs straddling the horse's barrel (splayed outward around Z, angled forward around X, shins tucked down)
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftUpLeg, 0, 0, -1, 0.44);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightUpLeg, 0, 0, 1, 0.44);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftUpLeg, 1, 0, 0, 0.78);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightUpLeg, 1, 0, 0, 0.78);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftLeg, 1, 0, 0, -0.92);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightLeg, 1, 0, 0, -0.92);
+
+  // Arms lowered out of A/T-pose, hands holding the bridle reins cleanly in front
+  const reinPull = clamp(steerAngle, -1, 1) * 0.16;
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftArm, 0, 0, 1, 0.46);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftArm, 1, 0, 0, 0.54 - reinPull);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftForeArm, 1, 0, 0, 0.72);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.leftForeArm, 0, 1, 0, 0.22);
+
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightArm, 0, 0, -1, 0.46);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightArm, 1, 0, 0, 0.54 + reinPull);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightForeArm, 1, 0, 0, 0.72);
+  applyCharacterSpaceBoneRotation(referenceWrap, bones.rightForeArm, 0, 1, 0, -0.22);
+}
+
+/**
  * Applies a relaxed standing / walking posture for remote avatars on foot (never T-pose).
  */
 export function applyRelaxedStandingPose(

@@ -7,6 +7,7 @@ import {
   sampleDuneHeight,
   sampleDuneNormal,
   sampleSandSoftness,
+  STABLE_ZONE,
   WORKSHOP_RAMP_HALF_W,
   WORKSHOP_RAMP_LENGTH,
   WORKSHOP_SLAB_HALF_D,
@@ -23,11 +24,155 @@ export interface DesertEnvironment {
   dispose(): void;
 }
 
-// 2048x2048 sand texture tiled across 560m (~8.75m per repeat) for natural grain without plastic blur
-const SAND_TEXTURE_REPEAT = 64;
+export type SandThemeMode = 'red_sand' | 'classic_sand' | 'baseline_color';
 
-// Shared atmospheric desert haze color linking sky horizon equator and FogExp2 seamlessly
-const HORIZON_HAZE_HEX = '#e3d5ba';
+export interface SandThemeConfig {
+  readonly mode: SandThemeMode;
+  readonly primaryTexturePath: string | null;
+  readonly fallbackTexturePath: string | null;
+  readonly detailTexturePath: string | null;
+  readonly fallbackColorHex: string;
+  readonly textureRepeat: number;
+  readonly horizonHazeHex: string;
+  readonly skirtColorHex: string;
+  readonly hemiGroundHex: string;
+  readonly dustColorHex: string;
+  readonly dustSpriteInnerRgba: string;
+  readonly dustSpriteMidRgba: string;
+  readonly dustSpriteOuterRgba: string;
+}
+
+/** Max grass/ground patch blend strength in lower flats & hollows (`0` = pure sand, `1` = full ground/grass in flats) */
+export const sandGrassBlend = 0.68;
+/** Max terrain slope (`1 - normal.y`) where grass/ground can appear; steeper dune faces stay pure sand */
+export const grassSlopeMax = 0.085;
+/** Primary desert sand texture repeat count across the terrain */
+export const terrainRepeat = 58;
+/** Primary sand & ripple normalMap scale (`1.6–2.4` gives crisp sunlit desert ripples and micro-relief) */
+export const normalScale = 1.95;
+/** Terrain bumpMap relief scale combined alongside normalMap for tactile surface grain */
+export const bumpScale = 0.72;
+
+/**
+ * Exposed terrain sand multipliers for easy tuning of tiling, height/slope/noise sand-to-grass
+ * blending (`forrest_ground_01_diff_1k.jpg` in lower flats/hollows + `red_sand_diff_2k.jpg` / `color.jpg`
+ * on dunes & crests), crisp multi-layer normal/bump/micro-detail relief, roughness contrast, and fog/dust harmony.
+ */
+export const SAND_TERRAIN_CONFIG = {
+  /** Max grass/ground patch blend strength in lower flats & hollows */
+  sandGrassBlend,
+  /** Max terrain slope (`1 - normal.y`) where grass/ground patches blend in */
+  grassSlopeMax,
+  /** Primary desert sand texture repeat across terrain */
+  terrainRepeat,
+  /** Primary tangent-space normalMap scale (`1.6–2.4`) */
+  normalScale,
+  /** Secondary bumpMap scale combined on top of normalMap for visible grain */
+  bumpScale,
+  /** Multiplier for ground/grass Sobel normal relief relative to `normalScale` */
+  groundNormalBoost: 1.15,
+  /** Close-up high-frequency micro-detail repeat multiplier vs. primary repeat (prevents close-up blur) */
+  microDetailRepeatMultiplier: 4.6,
+  /** Close-up micro-grain normal strength relative to `normalScale` */
+  microDetailNormalStrength: 0.48,
+  /** Master tiling repeat multiplier for primary sand albedo (`1.0` = `terrainRepeat`) */
+  tilingRepeatMultiplier: 1.0,
+  /** Secondary detail/grass tiling ratio vs. primary albedo (non-integer prevents checkerboard tiling) */
+  detailRepeatRatio: 1.37,
+  /** Subtle desaturated micro-detail grain strength on sandy dunes (0..0.35) */
+  detailBlendStrength: 0.16,
+  /** Surface bump relief scale (mirrors `bumpScale`) */
+  bumpReliefScale: bumpScale,
+  /** Subtle wind-blown desert ripple micro-shading strength across sandy dune slopes */
+  windRippleStrength: 0.06,
+  /** FogExp2 density multiplier (`1.0` = default 0.0048 desert haze) */
+  fogDensityMultiplier: 1.0,
+  /** Fog & sky horizon tint harmony (`0` = neutral pale haze, `1.0` = full sand-tone harmony) */
+  fogTintHarmony: 1.0,
+  /** Dust particle tint harmony (`0` = neutral pale desert dust, `1.0` = full sand-tone harmony) */
+  dustTintHarmony: 1.0,
+} as const;
+
+/**
+ * Active terrain sand preset toggle:
+ * - `'red_sand'`: Uses `/textures/sand/red_sand_diff_2k.jpg` (fallback `/textures/sand/color.jpg`) + desaturated `/textures/sand/forrest_ground_01_diff_1k.jpg` micro-detail/bump relief.
+ * - `'classic_sand'`: Uses `/textures/sand/color.jpg` + desaturated micro-detail/bump relief.
+ * - `'baseline_color'`: Reverts to untextured baseline sand color (`#d8be92`) anytime.
+ */
+export const ACTIVE_SAND_THEME: SandThemeMode = 'red_sand';
+
+const NEUTRAL_HAZE_HEX = '#e3d5ba';
+const NEUTRAL_DUST_HEX = '#c9b394';
+
+export const SAND_THEME_PRESETS: Record<SandThemeMode, SandThemeConfig> = {
+  red_sand: {
+    mode: 'red_sand',
+    primaryTexturePath: '/textures/sand/red_sand_diff_2k.jpg',
+    fallbackTexturePath: '/textures/sand/color.jpg',
+    detailTexturePath: '/textures/sand/forrest_ground_01_diff_1k.jpg',
+    fallbackColorHex: '#b67b56',
+    textureRepeat: 58,
+    horizonHazeHex: '#dfc4ac',
+    skirtColorHex: '#b98360',
+    hemiGroundHex: '#a87152',
+    dustColorHex: '#ba8260',
+    dustSpriteInnerRgba: 'rgba(208, 152, 114, 0.48)',
+    dustSpriteMidRgba: 'rgba(186, 130, 94, 0.22)',
+    dustSpriteOuterRgba: 'rgba(170, 116, 82, 0.0)',
+  },
+  classic_sand: {
+    mode: 'classic_sand',
+    primaryTexturePath: '/textures/sand/color.jpg',
+    fallbackTexturePath: null,
+    detailTexturePath: '/textures/sand/forrest_ground_01_diff_1k.jpg',
+    fallbackColorHex: '#d8be92',
+    textureRepeat: 64,
+    horizonHazeHex: '#e3d5ba',
+    skirtColorHex: '#d8c5a0',
+    hemiGroundHex: '#b6976c',
+    dustColorHex: '#c2a57d',
+    dustSpriteInnerRgba: 'rgba(214, 188, 150, 0.48)',
+    dustSpriteMidRgba: 'rgba(198, 171, 132, 0.2)',
+    dustSpriteOuterRgba: 'rgba(188, 160, 122, 0.0)',
+  },
+  baseline_color: {
+    mode: 'baseline_color',
+    primaryTexturePath: null,
+    fallbackTexturePath: null,
+    detailTexturePath: null,
+    fallbackColorHex: '#d8be92',
+    textureRepeat: 64,
+    horizonHazeHex: '#e3d5ba',
+    skirtColorHex: '#d8c5a0',
+    hemiGroundHex: '#b6976c',
+    dustColorHex: '#c2a57d',
+    dustSpriteInnerRgba: 'rgba(214, 188, 150, 0.48)',
+    dustSpriteMidRgba: 'rgba(198, 171, 132, 0.2)',
+    dustSpriteOuterRgba: 'rgba(188, 160, 122, 0.0)',
+  },
+};
+
+export function getActiveSandTheme(): SandThemeConfig {
+  return SAND_THEME_PRESETS[ACTIVE_SAND_THEME];
+}
+
+export function getHarmonizedFogColorHex(): string {
+  const theme = getActiveSandTheme();
+  const c = new THREE.Color(NEUTRAL_HAZE_HEX).lerp(
+    new THREE.Color(theme.horizonHazeHex),
+    clamp(SAND_TERRAIN_CONFIG.fogTintHarmony, 0, 1),
+  );
+  return `#${c.getHexString()}`;
+}
+
+export function getHarmonizedDustColorHex(): string {
+  const theme = getActiveSandTheme();
+  const c = new THREE.Color(NEUTRAL_DUST_HEX).lerp(
+    new THREE.Color(theme.dustColorHex),
+    clamp(SAND_TERRAIN_CONFIG.dustTintHarmony, 0, 1),
+  );
+  return `#${c.getHexString()}`;
+}
 
 function configureTiledTexture(
   tex: THREE.Texture,
@@ -43,6 +188,199 @@ function configureTiledTexture(
   tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.needsUpdate = true;
   return tex;
+}
+
+/**
+ * Generates seamless tileable 512x512 procedural desert sand ripple + fine quartz grain
+ * tangent-space normalMap and varied roughnessMap so directional sunlight carves crisp
+ * highlights and shadows across dunes, ripples, and close-up terrain without blur.
+ */
+function createProceduralSandDetailMaps(repeat: number): {
+  normalMap: THREE.DataTexture;
+  roughnessMap: THREE.DataTexture;
+} {
+  const size = 512;
+  const heights = new Float32Array(size * size);
+
+  const hash2 = (x: number, y: number): number => {
+    const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+    return h - Math.floor(h);
+  };
+
+  const tileNoise = (u: number, v: number, freq: number): number => {
+    const gx = u * freq;
+    const gy = v * freq;
+    const ix = Math.floor(gx);
+    const iy = Math.floor(gy);
+    const fx = gx - ix;
+    const fy = gy - iy;
+    const sx = fx * fx * (3 - 2 * fx);
+    const sy = fy * fy * (3 - 2 * fy);
+    const x0 = ((ix % freq) + freq) % freq;
+    const y0 = ((iy % freq) + freq) % freq;
+    const x1 = (x0 + 1) % freq;
+    const y1 = (y0 + 1) % freq;
+    const a = hash2(x0, y0);
+    const b = hash2(x1, y0);
+    const c = hash2(x0, y1);
+    const d = hash2(x1, y1);
+    return (a * (1 - sx) + b * sx) * (1 - sy) + (c * (1 - sx) + d * sx) * sy;
+  };
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const vRad = v * Math.PI * 2;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const uRad = u * Math.PI * 2;
+
+      // Wind-carved asymmetric sand ripples with organic lateral undulation
+      const warp =
+        Math.sin(uRad * 2 + vRad * 1) * 0.55 +
+        Math.cos(uRad * 3 - vRad * 2) * 0.28 +
+        (tileNoise(u, v, 8) - 0.5) * 0.85;
+      const phase = vRad * 14 + uRad * 3 + warp * 1.45;
+      // Asymmetric dune ripple profile (steeper leeward crest + gentler windward slope)
+      const ripple = Math.sin(phase) * 0.52 + Math.sin(phase * 2 + 0.55) * 0.16;
+
+      // Secondary cross-ripples + medium grit + crisp fine quartz sand grain
+      const medGrit = (tileNoise(u, v, 32) - 0.5) * 0.34;
+      const fineGrit = (tileNoise(u, v, 96) - 0.5) * 0.24;
+      const microGrain = (hash2(x, y) - 0.5) * 0.18;
+
+      heights[y * size + x] = ripple * 0.58 + medGrit + fineGrit + microGrain;
+    }
+  }
+
+  const normalData = new Uint8Array(size * size * 4);
+  const roughData = new Uint8Array(size * size * 4);
+  const strength = 3.2;
+
+  for (let y = 0; y < size; y++) {
+    const ym = (y - 1 + size) % size;
+    const yp = (y + 1) % size;
+    for (let x = 0; x < size; x++) {
+      const xm = (x - 1 + size) % size;
+      const xp = (x + 1) % size;
+
+      // 3x3 Sobel gradient for crisp tangent-space normal encoding
+      const tl = heights[ym * size + xm];
+      const t = heights[ym * size + x];
+      const tr = heights[ym * size + xp];
+      const l = heights[y * size + xm];
+      const r = heights[y * size + xp];
+      const bl = heights[yp * size + xm];
+      const b = heights[yp * size + x];
+      const br = heights[yp * size + xp];
+
+      const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * 0.25 * strength;
+      const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * 0.25 * strength;
+
+      let nx = -dx;
+      let ny = -dy;
+      let nz = 1.0;
+      const invLen = 1 / Math.hypot(nx, ny, nz);
+      nx *= invLen;
+      ny *= invLen;
+      nz *= invLen;
+
+      const idx = (y * size + x) * 4;
+      normalData[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+      normalData[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      normalData[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      normalData[idx + 3] = 255;
+
+      // Varied roughness: sunlit crests & quartz facets ~0.68-0.78, troughs & hollows ~0.88-0.98
+      const h = heights[y * size + x];
+      const sparkle = hash2(x + 19, y + 73);
+      const roughNorm = clamp(0.86 - h * 0.17 - (sparkle > 0.93 ? 0.14 : 0), 0.64, 0.98);
+      const rv = Math.round(roughNorm * 255);
+      roughData[idx] = rv;
+      roughData[idx + 1] = rv;
+      roughData[idx + 2] = rv;
+      roughData[idx + 3] = 255;
+    }
+  }
+
+  const normalMap = new THREE.DataTexture(normalData, size, size, THREE.RGBAFormat);
+  normalMap.generateMipmaps = true;
+  configureTiledTexture(normalMap, repeat, false);
+
+  const roughnessMap = new THREE.DataTexture(roughData, size, size, THREE.RGBAFormat);
+  roughnessMap.generateMipmaps = true;
+  configureTiledTexture(roughnessMap, repeat, false);
+
+  return { normalMap, roughnessMap };
+}
+
+/**
+ * Synthesizes a crisp tangent-space normalMap via 3x3 Sobel luminance derivatives directly
+ * from a loaded diffuse ground/detail texture (e.g. `forrest_ground_01_diff_1k.jpg`).
+ */
+function createNormalMapFromImage(
+  image: CanvasImageSource,
+  repeat: number,
+  strength = 2.8,
+): THREE.DataTexture | null {
+  try {
+    const size = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(image, 0, 0, size, size);
+    const pixels = ctx.getImageData(0, 0, size, size).data;
+
+    const luma = new Float32Array(size * size);
+    for (let i = 0; i < size * size; i++) {
+      const p = i * 4;
+      luma[i] = (pixels[p] * 0.299 + pixels[p + 1] * 0.587 + pixels[p + 2] * 0.114) / 255;
+    }
+
+    const normalData = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      const ym = (y - 1 + size) % size;
+      const yp = (y + 1) % size;
+      for (let x = 0; x < size; x++) {
+        const xm = (x - 1 + size) % size;
+        const xp = (x + 1) % size;
+
+        const tl = luma[ym * size + xm];
+        const t = luma[ym * size + x];
+        const tr = luma[ym * size + xp];
+        const l = luma[y * size + xm];
+        const r = luma[y * size + xp];
+        const bl = luma[yp * size + xm];
+        const b = luma[yp * size + x];
+        const br = luma[yp * size + xp];
+
+        const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * 0.25 * strength;
+        const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * 0.25 * strength;
+
+        let nx = -dx;
+        let ny = -dy;
+        let nz = 1.0;
+        const invLen = 1 / Math.hypot(nx, ny, nz);
+        nx *= invLen;
+        ny *= invLen;
+        nz *= invLen;
+
+        const idx = (y * size + x) * 4;
+        normalData[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+        normalData[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+        normalData[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+        normalData[idx + 3] = 255;
+      }
+    }
+
+    const tex = new THREE.DataTexture(normalData, size, size, THREE.RGBAFormat);
+    tex.generateMipmaps = true;
+    configureTiledTexture(tex, repeat, false);
+    return tex;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -346,6 +684,288 @@ function createHuntingKiosk(
     update(time: number) {
       ringMat.opacity = 0.28 + 0.16 * (0.5 + 0.5 * Math.sin(time * 2.5 + 1.1));
       banner.rotation.y = Math.sin(time * 3.0 + 0.8) * 0.24;
+    },
+  };
+}
+
+/**
+ * Builds the Arabian Desert Stable ("إسطبل الخيول") landmark grounded cleanly on the terrain heightmap:
+ * mud-brick Najdi shelter with stall dividers, timber shade roof, fenced corral with wide open gate,
+ * golden hay bales, stone water trough, hitching posts, warm glowing lanterns, tall banner, and Arabic signage.
+ */
+function createDesertStable(
+  scene: THREE.Scene,
+  disposables: Array<{ dispose(): void }>,
+): { update(time: number): void } {
+  const sx = STABLE_ZONE.x;
+  const sz = STABLE_ZONE.z;
+  const sy = sampleDuneHeight(sx, sz);
+
+  const group = new THREE.Group();
+  group.name = 'desert_stable_landmark';
+  group.position.set(sx, sy, sz);
+  group.rotation.y = STABLE_ZONE.yaw;
+  scene.add(group);
+
+  const adobeMat = new THREE.MeshStandardMaterial({ color: '#b58458', roughness: 0.94, metalness: 0.02 });
+  const adobeTrimMat = new THREE.MeshStandardMaterial({ color: '#9c6e44', roughness: 0.92, metalness: 0.02 });
+  const timberMat = new THREE.MeshStandardMaterial({ color: '#5c3c22', roughness: 0.88, metalness: 0.04 });
+  const plankMat = new THREE.MeshStandardMaterial({ color: '#785130', roughness: 0.86, metalness: 0.03 });
+  const shadeMat = new THREE.MeshStandardMaterial({ color: '#8f6a42', roughness: 0.92, metalness: 0.02 });
+  const hayMat = new THREE.MeshStandardMaterial({ color: '#d4a84f', roughness: 0.95, metalness: 0.0 });
+  const twineMat = new THREE.MeshStandardMaterial({ color: '#4a3520', roughness: 0.9 });
+  const stoneMat = new THREE.MeshStandardMaterial({ color: '#7a7064', roughness: 0.9, metalness: 0.05 });
+  const waterMat = new THREE.MeshStandardMaterial({
+    color: '#2b7a94',
+    roughness: 0.14,
+    metalness: 0.22,
+  });
+  const brassMat = new THREE.MeshStandardMaterial({ color: '#8a6830', roughness: 0.45, metalness: 0.65 });
+  const lanternGlowMat = new THREE.MeshStandardMaterial({
+    color: '#fff4cf',
+    emissive: '#f5a623',
+    emissiveIntensity: 1.5,
+    roughness: 0.2,
+  });
+  const signTex = createArabicSignTexture('إسطبل الخيول', '#f5b041', '#23170d');
+  const signMat = new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.5, metalness: 0.1 });
+
+  // Grounded packed-earth stable floor pad (embedded slightly into sand so zero edge floats)
+  const padGeo = new THREE.BoxGeometry(13.2, 0.36, 6.2);
+  const padMesh = new THREE.Mesh(padGeo, adobeTrimMat);
+  padMesh.position.set(0, -0.13, -4.6);
+  padMesh.receiveShadow = true;
+  group.add(padMesh);
+
+  // Mud-brick back wall + side walls + traditional Najdi stepped parapet
+  const backWallGeo = new THREE.BoxGeometry(12.4, 3.35, 0.45);
+  const backWall = new THREE.Mesh(backWallGeo, adobeMat);
+  backWall.position.set(0, 1.65, -7.25);
+  backWall.castShadow = true;
+  backWall.receiveShadow = true;
+  group.add(backWall);
+
+  const sideWallGeo = new THREE.BoxGeometry(0.45, 3.15, 5.4);
+  for (const sideX of [-6.0, 6.0]) {
+    const sw = new THREE.Mesh(sideWallGeo, adobeMat);
+    sw.position.set(sideX, 1.55, -4.6);
+    sw.castShadow = true;
+    sw.receiveShadow = true;
+    group.add(sw);
+  }
+
+  // Interior timber stall dividers (creates 3 open Arabian horse stalls)
+  const stallDivGeo = new THREE.BoxGeometry(0.16, 1.45, 3.8);
+  for (const divX of [-2.0, 2.0]) {
+    const div = new THREE.Mesh(stallDivGeo, plankMat);
+    div.position.set(divX, 0.72, -5.2);
+    div.castShadow = true;
+    div.receiveShadow = true;
+    group.add(div);
+  }
+
+  // Front timber support posts + overhanging shaded pergola roof
+  const pillarGeo = new THREE.BoxGeometry(0.28, 3.35, 0.28);
+  for (const px of [-5.85, -2.0, 2.0, 5.85]) {
+    const pillar = new THREE.Mesh(pillarGeo, timberMat);
+    pillar.position.set(px, 1.66, -1.95);
+    pillar.castShadow = true;
+    pillar.receiveShadow = true;
+    group.add(pillar);
+  }
+
+  const roofGeo = new THREE.BoxGeometry(13.2, 0.22, 6.4);
+  const roof = new THREE.Mesh(roofGeo, shadeMat);
+  roof.position.set(0, 3.42, -4.55);
+  roof.rotation.x = 0.055;
+  roof.castShadow = true;
+  roof.receiveShadow = true;
+  group.add(roof);
+
+  // Decorative wooden cross-beams beneath pergola overhang
+  const beamGeo = new THREE.BoxGeometry(13.4, 0.16, 0.18);
+  for (const bz of [-7.0, -4.5, -2.0]) {
+    const beam = new THREE.Mesh(beamGeo, timberMat);
+    beam.position.set(0, 3.22, bz);
+    beam.castShadow = true;
+    group.add(beam);
+  }
+
+  // Prominent Arabic signboard ("إسطبل الخيول") on front fascia & rear
+  const signGeo = new THREE.PlaneGeometry(4.4, 1.15);
+  const signFront = new THREE.Mesh(signGeo, signMat);
+  signFront.position.set(0, 3.92, -1.35);
+  const signBack = new THREE.Mesh(signGeo, signMat);
+  signBack.position.set(0, 3.92, -7.52);
+  signBack.rotation.y = Math.PI;
+  group.add(signFront, signBack);
+
+  // Warm hanging brass lanterns illuminating the stalls & entrance
+  const lanternBodyGeo = new THREE.CylinderGeometry(0.11, 0.13, 0.28, 8);
+  const lanternCapGeo = new THREE.ConeGeometry(0.18, 0.14, 8);
+  const chainGeo = new THREE.CylinderGeometry(0.015, 0.015, 0.42, 6);
+  for (const lx of [-3.9, 0, 3.9]) {
+    const chain = new THREE.Mesh(chainGeo, brassMat);
+    chain.position.set(lx, 3.0, -1.95);
+    const body = new THREE.Mesh(lanternBodyGeo, lanternGlowMat);
+    body.position.set(lx, 2.72, -1.95);
+    const cap = new THREE.Mesh(lanternCapGeo, brassMat);
+    cap.position.set(lx, 2.9, -1.95);
+    group.add(chain, body, cap);
+  }
+
+  // Shaded Wooden Corral Fence (open 5.8m front gate facing +Z so horses & players ride freely)
+  const fencePostGeo = new THREE.CylinderGeometry(0.09, 0.11, 1.48, 7);
+  const railGeoLong = new THREE.BoxGeometry(0.08, 0.11, 10.2);
+  const railGeoFront = new THREE.BoxGeometry(4.4, 0.11, 0.08);
+
+  const addFencePost = (px: number, pz: number): void => {
+    const p = new THREE.Mesh(fencePostGeo, timberMat);
+    p.position.set(px, 0.66, pz);
+    p.castShadow = true;
+    p.receiveShadow = true;
+    group.add(p);
+  };
+
+  // Left & right corral fence sides (z = -1.8 to +8.4)
+  for (const sideX of [-7.4, 7.4]) {
+    for (const pz of [-1.8, 0.75, 3.3, 5.85, 8.4]) addFencePost(sideX, pz);
+    for (const ry of [0.58, 1.12]) {
+      const rail = new THREE.Mesh(railGeoLong, plankMat);
+      rail.position.set(sideX, ry, 3.3);
+      rail.castShadow = true;
+      group.add(rail);
+    }
+  }
+  // Front left & right wings leaving wide open gateway between x = -3.0 and x = +3.0
+  for (const wingSign of [-1, 1]) {
+    addFencePost(wingSign * 5.2, 8.4);
+    addFencePost(wingSign * 3.0, 8.4);
+    for (const ry of [0.58, 1.12]) {
+      const rail = new THREE.Mesh(railGeoFront, plankMat);
+      rail.position.set(wingSign * 5.2, ry, 8.4);
+      rail.castShadow = true;
+      group.add(rail);
+    }
+  }
+
+  // Golden Hay Bales stacked beside the shelter & corral
+  const hayGeo = new THREE.BoxGeometry(1.15, 0.56, 0.68);
+  const twineGeo = new THREE.BoxGeometry(1.17, 0.58, 0.04);
+  const hayPlacements: Array<[number, number, number, number]> = [
+    [-4.8, 0.28, -5.8, 0.06],
+    [-4.6, 0.28, -5.0, -0.09],
+    [-4.7, 0.84, -5.4, 0.14],
+    [5.8, 0.28, 1.4, 0.22],
+    [5.9, 0.28, 2.2, -0.12],
+    [5.85, 0.84, 1.8, 0.05],
+  ];
+  for (const [hx, hy, hz, hRot] of hayPlacements) {
+    const bale = new THREE.Mesh(hayGeo, hayMat);
+    bale.position.set(hx, hy, hz);
+    bale.rotation.y = hRot;
+    bale.castShadow = true;
+    bale.receiveShadow = true;
+    const band1 = new THREE.Mesh(twineGeo, twineMat);
+    band1.position.z = -0.18;
+    const band2 = new THREE.Mesh(twineGeo, twineMat);
+    band2.position.z = 0.18;
+    bale.add(band1, band2);
+    group.add(bale);
+  }
+
+  // Stone/Timber Water Trough with shimmering water surface
+  const troughBaseGeo = new THREE.BoxGeometry(2.3, 0.62, 0.92);
+  const troughMesh = new THREE.Mesh(troughBaseGeo, stoneMat);
+  troughMesh.position.set(-5.3, 0.3, 4.6);
+  troughMesh.rotation.y = 0.08;
+  troughMesh.castShadow = true;
+  troughMesh.receiveShadow = true;
+  const waterGeo = new THREE.PlaneGeometry(1.96, 0.64);
+  waterGeo.rotateX(-Math.PI / 2);
+  const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+  waterMesh.position.y = 0.32;
+  troughMesh.add(waterMesh);
+  group.add(troughMesh);
+
+  // Wooden Hitching Posts outside the open corral gate
+  const hitchPostGeo = new THREE.CylinderGeometry(0.08, 0.095, 1.24, 7);
+  const hitchBarGeo = new THREE.CylinderGeometry(0.055, 0.055, 3.1, 7);
+  hitchBarGeo.rotateZ(Math.PI / 2);
+  for (const hx of [-5.2, 5.2]) {
+    const p1 = new THREE.Mesh(hitchPostGeo, timberMat);
+    p1.position.set(hx - 1.35, 0.58, 10.1);
+    p1.castShadow = true;
+    const p2 = new THREE.Mesh(hitchPostGeo, timberMat);
+    p2.position.set(hx + 1.35, 0.58, 10.1);
+    p2.castShadow = true;
+    const bar = new THREE.Mesh(hitchBarGeo, plankMat);
+    bar.position.set(hx, 1.05, 10.1);
+    bar.castShadow = true;
+    group.add(p1, p2, bar);
+  }
+
+  // Tall Desert Landmark Mast & Waving Amber-Gold Banner so Stable is visible from dunes
+  const mastGeo = new THREE.CylinderGeometry(0.055, 0.095, 11.4, 8);
+  const mast = new THREE.Mesh(mastGeo, timberMat);
+  mast.position.set(6.5, 5.65, -1.6);
+  mast.castShadow = true;
+  group.add(mast);
+
+  const bannerGeo = new THREE.PlaneGeometry(2.3, 0.95, 6, 1);
+  bannerGeo.translate(1.15, 0, 0);
+  const bannerMat = new THREE.MeshStandardMaterial({
+    color: '#d97706',
+    roughness: 0.62,
+    side: THREE.DoubleSide,
+  });
+  const banner = new THREE.Mesh(bannerGeo, bannerMat);
+  banner.position.set(6.5, 10.65, -1.6);
+  group.add(banner);
+
+  disposables.push(
+    adobeMat,
+    adobeTrimMat,
+    timberMat,
+    plankMat,
+    shadeMat,
+    hayMat,
+    twineMat,
+    stoneMat,
+    waterMat,
+    brassMat,
+    lanternGlowMat,
+    signTex,
+    signMat,
+    padGeo,
+    backWallGeo,
+    sideWallGeo,
+    stallDivGeo,
+    pillarGeo,
+    roofGeo,
+    beamGeo,
+    signGeo,
+    lanternBodyGeo,
+    lanternCapGeo,
+    chainGeo,
+    fencePostGeo,
+    railGeoLong,
+    railGeoFront,
+    hayGeo,
+    twineGeo,
+    troughBaseGeo,
+    waterGeo,
+    hitchPostGeo,
+    hitchBarGeo,
+    mastGeo,
+    bannerGeo,
+    bannerMat,
+  );
+
+  return {
+    update(time: number) {
+      lanternGlowMat.emissiveIntensity = 1.35 + 0.28 * Math.sin(time * 4.2);
+      banner.rotation.y = Math.sin(time * 2.8 + 0.4) * 0.26;
     },
   };
 }
@@ -725,7 +1345,7 @@ function createWorkshopBuilding(
  * Clear arid blue zenith fading smoothly through pale dusty sky into warm sand-haze horizon
  * that matches scene.fog identically (no fiery orange horizon wall).
  */
-function createDesertSky(sunDirection: THREE.Vector3): THREE.Mesh {
+function createDesertSky(sunDirection: THREE.Vector3, horizonHazeHex: string): THREE.Mesh {
   const skyGeo = new THREE.SphereGeometry(900, 32, 24);
   const skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
@@ -735,7 +1355,7 @@ function createDesertSky(sunDirection: THREE.Vector3): THREE.Mesh {
       uSunDir: { value: sunDirection.clone().normalize() },
       uZenithColor: { value: new THREE.Color('#4a7eb0') },
       uMidSkyColor: { value: new THREE.Color('#9ec0d8') },
-      uHorizonColor: { value: new THREE.Color(HORIZON_HAZE_HEX) },
+      uHorizonColor: { value: new THREE.Color(horizonHazeHex) },
       uSunColor: { value: new THREE.Color('#fff9eb') },
     },
     vertexShader: /* glsl */ `
@@ -781,21 +1401,27 @@ function createDesertSky(sunDirection: THREE.Vector3): THREE.Mesh {
 export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
   const disposables: Array<{ dispose(): void }> = [];
   let isDisposed = false;
+  const sandTheme = getActiveSandTheme();
+  const harmonizedFogHex = getHarmonizedFogColorHex();
+  const baseThemeRepeat =
+    sandTheme.mode === 'red_sand' ? SAND_TERRAIN_CONFIG.terrainRepeat : sandTheme.textureRepeat;
+  const primaryRepeat = Math.max(8, baseThemeRepeat * SAND_TERRAIN_CONFIG.tilingRepeatMultiplier);
+  const detailRepeat = primaryRepeat * SAND_TERRAIN_CONFIG.detailRepeatRatio;
 
   // Natural mid-afternoon / late-afternoon desert sun (~26 deg elevation) for crisp dune relief without harsh glare
   const sunDirection = new THREE.Vector3(-0.74, 0.46, -0.49).normalize();
 
   // Matching FogExp2 & background so distant dunes dissolve organically into desert horizon haze
-  scene.fog = new THREE.FogExp2(HORIZON_HAZE_HEX, 0.0048);
-  scene.background = new THREE.Color(HORIZON_HAZE_HEX);
+  scene.fog = new THREE.FogExp2(harmonizedFogHex, 0.0048 * SAND_TERRAIN_CONFIG.fogDensityMultiplier);
+  scene.background = new THREE.Color(harmonizedFogHex);
 
   // Sky dome
-  const skyMesh = createDesertSky(sunDirection);
+  const skyMesh = createDesertSky(sunDirection, harmonizedFogHex);
   scene.add(skyMesh);
   disposables.push(skyMesh.geometry, skyMesh.material as THREE.Material);
 
   // Balanced desert daylight: cool sky fill into dune shadow troughs + warm sand ground bounce
-  const hemiLight = new THREE.HemisphereLight('#c8dff2', '#b6976c', 0.92);
+  const hemiLight = new THREE.HemisphereLight('#c8dff2', sandTheme.hemiGroundHex, 0.94);
   scene.add(hemiLight);
 
   const sunLight = new THREE.DirectionalLight('#fff5e0', 1.85);
@@ -824,11 +1450,11 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
   const vertexCount = posAttr.count;
   const colors = new Float32Array(vertexCount * 3);
 
-  // Subtle neutral-warm macro variation so /textures/sand/color.jpg looks organic across wide dunes
-  const colFirm = new THREE.Color('#e2dbd0');
-  const colGold = new THREE.Color('#f7f3ec');
+  // Very gentle sunlit macro variation kept near white (#f3ece5..#ffffff) so neither sand nor grass maps wash out
+  const colFirm = new THREE.Color('#f4eee8');
+  const colGold = new THREE.Color('#fcf8f3');
   const colCrest = new THREE.Color('#ffffff');
-  const colSlip = new THREE.Color('#dbd0c0');
+  const colSlip = new THREE.Color('#efe5db');
   const tmpColor = new THREE.Color();
 
   for (let i = 0; i < vertexCount; i++) {
@@ -855,40 +1481,326 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
   terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   terrainGeo.setAttribute('uv1', terrainGeo.attributes.uv.clone());
   terrainGeo.computeVertexNormals();
+  terrainGeo.computeTangents();
 
   const textureLoader = new THREE.TextureLoader();
 
-  // Matte dry desert sand PBR material: high roughness + low specularIntensity eliminates plastic sheen
+  // Procedural seamless sand-ripple + fine quartz grain normalMap & varied roughnessMap
+  const proceduralSandMaps = createProceduralSandDetailMaps(primaryRepeat);
+  disposables.push(proceduralSandMaps.normalMap, proceduralSandMaps.roughnessMap);
+
+  // Tactile desert sand PBR material: varied roughnessMap + crisp normalMap + bumpMap relief
+  // lets directional sunlight carve dune crests, wind ripples, ground grit, and tire ruts.
   const terrainMat = new THREE.MeshPhysicalMaterial({
-    color: '#ffffff',
+    color: sandTheme.primaryTexturePath ? '#ffffff' : sandTheme.fallbackColorHex,
     vertexColors: true,
-    roughness: 0.97,
+    normalMap: proceduralSandMaps.normalMap,
+    normalScale: new THREE.Vector2(SAND_TERRAIN_CONFIG.normalScale, SAND_TERRAIN_CONFIG.normalScale),
+    roughnessMap: proceduralSandMaps.roughnessMap,
+    roughness: 0.94,
     metalness: 0.0,
-    specularIntensity: 0.08,
-    envMapIntensity: 0.15,
+    specularIntensity: 0.26,
+    envMapIntensity: 0.2,
   });
 
-  // Primary sand albedo texture (/textures/sand/color.jpg with SRGBColorSpace)
-  const sandColorMap = textureLoader.load(
-    '/textures/sand/color.jpg',
-    (tex) => {
-      if (isDisposed) {
-        tex.dispose();
-        return;
-      }
-      terrainMat.needsUpdate = true;
-    },
-    undefined,
-    () => {
-      if (!isDisposed) {
-        terrainMat.map = null;
-        terrainMat.color.set('#d8be92');
+  // Neutral 1x1 placeholder textures so custom samplers are always valid on frame 1
+  const neutralDetailTex = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+  neutralDetailTex.needsUpdate = true;
+  const neutralNormalTex = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
+  neutralNormalTex.needsUpdate = true;
+  disposables.push(neutralDetailTex, neutralNormalTex);
+
+  const detailUniforms = {
+    uGrassMap: { value: neutralDetailTex as THREE.Texture },
+    uHasGrassMap: { value: 0.0 },
+    uGroundNormalMap: { value: neutralNormalTex as THREE.Texture },
+    uHasGroundNormal: { value: 0.0 },
+    uDetailRepeatRatio: { value: SAND_TERRAIN_CONFIG.detailRepeatRatio },
+    uSandGrassBlend: { value: clamp(SAND_TERRAIN_CONFIG.sandGrassBlend, 0, 1) },
+    uGrassSlopeMax: { value: clamp(SAND_TERRAIN_CONFIG.grassSlopeMax, 0.01, 0.45) },
+    uDetailBlendStrength: { value: clamp(SAND_TERRAIN_CONFIG.detailBlendStrength, 0, 0.4) },
+    uWindRippleStrength: { value: clamp(SAND_TERRAIN_CONFIG.windRippleStrength, 0, 0.16) },
+    uMicroDetailRepeat: { value: SAND_TERRAIN_CONFIG.microDetailRepeatMultiplier },
+    uMicroDetailNormalStrength: { value: SAND_TERRAIN_CONFIG.microDetailNormalStrength },
+    uGroundNormalBoost: { value: SAND_TERRAIN_CONFIG.groundNormalBoost },
+  };
+
+  // Seamless world-space height / slope / multi-octave noise sand-to-grass blend (kept intact)
+  // paired with multi-layer tangent-space normal blending (sand ripples + high-frequency close-up
+  // micro-grain + ground_detail Sobel normal + combined bumpMap) and dynamic roughness contrast.
+  terrainMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uGrassMap = detailUniforms.uGrassMap;
+    shader.uniforms.uHasGrassMap = detailUniforms.uHasGrassMap;
+    shader.uniforms.uGroundNormalMap = detailUniforms.uGroundNormalMap;
+    shader.uniforms.uHasGroundNormal = detailUniforms.uHasGroundNormal;
+    shader.uniforms.uDetailRepeatRatio = detailUniforms.uDetailRepeatRatio;
+    shader.uniforms.uSandGrassBlend = detailUniforms.uSandGrassBlend;
+    shader.uniforms.uGrassSlopeMax = detailUniforms.uGrassSlopeMax;
+    shader.uniforms.uDetailBlendStrength = detailUniforms.uDetailBlendStrength;
+    shader.uniforms.uWindRippleStrength = detailUniforms.uWindRippleStrength;
+    shader.uniforms.uMicroDetailRepeat = detailUniforms.uMicroDetailRepeat;
+    shader.uniforms.uMicroDetailNormalStrength = detailUniforms.uMicroDetailNormalStrength;
+    shader.uniforms.uGroundNormalBoost = detailUniforms.uGroundNormalBoost;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vTerrainWorldPos;
+        varying float vTerrainNormalY;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vTerrainWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        vTerrainNormalY = normalize(mat3(modelMatrix) * objectNormal).y;`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <map_pars_fragment>',
+        `#include <map_pars_fragment>
+        varying vec3 vTerrainWorldPos;
+        varying float vTerrainNormalY;
+        uniform sampler2D uGrassMap;
+        uniform float uHasGrassMap;
+        uniform sampler2D uGroundNormalMap;
+        uniform float uHasGroundNormal;
+        uniform float uDetailRepeatRatio;
+        uniform float uSandGrassBlend;
+        uniform float uGrassSlopeMax;
+        uniform float uDetailBlendStrength;
+        uniform float uWindRippleStrength;
+        uniform float uMicroDetailRepeat;
+        uniform float uMicroDetailNormalStrength;
+        uniform float uGroundNormalBoost;
+
+        float kashtHash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float kashtNoise2D(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = kashtHash21(i);
+          float b = kashtHash21(i + vec2(1.0, 0.0));
+          float c = kashtHash21(i + vec2(0.0, 1.0));
+          float d = kashtHash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }`,
+      )
+      .replace(
+        '#include <map_fragment>',
+        `float kashtGrassWeight = 0.0;
+        #ifdef USE_MAP
+          // Anti-tiling dual-scale desert sand sample eliminates checkerboard seams across wide dunes
+          vec2 sandMacroUv = vec2(vMapUv.x * 0.37 - vMapUv.y * 0.14, vMapUv.x * 0.14 + vMapUv.y * 0.37) + vec2(0.19, 0.43);
+          vec4 sandBase = texture2D(map, vMapUv);
+          vec4 sandMacro = texture2D(map, sandMacroUv);
+          vec3 sandCol = mix(sandBase.rgb, sandMacro.rgb, 0.22);
+
+          vec3 blendedCol = sandCol;
+
+          if (uHasGrassMap > 0.5) {
+            vec2 gUv1 = vMapUv * uDetailRepeatRatio;
+            vec2 gUv2 = vec2(gUv1.x * 0.53 + gUv1.y * 0.21, -gUv1.x * 0.21 + gUv1.y * 0.53) + vec2(0.31, 0.17);
+            vec3 grassCol = mix(texture2D(uGrassMap, gUv1).rgb, texture2D(uGrassMap, gUv2).rgb, 0.28);
+            float detailLuma = dot(grassCol, vec3(0.299, 0.587, 0.114));
+
+            // Multi-octave world noise for natural feathered desert flats/hollows vegetation patches
+            float nMacro = kashtNoise2D(vTerrainWorldPos.xz * 0.022);
+            float nMid = kashtNoise2D(vTerrainWorldPos.xz * 0.068 + vec2(13.7, 9.2));
+            float patchNoise = nMacro * 0.68 + nMid * 0.32;
+
+            // Pure sand on steep dunes & crests; soft feathered grass/ground in lower flats & hollows
+            float slope = clamp(1.0 - vTerrainNormalY, 0.0, 1.0);
+            float slopeMask = 1.0 - smoothstep(uGrassSlopeMax * 0.25, uGrassSlopeMax, slope);
+            float heightBias = (patchNoise - 0.5) * 3.2;
+            float heightMask = 1.0 - smoothstep(-2.4, 3.4, vTerrainWorldPos.y + heightBias);
+            float patchMask = smoothstep(0.32, 0.74, patchNoise + (detailLuma - 0.46) * 0.24);
+
+            kashtGrassWeight = clamp(slopeMask * heightMask * patchMask * uSandGrassBlend, 0.0, 0.85);
+
+            // Preserve subtle desaturated grit relief on pure sandy areas without tinting dunes green
+            float sandGrit = 1.0 + (detailLuma - 0.48) * uDetailBlendStrength * (1.0 - kashtGrassWeight);
+            sandCol *= clamp(sandGrit, 0.88, 1.12);
+
+            blendedCol = mix(sandCol, grassCol, kashtGrassWeight);
+          }
+
+          // Subtle wind-blown desert ripples + crisp close-up micro-grain albedo modulation
+          if (uWindRippleStrength > 0.001) {
+            float rippleWave = sin(vMapUv.x * 22.0 + vMapUv.y * 8.5 + sin(vMapUv.y * 5.2) * 1.4);
+            blendedCol *= (1.0 + rippleWave * uWindRippleStrength * (1.0 - kashtGrassWeight * 0.85));
+          }
+
+          diffuseColor.rgb *= blendedCol;
+        #endif`,
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+        // Keep grass/ground flats slightly more matte while sunlit dune ripple crests carve crisp highlights
+        roughnessFactor = clamp(mix(roughnessFactor, roughnessFactor + 0.06, kashtGrassWeight), 0.62, 0.96);`,
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        `#ifdef USE_NORMALMAP_OBJECTSPACE
+          normal = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;
+          #ifdef FLIP_SIDED
+            normal = - normal;
+          #endif
+          #ifdef DOUBLE_SIDED
+            normal = normal * faceDirection;
+          #endif
+          normal = normalize( normalMatrix * normal );
+        #elif defined( USE_NORMALMAP_TANGENTSPACE )
+          // 1. Primary wind-sculpted desert sand ripple & grain tangent-space normal
+          vec3 sandN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;
+          sandN.xy *= normalScale;
+
+          // 2. High-frequency close-up micro-grain normal pass so nearby terrain never blurs out
+          vec2 microUv = vec2(
+            vNormalMapUv.x * uMicroDetailRepeat + vNormalMapUv.y * (uMicroDetailRepeat * 0.27),
+            -vNormalMapUv.x * (uMicroDetailRepeat * 0.27) + vNormalMapUv.y * uMicroDetailRepeat
+          );
+          vec3 microN = texture2D( normalMap, microUv ).xyz * 2.0 - 1.0;
+          microN.xy *= (normalScale * uMicroDetailNormalStrength);
+          vec3 mapN = normalize( vec3( sandN.xy + microN.xy, max( 0.05, sandN.z * microN.z ) ) );
+
+          // 3. Blend Sobel-synthesized ground_detail normal (subtle grit on dunes, strong relief on grass flats)
+          if ( uHasGroundNormal > 0.5 ) {
+            vec2 gNormUv = vNormalMapUv * uDetailRepeatRatio;
+            vec3 groundN = texture2D( uGroundNormalMap, gNormUv ).xyz * 2.0 - 1.0;
+            groundN.xy *= (normalScale * uGroundNormalBoost);
+            float groundNWeight = mix( 0.24, 0.92, kashtGrassWeight );
+            mapN = normalize( vec3(
+              mix( mapN.xy, mapN.xy * 0.45 + groundN.xy, groundNWeight ),
+              max( 0.05, mapN.z * groundN.z )
+            ) );
+          }
+
+          normal = normalize( tbn * mapN );
+          #ifdef USE_BUMPMAP
+            // Apply bumpMap ON TOP of normalMap so fine grain & twigs add crisp screen-space relief
+            normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );
+          #endif
+        #elif defined( USE_BUMPMAP )
+          normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );
+        #endif`,
+      );
+  };
+  terrainMat.customProgramCacheKey = () => 'kasht_desert_sand_grass_relief_v3';
+
+  // Safe sand albedo texture loader (primary -> fallback texture -> solid baseline sand color)
+  const applyBaselineSandColor = (): void => {
+    if (isDisposed) return;
+    terrainMat.map = null;
+    terrainMat.color.set(sandTheme.fallbackColorHex);
+    terrainMat.needsUpdate = true;
+  };
+
+  const loadSandAlbedo = (url: string, fallbackUrl: string | null): void => {
+    const tex = textureLoader.load(
+      url,
+      (loadedTex) => {
+        if (isDisposed) {
+          loadedTex.dispose();
+          return;
+        }
+        configureTiledTexture(loadedTex, primaryRepeat, true);
+        terrainMat.map = loadedTex;
+        terrainMat.color.set('#ffffff');
         terrainMat.needsUpdate = true;
-      }
-    },
-  );
-  configureTiledTexture(sandColorMap, SAND_TEXTURE_REPEAT, true);
-  terrainMat.map = sandColorMap;
+      },
+      undefined,
+      () => {
+        if (isDisposed) return;
+        console.warn(`[desert-offroad] Sand texture unavailable at ${url}; using fallback.`);
+        if (fallbackUrl) {
+          loadSandAlbedo(fallbackUrl, null);
+        } else {
+          applyBaselineSandColor();
+        }
+      },
+    );
+    configureTiledTexture(tex, primaryRepeat, true);
+    terrainMat.map = tex;
+    disposables.push(tex);
+  };
+
+  if (sandTheme.primaryTexturePath) {
+    loadSandAlbedo(sandTheme.primaryTexturePath, sandTheme.fallbackTexturePath);
+  }
+
+  // Secondary ground/grass texture (`forrest_ground_01_diff_1k.jpg`) -> sRGB color blend + Sobel normalMap + linear bumpMap
+  if (sandTheme.detailTexturePath) {
+    const detailUrl = sandTheme.detailTexturePath;
+    const detailTex = textureLoader.load(
+      detailUrl,
+      (loadedDetail) => {
+        if (isDisposed) {
+          loadedDetail.dispose();
+          return;
+        }
+        configureTiledTexture(loadedDetail, detailRepeat, true);
+        detailUniforms.uGrassMap.value = loadedDetail;
+        detailUniforms.uHasGrassMap.value = 1.0;
+
+        // Synthesize a crisp tangent-space normalMap from ground_detail luminance gradients
+        const groundNormalTex = createNormalMapFromImage(loadedDetail.image, detailRepeat, 2.9);
+        if (groundNormalTex) {
+          detailUniforms.uGroundNormalMap.value = groundNormalTex;
+          detailUniforms.uHasGroundNormal.value = 1.0;
+          disposables.push(groundNormalTex);
+        }
+
+        // Share image buffer for linear-space bumpMap relief layered on top of normalMap
+        const bumpTex = new THREE.Texture(loadedDetail.image);
+        configureTiledTexture(bumpTex, detailRepeat, false);
+        terrainMat.bumpMap = bumpTex;
+        terrainMat.bumpScale = SAND_TERRAIN_CONFIG.bumpScale;
+        terrainMat.needsUpdate = true;
+        disposables.push(bumpTex);
+      },
+      undefined,
+      () => {
+        if (!isDisposed) {
+          console.warn(
+            `[desert-offroad] Secondary grass/ground texture unavailable at ${detailUrl}; continuing with pure sand.`,
+          );
+        }
+      },
+    );
+    disposables.push(detailTex);
+  }
+
+  // Optional normal map (`/textures/sand/normal.jpg` if added later) automatically boosts normalMap relief
+  void fetch('/textures/sand/normal.jpg', { method: 'HEAD' })
+    .then((res) => {
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!res.ok || !contentType.startsWith('image/') || isDisposed) return;
+      const sandNormalMap = textureLoader.load('/textures/sand/normal.jpg', (tex) => {
+        if (isDisposed) {
+          tex.dispose();
+          return;
+        }
+        configureTiledTexture(tex, primaryRepeat, false);
+        terrainMat.normalMap = tex;
+        terrainMat.normalScale = new THREE.Vector2(
+          SAND_TERRAIN_CONFIG.normalScale,
+          SAND_TERRAIN_CONFIG.normalScale,
+        );
+        terrainMat.needsUpdate = true;
+      });
+      disposables.push(sandNormalMap);
+    })
+    .catch(() => {
+      // Optional normal map absent; bumpMap relief stays active
+    });
 
   // Optional /textures/sand/ao.jpg if present (normal.jpg & roughness.jpg not required)
   void fetch('/textures/sand/ao.jpg', { method: 'HEAD' })
@@ -902,7 +1814,7 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
           tex.dispose();
           return;
         }
-        configureTiledTexture(tex, SAND_TEXTURE_REPEAT, false);
+        configureTiledTexture(tex, primaryRepeat, false);
         terrainMat.aoMap = tex;
         terrainMat.aoMapIntensity = 0.85;
         terrainMat.needsUpdate = true;
@@ -917,9 +1829,9 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
   terrainMesh.receiveShadow = true;
   terrainMesh.castShadow = true;
   scene.add(terrainMesh);
-  disposables.push(terrainGeo, terrainMat, sandColorMap);
+  disposables.push(terrainGeo, terrainMat);
 
-  // Physical 3D Desert Workshop / Garage building ("ورشة الكراج") & isolated "بيع الصيد" Hunting Kiosk
+  // Physical 3D Desert Workshop ("ورشة الكراج"), "بيع الصيد" Hunting Kiosk, & "إسطبل الخيول" Stable
   const workshop = createWorkshopBuilding(scene, disposables);
   let huntingKiosk: { update(time: number): void } | null = null;
   try {
@@ -928,11 +1840,18 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
     console.error('[desert-offroad] Failed to initialize "بيع الصيد" kiosk; continuing without kiosk mesh.', err);
     huntingKiosk = null;
   }
+  let desertStable: { update(time: number): void } | null = null;
+  try {
+    desertStable = createDesertStable(scene, disposables);
+  } catch (err) {
+    console.error('[desert-offroad] Failed to initialize "إسطبل الخيول" stable; continuing without stable mesh.', err);
+    desertStable = null;
+  }
 
   // Subtle distant horizon desert floor skirt below the outer dune rim so fog transition has zero seam
   const skirtGeo = new THREE.RingGeometry(WORLD_RADIUS - 2, 860, 64);
   skirtGeo.rotateX(-Math.PI / 2);
-  const skirtMat = new THREE.MeshLambertMaterial({ color: '#d8c5a0' });
+  const skirtMat = new THREE.MeshLambertMaterial({ color: sandTheme.skirtColorHex });
   const skirtMesh = new THREE.Mesh(skirtGeo, skirtMat);
   skirtMesh.position.y = 12;
   scene.add(skirtMesh);
@@ -1130,6 +2049,14 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
         } catch (err) {
           console.error('[desert-offroad] Hunting kiosk update failed; disabling kiosk animation.', err);
           huntingKiosk = null;
+        }
+      }
+      if (desertStable) {
+        try {
+          desertStable.update(time);
+        } catch (err) {
+          console.error('[desert-offroad] Desert stable update failed; disabling stable animation.', err);
+          desertStable = null;
         }
       }
 

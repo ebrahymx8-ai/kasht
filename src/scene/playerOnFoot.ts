@@ -14,6 +14,7 @@ import type { RockObstacle, VehicleState } from '../lib/vehiclePhysics.ts';
 import { createPlayerWeaponRig, type PlayerWeaponRig } from '../game/weaponMeshes.ts';
 import {
   applyCharacterSpaceBoneRotation,
+  applyHorseRiderPose,
   applySeatedHumanoidPose,
   captureHumanoidRigBones,
   configureHumanoidBodyForSeat,
@@ -630,6 +631,37 @@ export class PlayerOnFootController {
     this.state.canReenterVehicle = false;
     this.state.canAdjustOwnTires = false;
     this.syncSeatedInCabin(seatPos, vehicleQuat, seatScale, false, 0);
+  }
+
+  /** Locks local player visibly seated in an Arabian horse saddle with equestrian rein pose */
+  public setMountedOnHorse(
+    saddlePos: THREE.Vector3,
+    saddleQuat: THREE.Quaternion,
+    horseHeading: number,
+    steer = 0,
+  ): void {
+    this.state.active = true;
+    this.state.x = saddlePos.x;
+    this.state.y = saddlePos.y;
+    this.state.z = saddlePos.z;
+    this.state.heading = horseHeading;
+    this.state.canReenterVehicle = false;
+    this.state.canAdjustOwnTires = false;
+
+    this.isSeatedInCabin = true;
+    this.seatedIsDriver = true;
+    this.seatedScale = 0.96;
+    this.seatedSteerAngle = steer;
+    this.shadowRing.visible = false;
+    this.weaponRig.mountGroup.visible = false;
+
+    this.root.visible = true;
+    this.root.position.copy(saddlePos);
+    this.root.quaternion.copy(saddleQuat);
+    configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, 0.96);
+    if (this.glbAvatarWrap && this.rigBones) {
+      applyHorseRiderPose(this.glbAvatarWrap, this.rigBones, steer);
+    }
   }
 
   private resolveOrientedBox(box: OrientedBoxObstacle): void {

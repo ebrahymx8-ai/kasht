@@ -20,10 +20,15 @@
 html,
 body,
 #app {
-  width: 100vw;
-  height: 100vh;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 100vw;
+  min-height: 100vh;
   width: 100dvw;
   height: 100dvh;
+  margin: 0;
+  padding: 0;
   overflow: hidden;
   overscroll-behavior: none;
   background: #e3d5ba;
@@ -35,9 +40,11 @@ body,
 }
 
 #scene-canvas {
+  position: fixed;
+  inset: 0;
   display: block;
-  width: 100%;
-  height: 100%;
+  width: 100% !important;
+  height: 100% !important;
   touch-action: none;
 }
 
@@ -801,11 +808,118 @@ kbd {
   line-height: 1.25;
 }
 
+/* Subtle Stable Landmark Marker (Top-Left) */
+.stable-marker {
+  position: fixed;
+  top: 14px;
+  left: 14px;
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: rgba(20, 16, 12, 0.72);
+  border: 1px solid rgba(245, 176, 65, 0.38);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #f6ead6;
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.stable-arrow {
+  display: inline-block;
+  color: #f5b041;
+  font-size: 12px;
+  line-height: 1;
+  transition: transform 0.08s linear;
+}
+
+.stable-label {
+  font-weight: 600;
+}
+
+.stable-dist {
+  color: #fde68a;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Compact Horseback Riding Stamina & Gait HUD (Bottom-Center above hints) */
+.horse-hud {
+  position: fixed;
+  left: 14px;
+  bottom: 14px;
+  z-index: 20;
+  width: 235px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  background: rgba(20, 16, 12, 0.8);
+  border: 1px solid rgba(245, 176, 65, 0.42);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #f7efe2;
+  pointer-events: none;
+}
+
+.horse-hud-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.horse-hud-name {
+  font-size: 14px;
+  color: #fde68a;
+}
+
+.horse-hud-gait {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(245, 176, 65, 0.18);
+  border: 1px solid rgba(245, 176, 65, 0.4);
+  color: #f9d98c;
+}
+
+.horse-hud-speed {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.horse-stamina-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.horse-stamina-track {
+  height: 7px;
+}
+
+.horse-stamina-fill {
+  width: 100%;
+  background: linear-gradient(90deg, #d97706, #fbbf24);
+}
+
+.horse-hud-hint {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 /* Bottom-Right Compact Arabic Controls Hint */
 #controls-hint {
   position: fixed;
   right: 14px;
   bottom: 14px;
+  max-width: calc(100vw - 28px);
   display: flex;
   flex-wrap: wrap;
   gap: 8px 14px;
@@ -1918,8 +2032,21 @@ kbd {
   color: #ffffff;
 }
 
-/* Mobile / Touch Viewports: Strip ALL Keyboard UI, Enforce Touch Deck & Ultra-Compact Telemetry */
-@media (pointer: coarse), (hover: none), (max-width: 950px), (max-height: 540px) {
+.mobile-touch-controls[hidden] {
+  display: none !important;
+}
+
+html.is-touch-device .mobile-touch-controls:not([hidden]) {
+  display: block;
+}
+
+html.is-touch-device #controls-hint,
+html.is-touch-device #hunting-bar {
+  display: none !important;
+}
+
+/* Actual Touch / Mobile Devices ONLY (never triggered by resizing a desktop window narrow) */
+@media (hover: none) and (pointer: coarse) {
   html,
   body,
   #app {
@@ -2071,9 +2198,30 @@ kbd {
   .ride-offer-banner {
     bottom: calc(118px + env(safe-area-inset-bottom));
   }
+
+  .stable-marker {
+    top: max(6px, env(safe-area-inset-top));
+    left: max(10px, env(safe-area-inset-left));
+    padding: 4px 8px;
+    font-size: 10px;
+    gap: 5px;
+  }
+
+  .horse-hud {
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: calc(156px + env(safe-area-inset-bottom));
+    width: 196px;
+    padding: 6px 10px;
+    gap: 4px;
+  }
+
+  .horse-hud-hint {
+    display: none;
+  }
 }
 
-@media (max-height: 450px) and (pointer: coarse), (max-height: 450px) and (max-width: 950px) {
+@media (max-height: 450px) and (hover: none) and (pointer: coarse) {
   .touch-dpad {
     grid-template-columns: repeat(3, 46px);
     grid-template-rows: repeat(3, 40px);

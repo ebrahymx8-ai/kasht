@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { clamp, sampleDuneHeight, sampleDuneNormal } from '../lib/terrain.ts';
 import type { VehicleState } from '../lib/vehiclePhysics.ts';
+import { getActiveSandTheme, getHarmonizedDustColorHex } from './desertEnvironment.ts';
 
 interface TrackSample {
   left: THREE.Vector3;
@@ -379,15 +380,16 @@ interface DustParticle {
 }
 
 function createDustSpriteTexture(): THREE.CanvasTexture {
+  const theme = getActiveSandTheme();
   const size = 64;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
   const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
-  grad.addColorStop(0, 'rgba(214, 188, 150, 0.48)');
-  grad.addColorStop(0.5, 'rgba(198, 171, 132, 0.2)');
-  grad.addColorStop(1, 'rgba(188, 160, 122, 0.0)');
+  grad.addColorStop(0, theme.dustSpriteInnerRgba);
+  grad.addColorStop(0.5, theme.dustSpriteMidRgba);
+  grad.addColorStop(1, theme.dustSpriteOuterRgba);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
   const tex = new THREE.CanvasTexture(canvas);
@@ -406,7 +408,7 @@ export class SandDustSystem {
   private readonly material: THREE.PointsMaterial;
   private readonly texture: THREE.CanvasTexture;
   private readonly points: THREE.Points;
-  private readonly dustColor = new THREE.Color('#c2a57d');
+  private readonly dustColor = new THREE.Color(getHarmonizedDustColorHex());
   private spawnAccum = 0;
 
   constructor(scene: THREE.Scene) {

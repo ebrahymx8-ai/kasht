@@ -30,6 +30,7 @@ import { SandDustSystem, TireTrackSystem } from './scene/effects.ts';
 import { AiBotManager } from './scene/aiBots.ts';
 import { TowSystem } from './scene/towSystem.ts';
 import { PlayerOnFootController } from './scene/playerOnFoot.ts';
+import { DesertHorseSystem, type HorseHudState } from './game/horses.ts';
 import { DesertHuntingSystem, type HuntingHudState } from './game/hunting.ts';
 import { MultiplayerManager, type MultiplayerHudState } from './game/multiplayer.ts';
 import { WeaponSystem, type WeaponHudState } from './game/weapons.ts';
@@ -182,7 +183,12 @@ function bootstrap(): void {
       powerPreference: 'high-performance',
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(Math.max(1, window.innerWidth), Math.max(1, window.innerHeight));
+    // Never write hardcoded pixel style.width/height onto #scene-canvas (CSS inset: 0; 100% fills viewport cleanly)
+    renderer.setSize(
+      Math.max(1, canvas.clientWidth || window.innerWidth),
+      Math.max(1, canvas.clientHeight || window.innerHeight),
+      false,
+    );
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -241,7 +247,8 @@ function bootstrap(): void {
   const towSystem = new TowSystem(scene, aiBots, progress);
   const onFoot = new PlayerOnFootController(scene);
 
-  // Hunting, weapon & online multiplayer systems are initialized AFTER initial vehicle spawn inside try/catch guards
+  // Hunting, horses, weapon & online multiplayer systems are initialized AFTER initial vehicle spawn inside try/catch guards
+  let horseSystem: DesertHorseSystem | null = null;
   let huntingSystem: DesertHuntingSystem | null = null;
   let weaponSystem: WeaponSystem | null = null;
   let huntingShop: HuntingShopController | null = null;
@@ -301,21 +308,24 @@ function bootstrap(): void {
     onFoot.setAimPitch(footAimPitch);
   };
 
+  const isFreeOnFoot = (): boolean =>
+    onFoot.state.active && !horseSystem?.isMounted() && !multiplayer?.isLocalPassenger();
+
   // Mouse look (PointerLock + drag + free-cursor fallback), left-click shoot & Right-Click scope toggle
   window.addEventListener('pointerdown', (e) => {
-    if (e.button === 2 && onFoot.state.active && !isAnyModalOpen()) {
+    if (e.button === 2 && isFreeOnFoot() && !isAnyModalOpen()) {
       e.preventDefault();
       handleToggleScope();
     }
   });
   window.addEventListener('contextmenu', (e) => {
-    if (onFoot.state.active && !isAnyModalOpen()) {
+    if (isFreeOnFoot() && !isAnyModalOpen()) {
       e.preventDefault();
     }
   });
   canvas.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 && e.pointerType !== 'touch') return;
-    if (onFoot.state.active && !isAnyModalOpen() && e.pointerType !== 'touch') {
+    if (isFreeOnFoot() && !isAnyModalOpen() && e.pointerType !== 'touch') {
       if (isCanvasPointerLocked()) {
         // Immediate shot while pointer-locked
         handleFireWeapon();
@@ -337,7 +347,7 @@ function bootstrap(): void {
       e.pointerType !== 'touch' &&
       e.button === 0 &&
       pointerDragDist < 6 &&
-      onFoot.state.active &&
+      isFreeOnFoot() &&
       !isAnyModalOpen()
     ) {
       handleFireWeapon();
@@ -353,19 +363,19 @@ function bootstrap(): void {
   });
   window.addEventListener('pointermove', (e) => {
     // 1. On-foot PointerLock mouse look (direct movementX/movementY -> turns /models/player.glb)
-    if (onFoot.state.active && !isAnyModalOpen() && isCanvasPointerLocked()) {
+    if (isFreeOnFoot() && !isAnyModalOpen() && isCanvasPointerLocked()) {
       applyOnFootMouseDelta(e.movementX, e.movementY);
       return;
     }
 
-    // 2. Active canvas drag (driving orbit OR on-foot drag aim, multi-touch safe by pointerId)
+    // 2. Active canvas drag (driving/horseback/passenger orbit OR on-foot drag aim, multi-touch safe by pointerId)
     if (isDragging && (dragPointerId === null || e.pointerId === dragPointerId)) {
       const dx = e.clientX - lastPointerX;
       const dy = e.clientY - lastPointerY;
       lastPointerX = e.clientX;
       lastPointerY = e.clientY;
       pointerDragDist += Math.hypot(dx, dy);
-      if (onFoot.state.active && !isAnyModalOpen()) {
+      if (isFreeOnFoot() && !isAnyModalOpen()) {
         applyOnFootMouseDelta(dx, dy);
       } else {
         userOrbitYaw -= dx * 0.006;
@@ -374,7 +384,7 @@ function bootstrap(): void {
     }
 
     // 3. On-foot free-cursor delta fallback (desktop mouse only; ignore touch & HUD/touch controls)
-    if (e.pointerType !== 'touch' && onFoot.state.active && !isAnyModalOpen()) {
+    if (e.pointerType !== 'touch' && isFreeOnFoot() && !isAnyModalOpen()) {
       const targetEl = e.target as HTMLElement | null;
       if (
         targetEl?.closest(
@@ -414,6 +424,7 @@ function bootstrap(): void {
   const resetRig = (): void => {
     // Full reset back to starting desert basin (R)
     exitCanvasPointerLock();
+    horseSystem?.forceDismount();
     onFoot.forceEnterVehicle();
     towSystem.detach();
     towSystem.setButtonServiceActive(false);
@@ -444,13 +455,48 @@ function bootstrap(): void {
     return false;
   };
 
+  const handleToggleHorseMount = (): boolean => {
+    if (!horseSystem) return false;
+    const res = horseSystem.toggleMount(onFoot.state);
+    if (res.action === 'mounted') {
+      exitCanvasPointerLock();
+      weaponSystem?.exitScope();
+      userOrbitYaw = 0;
+      const ms = horseSystem.getMountedHorseState();
+      if (ms) cameraYaw = ms.heading;
+      return true;
+    }
+    if (res.action === 'dismounted' && res.exitPos) {
+      onFoot.placeOnGround(res.exitPos.x, res.exitPos.y, res.exitPos.z, res.exitPos.yaw);
+      footYaw = res.exitPos.yaw;
+      footAimPitch = 0;
+      if (weaponSystem) {
+        onFoot.setActiveWeapon(weaponSystem.getActiveWeapon());
+      }
+      return true;
+    }
+    return false;
+  };
+
   const handleToggleOnFoot = (): void => {
+    // 0. If currently riding a horse, V cleanly dismounts onto the ground beside the horse
+    if (horseSystem?.isMounted()) {
+      handleToggleHorseMount();
+      return;
+    }
     // 1. If riding as passenger in a teammate's vehicle, V exits safely beside their vehicle
     if (multiplayer?.isLocalPassenger()) {
       handleTogglePassengerRide();
       return;
     }
-    // 2. If on foot near a teammate's driven vehicle (and closer than own car), V boards as passenger
+    // 2. If on foot near an available horse (and closer than own car), V mounts the horse cleanly
+    const nearbyHorse = horseSystem?.getNearbyHorseInfo() ?? null;
+    if (onFoot.state.active && nearbyHorse && !nearbyHorse.occupied) {
+      if (!onFoot.state.canReenterVehicle || nearbyHorse.distM < onFoot.state.distanceToVehicle) {
+        if (handleToggleHorseMount()) return;
+      }
+    }
+    // 3. If on foot near a teammate's driven vehicle (and closer than own car), V boards as passenger
     if (onFoot.state.active && lastMultiplayerHud?.nearbyRideOffer) {
       const offer = lastMultiplayerHud.nearbyRideOffer;
       if (!onFoot.state.canReenterVehicle || offer.distanceM < onFoot.state.distanceToVehicle) {
@@ -502,7 +548,7 @@ function bootstrap(): void {
   };
 
   const handleFireWeapon = (): void => {
-    if (!onFoot.state.active || isAnyModalOpen() || !weaponSystem) return;
+    if (!onFoot.state.active || horseSystem?.isMounted() || isAnyModalOpen() || !weaponSystem) return;
     const fired = weaponSystem.fire(camera, huntingSystem);
     if (fired) {
       onFoot.triggerWeaponRecoil(weaponSystem.getActiveWeapon());
@@ -538,6 +584,7 @@ function bootstrap(): void {
 
   const garage = new GarageController(progress, {
     onVehicleSelected: (vehicleId) => {
+      horseSystem?.forceDismount();
       onFoot.forceEnterVehicle();
       towSystem.detach();
       applyActiveVehicleAndUpgrades(vehicleId, true);
@@ -706,12 +753,24 @@ function bootstrap(): void {
     onToggleScope: handleToggleScope,
     onFireWeapon: handleFireWeapon,
     onReloadWeapon: () => weaponSystem?.reload(),
-    onHuntingInteract: () => huntingSystem?.triggerOnFootInteract(onFoot.state, physics.state),
+    onHuntingInteract: () => {
+      if (horseSystem?.isMounted()) {
+        handleToggleHorseMount();
+        return;
+      }
+      const acted = huntingSystem?.triggerOnFootInteract(onFoot.state, physics.state);
+      if (!acted && onFoot.state.active && horseSystem?.getNearbyHorseInfo()) {
+        handleToggleHorseMount();
+      }
+    },
     onInteractKiosk: handleInteractKiosk,
     onOpenMultiplayer: handleOpenMultiplayer,
-    isOnFoot: () => onFoot.state.active,
+    isOnFoot: () => onFoot.state.active && !horseSystem?.isMounted(),
     canAdjustOwnTiresOnFoot: () =>
-      onFoot.state.active && onFoot.state.canAdjustOwnTires && !lastCanServiceBotOnFoot,
+      onFoot.state.active &&
+      !horseSystem?.isMounted() &&
+      onFoot.state.canAdjustOwnTires &&
+      !lastCanServiceBotOnFoot,
     isModalOpen: isAnyModalOpen,
   });
 
@@ -732,6 +791,9 @@ function bootstrap(): void {
     onOpenMultiplayer: handleOpenMultiplayer,
     onTogglePassengerRide: () => {
       handleTogglePassengerRide();
+    },
+    onToggleHorseMount: () => {
+      handleToggleHorseMount();
     },
   });
 
@@ -783,7 +845,13 @@ function bootstrap(): void {
     huntingShop = null;
   }
   try {
-    multiplayer = new MultiplayerManager(scene, progress, rig);
+    horseSystem = new DesertHorseSystem(scene);
+  } catch (err) {
+    logSubsystemError('init-horses', 'Failed to initialize DesertHorseSystem:', err);
+    horseSystem = null;
+  }
+  try {
+    multiplayer = new MultiplayerManager(scene, progress, rig, horseSystem);
     mpModal = new MultiplayerModalController(multiplayer);
   } catch (err) {
     logSubsystemError('init-multiplayer', 'Failed to initialize MultiplayerManager:', err);
@@ -791,10 +859,18 @@ function bootstrap(): void {
     mpModal = null;
   }
 
-  // Resize & Fullscreen sync listener (tracks visualViewport cleanly for 100dvw x 100dvh mobile landscape)
+  // Resize & Fullscreen sync listener (tracks exact full-viewport canvas dimensions on desktop & mobile)
   const onResize = (): void => {
-    const w = Math.max(1, Math.round(window.visualViewport?.width ?? window.innerWidth));
-    const h = Math.max(1, Math.round(window.visualViewport?.height ?? window.innerHeight));
+    canvas.style.width = '';
+    canvas.style.height = '';
+    const w = Math.max(
+      1,
+      Math.round(canvas.clientWidth || window.visualViewport?.width || window.innerWidth),
+    );
+    const h = Math.max(
+      1,
+      Math.round(canvas.clientHeight || window.visualViewport?.height || window.innerHeight),
+    );
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -808,6 +884,13 @@ function bootstrap(): void {
   window.addEventListener('resize', onResize);
   window.addEventListener('orientationchange', onResize);
   window.visualViewport?.addEventListener('resize', onResize);
+  if (typeof ResizeObserver === 'function') {
+    const appEl = document.getElementById('app');
+    if (appEl) {
+      const ro = new ResizeObserver(() => onResize());
+      ro.observe(appEl);
+    }
+  }
   document.addEventListener('fullscreenchange', onFullscreenChange);
   document.addEventListener('webkitfullscreenchange', onFullscreenChange);
   hud.setFullscreenState(isDocumentFullscreen());
@@ -846,8 +929,11 @@ function bootstrap(): void {
       aiBots.update(frameDt, elapsedSeconds, focusX, focusZ);
       botObstacles = aiBots.getObstacles();
       const remoteObstacles = multiplayer?.getRemoteVehicleObstacles() ?? [];
+      const horseObstacles = horseSystem?.getHorseObstacles(true) ?? [];
       physics.setDynamicObstacles(
-        remoteObstacles.length > 0 ? [...botObstacles, ...remoteObstacles] : botObstacles,
+        remoteObstacles.length > 0 || horseObstacles.length > 0
+          ? [...botObstacles, ...remoteObstacles, ...horseObstacles]
+          : botObstacles,
       );
     } catch (err) {
       logSubsystemError('tick-aibots', 'AiBotManager.update failed:', err);
@@ -860,6 +946,12 @@ function bootstrap(): void {
     }
 
     const ridingPose = multiplayer?.getRidingVehiclePose() ?? null;
+    const isHorseMountedNow = Boolean(horseSystem?.isMounted());
+    const horseInput =
+      isHorseMountedNow && !isAnyModalOpen()
+        ? inputController.getHorseInput()
+        : { moveZ: 0, steer: 0, sprint: false };
+
     if (ridingPose) {
       onFoot.setSeatedInRemoteVehicle(
         ridingPose.seatPos,
@@ -867,7 +959,7 @@ function bootstrap(): void {
         ridingPose.vehicleYaw,
         ridingPose.seatScale,
       );
-    } else if (onFoot.state.active) {
+    } else if (!isHorseMountedNow && onFoot.state.active) {
       try {
         onFoot.setAimYaw(footYaw);
         onFoot.setAimPitch(footAimPitch);
@@ -925,10 +1017,37 @@ function bootstrap(): void {
       try {
         weaponHud = weaponSystem.update(
           frameDt,
-          onFoot.state.active && !ridingPose && !isAnyModalOpen(),
+          onFoot.state.active && !ridingPose && !isHorseMountedNow && !isAnyModalOpen(),
         );
       } catch (err) {
         logSubsystemError('tick-weapons', 'WeaponSystem.update failed:', err);
+      }
+    }
+
+    let horseHud: HorseHudState | undefined;
+    if (horseSystem) {
+      try {
+        const refHeadingNow = onFoot.state.active ? onFoot.state.heading : state.heading;
+        horseHud = horseSystem.update(
+          frameDt,
+          horseInput,
+          onFoot.state,
+          focusX,
+          focusZ,
+          refHeadingNow,
+          state.position,
+        );
+        const saddlePose = horseSystem.getMountedSaddlePose();
+        if (saddlePose) {
+          onFoot.setMountedOnHorse(
+            saddlePose.pos,
+            saddlePose.quat,
+            saddlePose.heading,
+            horseInput.steer,
+          );
+        }
+      } catch (err) {
+        logSubsystemError('tick-horses', 'DesertHorseSystem.update failed:', err);
       }
     }
 
@@ -970,7 +1089,7 @@ function bootstrap(): void {
     }
 
     // Keep local player visibly seated in seat 0 inside their own vehicle cabin when driving
-    if (!activeRidingPose && !onFoot.state.active) {
+    if (!activeRidingPose && !horseSystem?.isMounted() && !onFoot.state.active) {
       try {
         onFoot.syncSeatedInLocalVehicle(rig, state.steerAngle);
       } catch (err) {
@@ -990,9 +1109,48 @@ function bootstrap(): void {
       logSubsystemError('tick-env', 'DesertEnvironment.update failed:', err);
     }
 
-    // 3. Smooth third-person camera (passenger ride follow, over-shoulder aim, or vehicle chase)
+    // 3. Smooth third-person camera (horseback chase, passenger ride follow, over-shoulder aim, or vehicle chase)
+    const mountedHorseState = horseSystem?.getMountedHorseState() ?? null;
     try {
-      if (activeRidingPose) {
+      if (mountedHorseState) {
+        if (!isDragging && Math.abs(mountedHorseState.speedMs) > 1.5) {
+          userOrbitYaw *= Math.exp(-3.0 * frameDt);
+        }
+        const headingDelta = Math.atan2(
+          Math.sin(mountedHorseState.heading - cameraYaw),
+          Math.cos(mountedHorseState.heading - cameraYaw),
+        );
+        cameraYaw += headingDelta * Math.min(1, 6.2 * frameDt);
+        const effYaw = cameraYaw + userOrbitYaw;
+        const fwdX = -Math.sin(effYaw);
+        const fwdZ = -Math.cos(effYaw);
+        const camDist = mountedHorseState.gait === 'gallop' ? 5.6 : 5.0;
+        const rawCamX = mountedHorseState.x - fwdX * camDist;
+        const rawCamZ = mountedHorseState.z - fwdZ * camDist;
+        const camTerrainY = sampleDriveableHeight(rawCamX, rawCamZ);
+        const rawCamY = Math.max(mountedHorseState.y + 2.45, camTerrainY + 1.25);
+
+        const wallClamped = clampCameraAgainstWorkshop(
+          mountedHorseState.x,
+          mountedHorseState.y + 1.5,
+          mountedHorseState.z,
+          rawCamX,
+          rawCamY,
+          rawCamZ,
+        );
+        const camLerp = Math.min(1, 9.0 * frameDt);
+        smoothCamPos.x += (wallClamped.x - smoothCamPos.x) * camLerp;
+        smoothCamPos.y += (wallClamped.y - smoothCamPos.y) * camLerp;
+        smoothCamPos.z += (wallClamped.z - smoothCamPos.z) * camLerp;
+
+        const lookLerp = Math.min(1, 11.0 * frameDt);
+        smoothLookAt.x += (mountedHorseState.x + fwdX * 1.6 - smoothLookAt.x) * lookLerp;
+        smoothLookAt.y += (mountedHorseState.y + 1.55 - smoothLookAt.y) * lookLerp;
+        smoothLookAt.z += (mountedHorseState.z + fwdZ * 1.6 - smoothLookAt.z) * lookLerp;
+
+        const targetHorseFov = mountedHorseState.gait === 'gallop' ? 61 : 54;
+        camera.fov += (targetHorseFov - camera.fov) * Math.min(1, 5.0 * frameDt);
+      } else if (activeRidingPose) {
         // Smooth chase camera following the teammate's vehicle while riding as a passenger
         const headingDelta = Math.atan2(
           Math.sin(activeRidingPose.vehicleYaw - cameraYaw),
@@ -1209,6 +1367,7 @@ function bootstrap(): void {
         huntingHud,
         weaponHud,
         multiplayerHud,
+        horseHud,
       );
     } catch (err) {
       logSubsystemError('tick-hud', 'HudController.update failed:', err);
