@@ -5,7 +5,6 @@ import {
   clamp,
   DESERT_ROCKS,
   sampleDriveableHeight,
-  sampleDuneNormal,
   STABLE_ZONE,
   WORKSHOP_WALL_OBSTACLES,
   WORLD_RADIUS,
@@ -117,7 +116,7 @@ const ARABIAN_HORSE_SPECS: readonly HorseCoatSpec[] = [
     glbCoatTintHex: '#ffffff',
     maneHex: '#e8dcc4',
     muzzleHex: '#966b34',
-    blanketHex: '#165a37',
+    blanketHex: '#5c3317',
     hasWhiteBlaze: true,
     localX: -0.8,
     localZ: 9.8,
@@ -207,7 +206,104 @@ const HORSE_GLB_CANDIDATES = [
 ];
 const HORSE_TARGET_HEIGHT_M = 2.18;
 /** Ratio of normalized horse Box3 height where the saddle cushion sits cleanly ON TOP of the back/withers */
-const HORSE_SADDLE_HEIGHT_RATIO = 0.75;
+const HORSE_SADDLE_HEIGHT_RATIO = 0.74;
+/** Extra safety vertical clearance (meters) so hooves never clip under dune sand on slopes/troughs */
+const HORSE_GROUND_CLEARANCE_M = 0.06;
+/** 4-point footprint sampling offsets for smooth, accurate dune slope pitch/roll alignment */
+const HORSE_FOOTPRINT_HALF_LEN = 1.05;
+const HORSE_FOOTPRINT_HALF_WID = 0.42;
+/** Clamped pitch/roll limits (~24 deg pitch, ~20 deg roll) so the horse never nosedives on steep dunes */
+const HORSE_MAX_PITCH_RAD = 0.42;
+const HORSE_MAX_ROLL_RAD = 0.35;
+
+/**
+ * Builds a sleek, curved dark-leather Arabian desert saddle (NO green or rectangular boxes)
+ * that contours cleanly over the horse's barrel with rounded flaps, pommel, cantle, and brass rings.
+ */
+function buildCurvedDesertSaddle(): THREE.Group {
+  const saddle = new THREE.Group();
+  saddle.name = 'curved_desert_leather_saddle';
+
+  const darkLeatherMat = new THREE.MeshStandardMaterial({
+    color: '#3c2011',
+    roughness: 0.58,
+    metalness: 0.08,
+    side: THREE.DoubleSide,
+  });
+  const warmLeatherMat = new THREE.MeshStandardMaterial({
+    color: '#5a321a',
+    roughness: 0.64,
+    metalness: 0.06,
+    side: THREE.DoubleSide,
+  });
+  const brassMat = new THREE.MeshStandardMaterial({
+    color: '#c29642',
+    roughness: 0.35,
+    metalness: 0.72,
+  });
+
+  // Curved saddle tree hugging the upper cylindrical arch of the horse's back (aligned along Z)
+  const archGeo = new THREE.CylinderGeometry(
+    0.31,
+    0.31,
+    0.46,
+    16,
+    1,
+    true,
+    -Math.PI * 0.38,
+    Math.PI * 0.76,
+  );
+  archGeo.rotateX(Math.PI / 2);
+  const archMesh = new THREE.Mesh(archGeo, darkLeatherMat);
+  archMesh.position.set(0, -0.3, 0.0);
+  archMesh.castShadow = true;
+  archMesh.receiveShadow = true;
+  saddle.add(archMesh);
+
+  // Subtle sculpted leather seat pad curving across the top ridge
+  const seatGeo = new THREE.CapsuleGeometry(0.145, 0.24, 6, 12);
+  seatGeo.rotateX(Math.PI / 2);
+  seatGeo.scale(1.22, 0.36, 1.0);
+  const seatMesh = new THREE.Mesh(seatGeo, warmLeatherMat);
+  seatMesh.position.set(0, -0.015, 0.02);
+  seatMesh.castShadow = true;
+  saddle.add(seatMesh);
+
+  // Curved front pommel & raised rear Arabian cantle (torus arcs)
+  const cantleGeo = new THREE.TorusGeometry(0.15, 0.032, 8, 16, Math.PI);
+  const cantleMesh = new THREE.Mesh(cantleGeo, darkLeatherMat);
+  cantleMesh.position.set(0, 0.01, 0.21);
+  cantleMesh.rotation.x = -0.35;
+  cantleMesh.castShadow = true;
+  saddle.add(cantleMesh);
+
+  const pommelGeo = new THREE.TorusGeometry(0.135, 0.028, 8, 16, Math.PI);
+  const pommelMesh = new THREE.Mesh(pommelGeo, darkLeatherMat);
+  pommelMesh.position.set(0, 0.005, -0.17);
+  pommelMesh.rotation.x = 0.28;
+  pommelMesh.castShadow = true;
+  saddle.add(pommelMesh);
+
+  // Subtle dark-leather side flaps & brass stirrup rings
+  const flapGeo = new THREE.CylinderGeometry(0.16, 0.12, 0.025, 12);
+  flapGeo.rotateZ(Math.PI / 2);
+  const ringGeo = new THREE.TorusGeometry(0.042, 0.01, 6, 12);
+  for (const side of [-1, 1]) {
+    const flap = new THREE.Mesh(flapGeo, warmLeatherMat);
+    flap.position.set(side * 0.29, -0.22, -0.02);
+    flap.rotation.z = side * 0.22;
+    flap.scale.set(1, 1.45, 1.1);
+    flap.castShadow = true;
+    saddle.add(flap);
+
+    const ring = new THREE.Mesh(ringGeo, brassMat);
+    ring.position.set(side * 0.31, -0.36, -0.02);
+    ring.rotation.y = Math.PI / 2;
+    saddle.add(ring);
+  }
+
+  return saddle;
+}
 
 /**
  * Builds a high-craft articulated 3D Arabian desert horse facing -Z forward with grounded
@@ -244,16 +340,6 @@ function buildArticulatedArabianHorse(spec: HorseCoatSpec): ProceduralHorseVisua
     roughness: 0.62,
     metalness: 0.08,
   });
-  const blanketMat = new THREE.MeshStandardMaterial({
-    color: spec.blanketHex,
-    roughness: 0.88,
-    metalness: 0.02,
-  });
-  const brassMat = new THREE.MeshStandardMaterial({
-    color: '#c89b44',
-    roughness: 0.36,
-    metalness: 0.7,
-  });
   const whiteMat = new THREE.MeshStandardMaterial({
     color: '#f5f0e6',
     roughness: 0.8,
@@ -280,34 +366,10 @@ function buildArticulatedArabianHorse(spec: HorseCoatSpec): ProceduralHorseVisua
   croup.castShadow = true;
   bodyPivot.add(croup);
 
-  // 2. Traditional Najdi saddle blanket, leather saddle, pommel, cantle & stirrups
-  const blanket = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.12, 0.72), blanketMat);
-  blanket.position.set(0, 1.44, 0.04);
-  blanket.castShadow = true;
-  bodyPivot.add(blanket);
-
-  const saddleSeat = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.1, 0.52), leatherMat);
-  saddleSeat.position.set(0, 1.5, 0.04);
-  saddleSeat.castShadow = true;
-  bodyPivot.add(saddleSeat);
-
-  const pommel = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, 0.14, 8), leatherMat);
-  pommel.position.set(0, 1.59, -0.18);
-  const cantle = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.15, 0.09), leatherMat);
-  cantle.position.set(0, 1.58, 0.28);
-  cantle.rotation.x = -0.25;
-  bodyPivot.add(pommel, cantle);
-
-  const strapGeo = new THREE.BoxGeometry(0.03, 0.54, 0.045);
-  const stirrupGeo = new THREE.TorusGeometry(0.065, 0.014, 6, 12);
-  for (const sx of [-0.31, 0.31]) {
-    const strap = new THREE.Mesh(strapGeo, leatherMat);
-    strap.position.set(sx, 1.2, 0.02);
-    const stirrup = new THREE.Mesh(stirrupGeo, brassMat);
-    stirrup.position.set(sx, 0.92, 0.02);
-    stirrup.rotation.y = Math.PI / 2;
-    bodyPivot.add(strap, stirrup);
-  }
+  // 2. Curved dark-leather desert saddle on procedural fallback horse (no green/rectangular box)
+  const procSaddle = buildCurvedDesertSaddle();
+  procSaddle.position.set(0, 1.54, 0.04);
+  bodyPivot.add(procSaddle);
 
   // Exact saddle cushion anchor for seated rider placement
   const saddleAnchor = new THREE.Object3D();
@@ -453,10 +515,6 @@ export class DesertHorseSystem {
   private readonly tmpSaddlePos = new THREE.Vector3();
   private readonly tmpSaddleQuat = new THREE.Quaternion();
   private readonly tmpSpineWorld = new THREE.Vector3();
-  private readonly tmpUp = new THREE.Vector3(0, 1, 0);
-  private readonly tmpNormal = new THREE.Vector3();
-  private readonly tmpFwd = new THREE.Vector3();
-  private readonly tmpRight = new THREE.Vector3();
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -473,8 +531,9 @@ export class DesertHorseSystem {
       // Transform STABLE_ZONE local corral offset to world XZ
       const wx = STABLE_ZONE.x + spec.localX * cosY + spec.localZ * sinY;
       const wz = STABLE_ZONE.z - spec.localX * sinY + spec.localZ * cosY;
-      const wy = sampleDriveableHeight(wx, wz);
       const heading = STABLE_ZONE.yaw + spec.localYaw;
+      const initFoot = this.sampleHorseFootprintGround(wx, wz, heading);
+      const wy = initFoot.groundY;
 
       const root = new THREE.Group();
       root.name = `arabian_horse_${spec.id}`;
@@ -484,6 +543,7 @@ export class DesertHorseSystem {
 
       const tiltGroup = new THREE.Group();
       tiltGroup.rotation.order = 'YXZ';
+      tiltGroup.rotation.set(initFoot.pitch, 0, initFoot.roll);
       root.add(tiltGroup);
 
       const procedural = buildArticulatedArabianHorse(spec);
@@ -503,8 +563,8 @@ export class DesertHorseSystem {
         y: wy,
         z: wz,
         heading,
-        pitch: 0,
-        roll: 0,
+        pitch: initFoot.pitch,
+        roll: initFoot.roll,
         speedMs: 0,
         stamina: 1,
         exhausted: false,
@@ -635,23 +695,12 @@ export class DesertHorseSystem {
           h.baseSaddleOffsetZ = normalizedCenter.z + 0.02;
           h.baseSpineLocalY = null;
 
-          // Attach a sleek Najdi leather saddle pad directly beneath saddleAnchor on the stallion's back
-          const glbSaddlePad = new THREE.Group();
-          glbSaddlePad.name = `horse_glb_saddle_${h.spec.id}`;
-          const padBlanket = new THREE.Mesh(
-            new THREE.BoxGeometry(0.5, 0.08, 0.56),
-            new THREE.MeshStandardMaterial({ color: h.spec.blanketHex, roughness: 0.88 }),
-          );
-          padBlanket.position.y = -0.07;
-          padBlanket.castShadow = true;
-          const padSeat = new THREE.Mesh(
-            new THREE.BoxGeometry(0.4, 0.08, 0.44),
-            new THREE.MeshStandardMaterial({ color: '#4a2815', roughness: 0.62, metalness: 0.08 }),
-          );
-          padSeat.position.y = -0.02;
-          padSeat.castShadow = true;
-          glbSaddlePad.add(padBlanket, padSeat);
-          h.saddleAnchor.add(glbSaddlePad);
+          // Attach a curved dark-leather Arabian desert saddle cleanly contoured to the stallion's back (no green box!)
+          const existingSaddle = h.saddleAnchor.getObjectByName('curved_desert_leather_saddle');
+          if (!existingSaddle) {
+            const curvedSaddle = buildCurvedDesertSaddle();
+            h.saddleAnchor.add(curvedSaddle);
+          }
 
           // Bind all embedded GLB animation clips (Chewing/Idle, Trot/Walk, Run_Gallop)
           if (asset.animations.length > 0) {
@@ -913,7 +962,6 @@ export class DesertHorseSystem {
     const alpha = 1 - Math.exp(-12 * Math.max(dt, 0.001));
     h.x += (h.remoteTargetPos.x - h.x) * alpha;
     h.z += (h.remoteTargetPos.z - h.z) * alpha;
-    h.y = sampleDriveableHeight(h.x, h.z);
     const yawDiff = Math.atan2(Math.sin(yaw - h.heading), Math.cos(yaw - h.heading));
     h.heading += yawDiff * alpha;
     h.speedMs += (h.remoteSpeedMs - h.speedMs) * alpha;
@@ -1004,20 +1052,81 @@ export class DesertHorseSystem {
     h.z += -pushX * sinY + pushZ * cosY;
   }
 
+  /**
+   * Computes terrain height, pitch, and roll by sampling 4 footprint points (front, back, left, right)
+   * plus center around the horse's hooves, adding safety ground clearance so hooves and chest never
+   * sink under concave dune troughs or crests, and smoothly damping/clamping slope angles.
+   */
+  private sampleHorseFootprintGround(
+    x: number,
+    z: number,
+    heading: number,
+  ): { groundY: number; pitch: number; roll: number } {
+    const sinH = Math.sin(heading);
+    const cosH = Math.cos(heading);
+    const fwdX = -sinH;
+    const fwdZ = -cosH;
+    const rightX = cosH;
+    const rightZ = -sinH;
+
+    const hCenter = sampleDriveableHeight(x, z);
+    const hFront = sampleDriveableHeight(
+      x + fwdX * HORSE_FOOTPRINT_HALF_LEN,
+      z + fwdZ * HORSE_FOOTPRINT_HALF_LEN,
+    );
+    const hBack = sampleDriveableHeight(
+      x - fwdX * HORSE_FOOTPRINT_HALF_LEN,
+      z - fwdZ * HORSE_FOOTPRINT_HALF_LEN,
+    );
+    const hLeft = sampleDriveableHeight(
+      x - rightX * HORSE_FOOTPRINT_HALF_WID,
+      z - rightZ * HORSE_FOOTPRINT_HALF_WID,
+    );
+    const hRight = sampleDriveableHeight(
+      x + rightX * HORSE_FOOTPRINT_HALF_WID,
+      z + rightZ * HORSE_FOOTPRINT_HALF_WID,
+    );
+
+    // Uphill (hFront > hBack) -> positive X rotation lifts nose (-Z) UP parallel to the dune slope!
+    const rawPitch = Math.atan2(hFront - hBack, HORSE_FOOTPRINT_HALF_LEN * 2);
+    // Right-higher (hRight > hLeft) -> positive Z rotation lifts right side (+X) UP parallel to side-slope!
+    const rawRoll = Math.atan2(hRight - hLeft, HORSE_FOOTPRINT_HALF_WID * 2);
+
+    const clampedPitch = clamp(rawPitch, -HORSE_MAX_PITCH_RAD, HORSE_MAX_PITCH_RAD);
+    const clampedRoll = clamp(rawRoll, -HORSE_MAX_ROLL_RAD, HORSE_MAX_ROLL_RAD);
+
+    // Chord height prevents sinking in concave dune troughs without floating on straight slopes
+    const chordFB = (hFront + hBack) * 0.5;
+    const chordLR = (hLeft + hRight) * 0.5;
+    // If a near-vertical dune exceeds the clamped pitch limit, add extra clearance so front legs never clip
+    const excessPitch = Math.max(0, Math.abs(rawPitch) - HORSE_MAX_PITCH_RAD);
+    const steepLift = Math.min(0.28, HORSE_FOOTPRINT_HALF_LEN * Math.sin(excessPitch));
+    const groundY = Math.max(hCenter, chordFB, chordLR) + steepLift + HORSE_GROUND_CLEARANCE_M;
+
+    return {
+      groundY,
+      pitch: clampedPitch,
+      roll: clampedRoll,
+    };
+  }
+
   private updateHorseVisualTransform(h: DesertHorseEntity, dt: number): void {
-    // Terrain-following pitch & roll alignment from surface normal
-    const n = sampleDuneNormal(h.x, h.z);
-    this.tmpNormal.set(n.x, n.y, n.z).normalize();
+    // 4-point footprint terrain height & smoothly damped slope alignment (zero snapping, zero nosediving!)
+    const safeDt = Math.max(dt, 0.001);
+    const footSample = this.sampleHorseFootprintGround(h.x, h.z, h.heading);
+    const heightAlpha = 1 - Math.exp(-11.0 * safeDt);
+    const tiltAlpha = 1 - Math.exp(-5.5 * safeDt);
+
+    if (!Number.isFinite(h.y) || Math.abs(footSample.groundY - h.y) > 2.5) {
+      h.y = footSample.groundY;
+    } else {
+      h.y += (footSample.groundY - h.y) * heightAlpha;
+    }
+    h.pitch += (footSample.pitch - h.pitch) * tiltAlpha;
+    h.roll += (footSample.roll - h.roll) * tiltAlpha;
+
     const sinH = Math.sin(h.heading);
     const cosH = Math.cos(h.heading);
-    this.tmpFwd.set(-sinH, 0, -cosH);
-    this.tmpRight.set(cosH, 0, -sinH);
-
-    const targetPitch = clamp(Math.asin(clamp(this.tmpNormal.dot(this.tmpFwd), -0.5, 0.5)), -0.36, 0.36);
-    const targetRoll = clamp(-Math.asin(clamp(this.tmpNormal.dot(this.tmpRight), -0.5, 0.5)), -0.28, 0.28);
-    const tiltAlpha = 1 - Math.exp(-9.0 * dt);
-    h.pitch += (targetPitch - h.pitch) * tiltAlpha;
-    h.roll += (targetRoll - h.roll) * tiltAlpha;
 
     h.root.position.set(h.x, h.y, h.z);
     h.root.rotation.set(0, h.heading, 0);
@@ -1119,7 +1228,6 @@ export class DesertHorseSystem {
 
     // Keep the dedicated saddle mount socket locked onto the stallion's live animated spine every frame
     this.syncHorseSaddleSocket(h);
-    this.tmpUp.set(0, 1, 0);
   }
 
   public update(
@@ -1211,7 +1319,6 @@ export class DesertHorseSystem {
           h.x *= s;
           h.z *= s;
         }
-        h.y = sampleDriveableHeight(h.x, h.z);
         this.updateHorseVisualTransform(h, safeDt);
       } else if (h.remoteRiderId) {
         // Driven by MultiplayerManager.applyRemoteHorseRider()
@@ -1243,7 +1350,6 @@ export class DesertHorseSystem {
           if (h.speedMs < 0.05) h.speedMs = 0;
         }
 
-        h.y = sampleDriveableHeight(h.x, h.z);
         this.updateHorseVisualTransform(h, safeDt);
       }
 
