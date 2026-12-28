@@ -1074,24 +1074,35 @@ export class DesertHorseSystem {
                 if (
                   m instanceof THREE.MeshStandardMaterial &&
                   /akhal_teke|coat|body/i.test(m.name) &&
-                  !/eye|hair|tongue/i.test(m.name)
+                  !/eye|tongue/i.test(m.name)
                 ) {
-                  const copy = m.clone();
-                  if (tintHex && tintHex.toLowerCase() !== '#ffffff') {
-                    copy.color.set(tintHex);
-                  }
-                  if (!copy.normalMap) {
-                    copy.normalMap = coatPbr.normalMap;
-                    copy.normalScale = new THREE.Vector2(0.42, 0.42);
-                  }
-                  if (!copy.roughnessMap) {
-                    copy.roughnessMap = coatPbr.roughnessMap;
-                  }
-                  copy.roughness = 0.64;
-                  copy.metalness = 0.08;
-                  copy.envMapIntensity = 0.96;
-                  copy.needsUpdate = true;
-                  return copy;
+                  const isHairOrMane = /hair|mane|tail/i.test(m.name);
+                  // Upgrade horse coat & ears/mane to MeshPhysicalMaterial with silky sheen & warm sunset translucency
+                  const phys = new THREE.MeshPhysicalMaterial({
+                    name: m.name,
+                    color:
+                      !isHairOrMane && tintHex && tintHex.toLowerCase() !== '#ffffff'
+                        ? new THREE.Color(tintHex)
+                        : m.color.clone(),
+                    map: m.map,
+                    normalMap: m.normalMap ?? coatPbr.normalMap,
+                    normalScale: m.normalMap ? m.normalScale.clone() : new THREE.Vector2(0.42, 0.42),
+                    roughnessMap: m.roughnessMap ?? coatPbr.roughnessMap,
+                    roughness: isHairOrMane ? 0.76 : 0.62,
+                    metalness: isHairOrMane ? 0.03 : 0.08,
+                    envMapIntensity: isHairOrMane ? 0.65 : 0.96,
+                    sheen: isHairOrMane ? 0.52 : 0.38,
+                    sheenColor: new THREE.Color('#ffd39b'),
+                    sheenRoughness: isHairOrMane ? 0.64 : 0.52,
+                    emissive: new THREE.Color('#5a2d12'),
+                    emissiveIntensity: isHairOrMane ? 0.08 : 0.04,
+                    alphaTest: m.alphaTest,
+                    transparent: m.transparent,
+                    opacity: m.opacity,
+                    side: m.side,
+                  });
+                  phys.needsUpdate = true;
+                  return phys;
                 }
                 return m;
               });

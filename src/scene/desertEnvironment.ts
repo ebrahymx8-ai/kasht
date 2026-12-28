@@ -1713,6 +1713,7 @@ export function createDesertEnvironment(
   const sunLight = new THREE.DirectionalLight('#ffe4bd', 2.15);
   sunLight.castShadow = true;
   sunLight.shadow.mapSize.set(2048, 2048);
+  sunLight.shadow.radius = 2.6;
   sunLight.shadow.camera.near = 10;
   sunLight.shadow.camera.far = 260;
   const shadowHalf = 52;
@@ -1801,6 +1802,7 @@ export function createDesertEnvironment(
     uHasGrassMap: { value: 0.0 },
     uGroundNormalMap: { value: neutralNormalTex as THREE.Texture },
     uHasGroundNormal: { value: 0.0 },
+    uSunDir: { value: sunDirection.clone().normalize() },
     uDetailRepeatRatio: { value: SAND_TERRAIN_CONFIG.detailRepeatRatio },
     uSandGrassBlend: { value: clamp(SAND_TERRAIN_CONFIG.sandGrassBlend, 0, 1) },
     uGrassSlopeMax: { value: clamp(SAND_TERRAIN_CONFIG.grassSlopeMax, 0.01, 0.45) },
@@ -1819,6 +1821,7 @@ export function createDesertEnvironment(
     shader.uniforms.uHasGrassMap = detailUniforms.uHasGrassMap;
     shader.uniforms.uGroundNormalMap = detailUniforms.uGroundNormalMap;
     shader.uniforms.uHasGroundNormal = detailUniforms.uHasGroundNormal;
+    shader.uniforms.uSunDir = detailUniforms.uSunDir;
     shader.uniforms.uDetailRepeatRatio = detailUniforms.uDetailRepeatRatio;
     shader.uniforms.uSandGrassBlend = detailUniforms.uSandGrassBlend;
     shader.uniforms.uGrassSlopeMax = detailUniforms.uGrassSlopeMax;
@@ -1852,6 +1855,7 @@ export function createDesertEnvironment(
         uniform float uHasGrassMap;
         uniform sampler2D uGroundNormalMap;
         uniform float uHasGroundNormal;
+        uniform vec3 uSunDir;
         uniform float uDetailRepeatRatio;
         uniform float uSandGrassBlend;
         uniform float uGrassSlopeMax;
@@ -1977,9 +1981,19 @@ export function createDesertEnvironment(
         #elif defined( USE_BUMPMAP )
           normal = perturbNormalArb( - vViewPosition, normal, dHdxy_fwd(), faceDirection );
         #endif`,
+      )
+      .replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        // Subtle warm backlit Subsurface Scattering (SSS) along thin golden-hour dune crests
+        vec3 kashtViewW = normalize(cameraPosition - vTerrainWorldPos);
+        float kashtBackSun = pow(clamp(dot(kashtViewW, -normalize(uSunDir)), 0.0, 1.0), 3.4);
+        float kashtCrestMask = smoothstep(1.0, 7.2, vTerrainWorldPos.y) * (1.0 - kashtGrassWeight * 0.88);
+        float kashtRim = pow(1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0), 2.1);
+        reflectedLight.directDiffuse += vec3(0.98, 0.69, 0.40) * kashtBackSun * (0.35 + 0.65 * kashtRim) * kashtCrestMask * 0.22;`,
       );
   };
-  terrainMat.customProgramCacheKey = () => 'kasht_desert_sand_grass_relief_v3';
+  terrainMat.customProgramCacheKey = () => 'kasht_desert_sand_grass_relief_sss_v4';
 
   // Safe sand albedo texture loader (primary -> fallback texture -> solid baseline sand color)
   const applyBaselineSandColor = (): void => {
@@ -2174,11 +2188,15 @@ export function createDesertEnvironment(
   });
   const flagMatRed = new THREE.MeshStandardMaterial({
     color: '#d94228',
+    emissive: '#8f2c12',
+    emissiveIntensity: 0.14,
     roughness: 0.78,
     side: THREE.DoubleSide,
   });
   const flagMatOrange = new THREE.MeshStandardMaterial({
     color: '#e87424',
+    emissive: '#a44a14',
+    emissiveIntensity: 0.14,
     roughness: 0.78,
     side: THREE.DoubleSide,
   });

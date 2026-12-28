@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { clamp, sampleDuneHeight, sampleDuneNormal } from '../lib/terrain.ts';
+import { clamp, sampleDuneHeight, sampleDuneNormal, sampleTerrain } from '../lib/terrain.ts';
 import type { VehicleState } from '../lib/vehiclePhysics.ts';
 import {
   getActiveSandTheme,
@@ -8,14 +8,18 @@ import {
 } from './desertEnvironment.ts';
 
 interface TrackSample {
-  left: THREE.Vector3;
+  outerLeft: THREE.Vector3;
+  bermLeft: THREE.Vector3;
   center: THREE.Vector3;
-  right: THREE.Vector3;
+  bermRight: THREE.Vector3;
+  outerRight: THREE.Vector3;
+  perpX: number;
+  perpZ: number;
   /** V texture coordinate for continuous tread tiling */
   vCoord: number;
-  /** 0..1 track imprint strength based on sinkage, bogging, and slip */
+  /** 0..1 track imprint strength based on sinkage, PSI air-down, diffLock, bogging, and slip */
   intensity: number;
-  /** True if disconnected from previous sample (e.g. airborne or reset) */
+  /** True if disconnected from previous sample (e.g. airborne, concrete pad, or reset) */
   breakHere: boolean;
 }
 
@@ -75,9 +79,10 @@ function createTireTrackAlphaMap(): THREE.CanvasTexture {
 }
 
 /**
- * Renders 4 persistent ground-hugging terrain-matched sand/earth tire rut decals behind all 4 wheels.
- * Samples the exact local sand/grass surface tint and matte roughness, darkening only subtly for
- * natural rut depth and deepening mildly during تنسيم (air-down), bogging, or قفل الدفرنس.
+ * Renders 4 persistent volumetric 3D sand rut & raised-berm meshes behind all 4 wheels.
+ * Uses a 5-vertex cross-section (outer feathered edge -> sunlit raised sand berm -> compressed
+ * tire groove -> raised right berm -> outer edge) tinted directly from local sand/grass terrain
+ * with zero ruts on the solid concrete workshop pad.
  */
 export class TireTrackSystem {
   private readonly maxPoints = 240;
@@ -89,6 +94,7 @@ export class TireTrackSystem {
   private readonly material: THREE.MeshStandardMaterial;
   private readonly alphaMap: THREE.CanvasTexture;
   private readonly tmpColor = new THREE.Color();
+  private readonly tmpBermColor = new THREE.Color();
 
   constructor(scene: THREE.Scene) {
     this.alphaMap = createTireTrackAlphaMap();
@@ -100,7 +106,7 @@ export class TireTrackSystem {
       vertexColors: true,
       roughness: 0.94,
       metalness: 0.0,
-      envMapIntensity: 0.32,
+      envMapIntensity: 0.34,
       transparent: true,
       depthWrite: false,
       polygonOffset: true,
@@ -110,11 +116,11 @@ export class TireTrackSystem {
 
     for (let w = 0; w < 4; w++) {
       const geo = new THREE.BufferGeometry();
-      const maxVerts = this.maxPoints * 3;
+      const maxVerts = this.maxPoints * 5;
       const positions = new Float32Array(maxVerts * 3);
       const normals = new Float32Array(maxVerts * 3);
       const uvs = new Float32Array(maxVerts * 2);
-      // 4-component RGBA vertex colors for smooth per-vertex alpha fade along tail & breaks
+      // 4-component RGBA vertex colors for smooth per-vertex alpha fade along tail, berms & breaks
       const colors = new Float32Array(maxVerts * 4);
 
       geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
@@ -164,55 +170,80 @@ export class TireTrackSystem {
         continue;
       }
 
+      // Skip stamping sand ruts on the solid concrete workshop pad (zero sand deformation on concrete)
+      const terrainSample = sampleTerrain(contact.x, contact.z);
+      if (terrainSample.softness <= 0.05) {
+        this.lastPos[w] = null;
+        continue;
+      }
+
       const groundY = sampleDuneHeight(contact.x, contact.z);
       const cur = new THREE.Vector3(contact.x, groundY, contact.z);
       const prev = this.lastPos[w];
 
-      // When manually digging in place (W+S), stamp/deepen a dark sand rut directly under the spinning wheel
+      const buildCrossSection = (
+        cx: number,
+        cz: number,
+        px: number,
+        pz: number,
+        halfW: number,
+        vCoord: number,
+        intensity: number,
+        breakHere: boolean,
+      ): TrackSample => {
+        // Raised sand berms pushed outward along both shoulders of the tire groove
+        const bermLift = clamp(0.018 + intensity * 0.044 + state.wheelSinks[w] * 0.12, 0.016, 0.068);
+        const olx = cx - px * (halfW * 1.38);
+        const olz = cz - pz * (halfW * 1.38);
+        const blx = cx - px * (halfW * 0.92);
+        const blz = cz - pz * (halfW * 0.92);
+        const brx = cx + px * (halfW * 0.92);
+        const brz = cz + pz * (halfW * 0.92);
+        const orx = cx + px * (halfW * 1.38);
+        const orz = cz + pz * (halfW * 1.38);
+        return {
+          outerLeft: new THREE.Vector3(olx, sampleDuneHeight(olx, olz) + 0.008, olz),
+          bermLeft: new THREE.Vector3(blx, sampleDuneHeight(blx, blz) + bermLift, blz),
+          center: new THREE.Vector3(cx, sampleDuneHeight(cx, cz) + 0.008, cz),
+          bermRight: new THREE.Vector3(brx, sampleDuneHeight(brx, brz) + bermLift, brz),
+          outerRight: new THREE.Vector3(orx, sampleDuneHeight(orx, orz) + 0.008, orz),
+          perpX: px,
+          perpZ: pz,
+          vCoord,
+          intensity,
+          breakHere,
+        };
+      };
+
+      // When manually digging in place (W+S), carve & build up raised sand berms directly under spinning tire
       if (state.digging) {
         const list = this.samples[w];
-        const digHalfW = baseHalfWidth + state.wheelSinks[w] * 0.22;
+        const digHalfW = baseHalfWidth + state.wheelSinks[w] * 0.24;
         const digIntensity = clamp(0.74 + state.bogging * 0.26, 0.74, 1.0);
-        const lift = 0.01;
 
-        const makeSampleAt = (cx: number, cz: number, vCoord: number, breakHere: boolean): TrackSample => {
-          const lx = cx - rightX * digHalfW;
-          const lz = cz - rightZ * digHalfW;
-          const rx = cx + rightX * digHalfW;
-          const rz = cz + rightZ * digHalfW;
-          return {
-            left: new THREE.Vector3(lx, sampleDuneHeight(lx, lz) + lift, lz),
-            center: new THREE.Vector3(cx, sampleDuneHeight(cx, cz) + lift, cz),
-            right: new THREE.Vector3(rx, sampleDuneHeight(rx, rz) + lift, rz),
-            vCoord,
-            intensity: digIntensity,
-            breakHere,
-          };
-        };
-
-        // Ensure a visible churned rut strip sits directly under the stationary spinning tire
         const needsNewPatch =
           list.length < 2 || list[list.length - 1].center.distanceToSquared(cur) > 0.25;
         if (needsNewPatch) {
-          const backX = cur.x - fwdX * 0.42;
-          const backZ = cur.z - fwdZ * 0.42;
-          const frontX = cur.x + fwdX * 0.34;
-          const frontZ = cur.z + fwdZ * 0.34;
-          list.push(makeSampleAt(backX, backZ, this.distanceAccum[w] * 0.85, prev === null));
-          list.push(makeSampleAt(frontX, frontZ, (this.distanceAccum[w] + 0.76) * 0.85, false));
+          const backX = cur.x - fwdX * 0.44;
+          const backZ = cur.z - fwdZ * 0.44;
+          const frontX = cur.x + fwdX * 0.36;
+          const frontZ = cur.z + fwdZ * 0.36;
+          list.push(
+            buildCrossSection(backX, backZ, rightX, rightZ, digHalfW, this.distanceAccum[w] * 0.85, digIntensity, prev === null),
+          );
+          list.push(
+            buildCrossSection(frontX, frontZ, rightX, rightZ, digHalfW, (this.distanceAccum[w] + 0.8) * 0.85, digIntensity, false),
+          );
           while (list.length > this.maxPoints) list.shift();
           this.lastPos[w] = cur;
         } else {
-          // Deepen & widen the active trench under the wheel as bogging climbs
           const n = list.length;
           const sA = list[n - 2];
           const sB = list[n - 1];
-          sA.intensity = Math.max(sA.intensity, digIntensity);
-          sB.intensity = Math.max(sB.intensity, digIntensity);
-          const midA = sA.center;
-          const midB = sB.center;
-          list[n - 2] = makeSampleAt(midA.x, midA.z, sA.vCoord, sA.breakHere);
-          list[n - 1] = makeSampleAt(midB.x, midB.z, sB.vCoord, sB.breakHere);
+          const nextIntA = Math.max(sA.intensity, digIntensity);
+          const nextIntB = Math.max(sB.intensity, digIntensity);
+          list[n - 2] = buildCrossSection(sA.center.x, sA.center.z, rightX, rightZ, digHalfW, sA.vCoord, nextIntA, sA.breakHere);
+          list[n - 1] = buildCrossSection(sB.center.x, sB.center.z, rightX, rightZ, digHalfW, sB.vCoord, nextIntB, sB.breakHere);
         }
         this.rebuildDecalGeometry(w);
         continue;
@@ -241,42 +272,35 @@ export class TireTrackSystem {
         pz = dx / dist;
       }
 
-      // Per-wheel width also responds slightly to individual wheel slip/sink
-      const halfWidth = baseHalfWidth + state.wheelSinks[w] * 0.18;
-
-      const lx = cur.x - px * halfWidth;
-      const lz = cur.z - pz * halfWidth;
-      const rx = cur.x + px * halfWidth;
-      const rz = cur.z + pz * halfWidth;
-
-      // Tiny normal offset so decals hug the sand surface while polygonOffset resolves z-fighting
-      const lift = 0.01;
-      const left = new THREE.Vector3(lx, sampleDuneHeight(lx, lz) + lift, lz);
-      const center = new THREE.Vector3(cur.x, groundY + lift, cur.z);
-      const right = new THREE.Vector3(rx, sampleDuneHeight(rx, rz) + lift, rz);
-
+      // Per-wheel width & rut depth scale with soft sand, tire air-down (تنسيم), diffLock & wheel sinkage
+      const halfWidth = baseHalfWidth + state.wheelSinks[w] * 0.2;
       const airDownDepth = (1 - psiNorm) * 0.22;
       const diffLockDepth = state.diffLock ? 0.14 : 0;
       const intensity = clamp(
-        0.24 +
+        (0.24 +
           airDownDepth +
           diffLockDepth +
-          state.wheelSinks[w] * 1.15 +
+          state.wheelSinks[w] * 1.18 +
           state.bogging * 0.36 +
-          state.wheelSlip[w] * 0.14,
+          state.wheelSlip[w] * 0.14) *
+          clamp(terrainSample.softness * 1.15, 0.45, 1.1),
         0.22,
         1.0,
       );
 
       const list = this.samples[w];
-      list.push({
-        left,
-        center,
-        right,
-        vCoord: this.distanceAccum[w] * 0.85,
-        intensity,
-        breakHere,
-      });
+      list.push(
+        buildCrossSection(
+          cur.x,
+          cur.z,
+          px,
+          pz,
+          halfWidth,
+          this.distanceAccum[w] * 0.85,
+          intensity,
+          breakHere,
+        ),
+      );
 
       if (list.length > this.maxPoints) {
         list.shift();
@@ -322,47 +346,69 @@ export class TireTrackSystem {
       // Subtle natural sand/earth rut alpha (soft on firm sand, mildly deeper when aired down / bogged / diff-locked)
       const alpha = clamp(tailFade * endFade * (0.24 + 0.32 * smp.intensity), 0, 0.56);
 
-      // Sample exact local terrain sand/grass tint & darken only mildly for compressed rut depth (never black asphalt!)
+      // Sample exact local terrain sand/grass tint:
+      // - Compressed center groove darkens subtly (0.86..0.66)
+      // - Raised pushed-aside sand berms stay sunlit (1.03x local sand tint!)
       sampleTerrainSurfaceTint(smp.center.x, smp.center.z, smp.center.y, n.y, this.tmpColor);
+      this.tmpBermColor.copy(this.tmpColor).multiplyScalar(1.03);
       const rutShade = clamp(0.86 - smp.intensity * 0.18, 0.66, 0.86);
       this.tmpColor.multiplyScalar(rutShade);
 
-      const baseV = i * 3;
-      const pts = [smp.left, smp.center, smp.right];
-      const uVals = [0.0, 0.5, 1.0];
+      // Sculpted rut-wall normals catch directional golden-hour light on the raised sand berms
+      const tilt = 0.38;
+      const nBLx = n.x - smp.perpX * tilt;
+      const nBLy = n.y;
+      const nBLz = n.z - smp.perpZ * tilt;
+      const invBL = 1 / (Math.hypot(nBLx, nBLy, nBLz) || 1);
 
-      for (let k = 0; k < 3; k++) {
+      const nBRx = n.x + smp.perpX * tilt;
+      const nBRy = n.y;
+      const nBRz = n.z + smp.perpZ * tilt;
+      const invBR = 1 / (Math.hypot(nBRx, nBRy, nBRz) || 1);
+
+      const baseV = i * 5;
+      const pts = [smp.outerLeft, smp.bermLeft, smp.center, smp.bermRight, smp.outerRight];
+      const uVals = [0.02, 0.22, 0.5, 0.78, 0.98];
+      const alphaScales = [0.0, 0.72, 1.0, 0.72, 0.0];
+      const normTriplets: Array<[number, number, number]> = [
+        [n.x, n.y, n.z],
+        [nBLx * invBL, nBLy * invBL, nBLz * invBL],
+        [n.x, n.y, n.z],
+        [nBRx * invBR, nBRy * invBR, nBRz * invBR],
+        [n.x, n.y, n.z],
+      ];
+
+      for (let k = 0; k < 5; k++) {
         const vi = baseV + k;
         const p = pts[k];
+        const col = k === 2 ? this.tmpColor : this.tmpBermColor;
 
         posArr[vi * 3] = p.x;
         posArr[vi * 3 + 1] = p.y;
         posArr[vi * 3 + 2] = p.z;
 
-        normArr[vi * 3] = n.x;
-        normArr[vi * 3 + 1] = n.y;
-        normArr[vi * 3 + 2] = n.z;
+        normArr[vi * 3] = normTriplets[k][0];
+        normArr[vi * 3 + 1] = normTriplets[k][1];
+        normArr[vi * 3 + 2] = normTriplets[k][2];
 
         uvArr[vi * 2] = uVals[k];
         uvArr[vi * 2 + 1] = smp.vCoord;
 
-        colArr[vi * 4] = this.tmpColor.r;
-        colArr[vi * 4 + 1] = this.tmpColor.g;
-        colArr[vi * 4 + 2] = this.tmpColor.b;
-        colArr[vi * 4 + 3] = alpha;
+        colArr[vi * 4] = col.r;
+        colArr[vi * 4 + 1] = col.g;
+        colArr[vi * 4 + 2] = col.b;
+        colArr[vi * 4 + 3] = alpha * alphaScales[k];
       }
 
       if (i > 0 && !smp.breakHere) {
-        const pL = (i - 1) * 3;
-        const pC = pL + 1;
-        const pR = pL + 2;
-        const cL = baseV;
-        const cC = baseV + 1;
-        const cR = baseV + 2;
-
-        // Upward-facing winding (CCW from +Y) across left-to-center and center-to-right strips
-        indices.push(pL, pC, cL, pC, cC, cL);
-        indices.push(pC, pR, cC, pR, cR, cC);
+        const prevBase = (i - 1) * 5;
+        for (let s = 0; s < 4; s++) {
+          const p0 = prevBase + s;
+          const p1 = prevBase + s + 1;
+          const c0 = baseV + s;
+          const c1 = baseV + s + 1;
+          indices.push(p0, p1, c0, p1, c1, c0);
+        }
       }
     }
 
@@ -453,6 +499,7 @@ export class SandDustSystem {
   private readonly chunkMat: THREE.MeshLambertMaterial;
   private readonly chunkMesh: THREE.InstancedMesh;
   private readonly tmpDummy = new THREE.Object3D();
+  private readonly tmpChunkColor = new THREE.Color();
 
   constructor(scene: THREE.Scene) {
     const positions = new Float32Array(this.maxParticles * 3);
@@ -493,11 +540,10 @@ export class SandDustSystem {
     this.points.renderOrder = 3;
     scene.add(this.points);
 
-    // Initialize InstancedMesh desert sand chunk pool
+    // Initialize InstancedMesh desert sand chunk pool with per-instance terrain-matched grain colors
     this.chunkGeo = new THREE.DodecahedronGeometry(0.052, 0);
-    const sandChunkColor = new THREE.Color(getHarmonizedDustColorHex()).multiplyScalar(0.84);
     this.chunkMat = new THREE.MeshLambertMaterial({
-      color: sandChunkColor,
+      color: '#ffffff',
     });
     this.chunkMesh = new THREE.InstancedMesh(this.chunkGeo, this.chunkMat, this.maxChunks);
     this.chunkMesh.frustumCulled = false;
@@ -508,6 +554,7 @@ export class SandDustSystem {
     this.tmpDummy.position.set(0, -999, 0);
     this.tmpDummy.scale.setScalar(0.0001);
     this.tmpDummy.updateMatrix();
+    this.tmpChunkColor.set(getHarmonizedDustColorHex());
     for (let i = 0; i < this.maxChunks; i++) {
       this.chunks.push({
         x: 0,
@@ -526,8 +573,10 @@ export class SandDustSystem {
         active: false,
       });
       this.chunkMesh.setMatrixAt(i, this.tmpDummy.matrix);
+      this.chunkMesh.setColorAt(i, this.tmpChunkColor);
     }
     this.chunkMesh.instanceMatrix.needsUpdate = true;
+    if (this.chunkMesh.instanceColor) this.chunkMesh.instanceColor.needsUpdate = true;
     scene.add(this.chunkMesh);
   }
 
@@ -638,11 +687,15 @@ export class SandDustSystem {
     const chunkBudget = Math.min(12, Math.floor(this.chunkSpawnAccum));
     this.chunkSpawnAccum -= Math.floor(this.chunkSpawnAccum);
 
+    let chunkColorsDirty = false;
     if (chunkBudget > 0) {
       for (let b = 0; b < chunkBudget; b++) {
         const w = (this.chunkCursor + b) & 3;
         const contact = state.wheelContacts[w];
         if (!contact.grounded) continue;
+        // Zero sand chunk spray on the concrete workshop pad
+        const tSample = sampleTerrain(contact.x, contact.z);
+        if (tSample.softness <= 0.05) continue;
 
         const spinAbs = Math.abs(state.wheelAngularVel[w]);
         const spinNorm = clamp(spinAbs / 24, 0, 1);
@@ -659,7 +712,8 @@ export class SandDustSystem {
         if (sprayEnergy < 0.14) continue;
         if (Math.random() > Math.min(0.95, sprayEnergy * 0.85)) continue;
 
-        const c = this.chunks[this.chunkCursor];
+        const ci = this.chunkCursor;
+        const c = this.chunks[ci];
         this.chunkCursor = (this.chunkCursor + 1) % this.maxChunks;
 
         const sideSpread = 0.24 + driftFactor * 0.22;
@@ -686,7 +740,16 @@ export class SandDustSystem {
         c.vrx = (Math.random() - 0.5) * 14;
         c.vry = (Math.random() - 0.5) * 14;
         c.baseScale = (0.55 + Math.random() * 0.85) * (0.85 + state.bogging * 0.45);
+
+        // Match flying sand clods to exact local sand/grass terrain tone with natural grain variation
+        sampleTerrainSurfaceTint(c.x, c.z, c.y, tSample.normal.y, this.tmpChunkColor);
+        this.tmpChunkColor.multiplyScalar(0.8 + Math.random() * 0.26);
+        this.chunkMesh.setColorAt(ci, this.tmpChunkColor);
+        chunkColorsDirty = true;
       }
+    }
+    if (chunkColorsDirty && this.chunkMesh.instanceColor) {
+      this.chunkMesh.instanceColor.needsUpdate = true;
     }
 
     // 3. Integrate soft dust puffs with terrain heightmap floor clamp
