@@ -1,10 +1,16 @@
 import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
-import { loadCachedGltf } from '../lib/glbCache.ts';
+import {
+  getCharacterSpec,
+  resolveAndLoadCharacterGltf,
+  resolveInitialCharacterId,
+  type CharacterId,
+} from '../lib/characters.ts';
 import {
   clamp,
   DESERT_ROCKS,
   sampleDriveableHeight,
+  sampleDuneNormal,
   WORKSHOP_WALL_OBSTACLES,
   WORLD_RADIUS,
   type OrientedBoxObstacle,
@@ -28,6 +34,8 @@ export interface OnFootInput {
   moveZ: number;
   /** -1 (left) to +1 (right) relative to active camera */
   moveX: number;
+  /** Shift sprint modifier */
+  sprint?: boolean;
 }
 
 export interface OnFootState {
@@ -44,9 +52,9 @@ export interface OnFootState {
 const REENTER_DISTANCE_M = 5.4;
 const OWN_TIRE_INTERACT_DISTANCE_M = 4.4;
 const WALK_SPEED_MS = 4.8;
+const SPRINT_SPEED_MS = 7.4;
 const PLAYER_RADIUS = 0.48;
-const PLAYER_TARGET_HEIGHT_M = 1.8;
-const PLAYER_MODEL_URL = '/models/player.glb';
+const PLAYER_TARGET_HEIGHT_M = 1.78;
 
 /**
  * Auto-detects whether a loaded humanoid GLB faces +Z or -Z by checking eye/face/footwear Z bias
@@ -112,6 +120,8 @@ export class PlayerOnFootController {
   private glbAvatarWrap: THREE.Group | null = null;
   private glbModelRoot: THREE.Group | null = null;
   private rigBones: HumanoidRigBones | null = null;
+  private activeCharacterId: CharacterId;
+  private characterLoadToken = 0;
   private isSeatedInCabin = true;
   private isMountedOnHorse = false;
   private seatedIsDriver = true;
@@ -119,19 +129,23 @@ export class PlayerOnFootController {
   private seatedSteerAngle = 0;
   private mountedHorsePitch = 0;
   private mountedSpeedRatio = 0;
-  private sanitizedClipArmSwing = false;
-  private glbLoadAttempted = false;
   private walkPhase = 0;
   private idlePhase = 0;
+  private smoothSlopePitch = 0;
 
-  // AnimationMixer state (active when /models/player.glb includes animation clips)
+  // AnimationMixer state (active when loaded character GLB ships embedded AnimationClips)
   private mixer: THREE.AnimationMixer | null = null;
   private idleAction: THREE.AnimationAction | null = null;
   private walkAction: THREE.AnimationAction | null = null;
-  private walkBlendWeight = 0;
+  private runAction: THREE.AnimationAction | null = null;
+  private hasLocomotionClips = false;
+  private animIdleWeight = 1;
+  private animWalkWeight = 0;
+  private animRunWeight = 0;
   private isDisposed = false;
 
-  constructor(scene: THREE.Scene) {
+  constructor(scene: THREE.Scene, initialCharacterId?: CharacterId) {
+    this.activeCharacterId = initialCharacterId ?? resolveInitialCharacterId();
     this.root = new THREE.Group();
     this.root.visible = false;
 
@@ -190,8 +204,8 @@ export class PlayerOnFootController {
     headwear.frustumCulled = false;
     this.fallbackMeshGroup.add(headwear);
 
-    // Preload /models/player.glb immediately on startup
-    this.ensurePlayerGlbLoaded();
+    // Preload assigned local character GLB (char_adventurer / char_casual / char_tactical, fallback player.glb)
+    this.loadCharacterModel(this.activeCharacterId);
 
     // Subtle ground contact ring so character looks firmly planted on bright sand & workshop slab (hidden while seated in cabin)
     this.shadowRing = new THREE.Mesh(
@@ -211,30 +225,65 @@ export class PlayerOnFootController {
     scene.add(this.root);
   }
 
-  /**
-   * Loads and mounts /models/player.glb cleanly (never hiding centered humanoid meshes via IQR
-   * outlier filters, forcing visible=true & frustumCulled=false, normalizing height to ~1.8m,
-   * aligning feet to y=0, and hiding the capsule placeholder immediately upon mount).
-   */
-  private ensurePlayerGlbLoaded(): void {
-    if (this.glbAvatarWrap || this.glbLoadAttempted) return;
-    this.glbLoadAttempted = true;
+  public getCharacterId(): CharacterId {
+    return this.activeCharacterId;
+  }
 
-    void loadCachedGltf(PLAYER_MODEL_URL).then((asset) => {
-      if (this.isDisposed) return;
-      if (!asset) {
+  /**
+   * Switches the active local player character model cleanly at runtime (e.g. from room
+   * duplicate-avoidance assignment or the compact character switcher in the drawer).
+   */
+  public setCharacterId(id: CharacterId): void {
+    if (this.activeCharacterId === id && (this.glbAvatarWrap || this.characterLoadToken > 0)) {
+      return;
+    }
+    this.activeCharacterId = id;
+    this.loadCharacterModel(id);
+  }
+
+  /**
+   * Resolves and mounts the assigned character GLB/GLTF cleanly (falling back to /models/player.glb),
+   * forcing visible=true & frustumCulled=false on all sub-meshes, normalizing height to ~1.78m from
+   * Box3, grounding feet to y=0, and preserving any active cabin seat or horse saddle pose.
+   */
+  private loadCharacterModel(id: CharacterId): void {
+    const token = ++this.characterLoadToken;
+    const spec = getCharacterSpec(id);
+
+    void resolveAndLoadCharacterGltf(id).then((resolved) => {
+      if (this.isDisposed || token !== this.characterLoadToken) return;
+      if (!resolved) {
         console.warn(
-          `[desert-offroad] ${PLAYER_MODEL_URL} could not be loaded; keeping capsule fallback.`,
+          `[desert-offroad] Character "${id}" and fallback /models/player.glb could not be loaded; keeping capsule fallback.`,
         );
         return;
       }
 
       try {
-        const model = cloneSkinned(asset.scene) as THREE.Group;
+        // Detach previous character wrapper & animation mixer cleanly without disposing shared cache geometry
+        if (this.mixer) {
+          this.mixer.stopAllAction();
+          if (this.glbModelRoot) {
+            this.mixer.uncacheRoot(this.glbModelRoot);
+          }
+          this.mixer = null;
+          this.idleAction = null;
+          this.walkAction = null;
+          this.runAction = null;
+          this.hasLocomotionClips = false;
+        }
+        if (this.glbAvatarWrap) {
+          this.bodyGroup.remove(this.glbAvatarWrap);
+          this.glbAvatarWrap = null;
+          this.glbModelRoot = null;
+        }
+
+        const model = cloneSkinned(resolved.asset.scene) as THREE.Group;
         model.visible = true;
 
         model.traverse((node) => {
           node.visible = true;
+          node.frustumCulled = false;
           if (node instanceof THREE.Mesh) {
             node.castShadow = true;
             node.receiveShadow = true;
@@ -255,13 +304,14 @@ export class PlayerOnFootController {
         wrap.add(model);
         wrap.updateMatrixWorld(true);
 
-        // Use exact full Box3 on humanoid GLB (do NOT use vehicle IQR filter which hides centered torso/limbs!)
+        // Normalize full Box3 height to ~1.78m and ground feet cleanly to y = 0
         const bounds = new THREE.Box3().setFromObject(wrap);
         const size = bounds.getSize(new THREE.Vector3());
         const center = bounds.getCenter(new THREE.Vector3());
+        const targetHeight = spec.targetHeightM || PLAYER_TARGET_HEIGHT_M;
 
         if (size.y > 0.05) {
-          const scale = PLAYER_TARGET_HEIGHT_M / size.y;
+          const scale = targetHeight / size.y;
           wrap.scale.setScalar(scale);
           wrap.position.set(-center.x * scale, -bounds.min.y * scale, -center.z * scale);
         }
@@ -271,13 +321,13 @@ export class PlayerOnFootController {
         this.glbModelRoot = model;
         this.bodyGroup.add(wrap);
 
-        // Permanently hide capsule placeholder once /models/player.glb is mounted
+        // Hide capsule placeholder once character GLB is mounted
         this.fallbackMeshGroup.visible = false;
 
         this.rigBones = captureHumanoidRigBones(model, wrap);
 
-        if (asset.animations.length > 0) {
-          this.setupAnimations(model, asset.animations);
+        if (resolved.asset.animations.length > 0) {
+          this.setupAnimations(model, resolved.asset.animations);
         }
 
         if (this.isMountedOnHorse) {
@@ -298,16 +348,22 @@ export class PlayerOnFootController {
           configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, this.seatedScale);
           this.root.updateMatrixWorld(true);
           applySeatedHumanoidPose(wrap, this.rigBones, this.seatedIsDriver, this.seatedSteerAngle);
-        } else if (asset.animations.length === 0) {
-          this.applyNaturalArmAndStridePose(0, 0, true);
+        } else if (!this.hasLocomotionClips && !this.idleAction) {
+          this.applyNaturalArmAndStridePose(0, 0, true, false, 0);
         }
       } catch (err) {
         console.warn(
-          `[desert-offroad] Failed to mount ${PLAYER_MODEL_URL}; keeping capsule fallback:`,
+          `[desert-offroad] Failed to mount character "${id}" (${resolved.url}); keeping fallback:`,
           err,
         );
       }
     });
+  }
+
+  private ensurePlayerGlbLoaded(): void {
+    if (!this.glbAvatarWrap && this.characterLoadToken === 0) {
+      this.loadCharacterModel(this.activeCharacterId);
+    }
   }
 
   private applyRootAxisRotation(
@@ -322,14 +378,15 @@ export class PlayerOnFootController {
   }
 
   /**
-   * Resets arm/shoulder bones to their clean bind rest pose and gently lowers the ReadyPlayerMe
-   * A-pose arms straight down beside the thighs (never crossing behind the back or clipping torso),
-   * then applies clean forward-backward swing around the character's lateral X axis.
+   * Procedural limb/torso/head locomotion fallback synced to velocity, sprint state, and terrain slope.
+   * Used for rigs without walk/run clips (e.g. char_casual, char_tactical while moving, or player.glb).
    */
   private applyNaturalArmAndStridePose(
     speedRatio: number,
     phase: number,
     includeLegsAndSpine: boolean,
+    isSprinting = false,
+    slopePitch = 0,
   ): void {
     const b = this.rigBones;
     if (!b) return;
@@ -357,87 +414,79 @@ export class PlayerOnFootController {
       reset(b.spine1);
       reset(b.spine2);
       reset(b.neck);
+      reset(b.head);
     }
 
-    const stride = Math.sin(phase) * speedRatio;
+    const sprintBoost = isSprinting ? 1.28 : 1.0;
+    const stride = Math.sin(phase) * speedRatio * sprintBoost;
     const breath = Math.sin(this.idlePhase * 2.1);
 
-    // Left arm stays relaxed at the left side with natural walking swing
+    // Left arm stays relaxed at the left side with natural walking/sprinting swing
     this.applyRootAxisRotation(b.leftArm, 0, 0, 1, 0.28);
-    this.applyRootAxisRotation(b.leftArm, 1, 0, 0, -stride * 0.34);
-    this.applyRootAxisRotation(b.leftForeArm, 1, 0, 0, 0.14 + Math.max(0, -stride) * 0.18);
+    this.applyRootAxisRotation(b.leftArm, 1, 0, 0, -stride * 0.38);
+    this.applyRootAxisRotation(
+      b.leftForeArm,
+      1,
+      0,
+      0,
+      (isSprinting ? 0.34 : 0.14) + Math.max(0, -stride) * 0.22,
+    );
 
     // Right arm holds the active hunting weapon cleanly forward in front of the right side
-    // Lower arm slightly inward (-Z roll), then pitch shoulder & forearm forward (+X) into ready-aim grip
     const aimTilt = clamp(this.lastAimPitch * 0.45, -0.35, 0.35);
     this.applyRootAxisRotation(b.rightArm, 0, 0, -1, 0.24);
-    this.applyRootAxisRotation(b.rightArm, 1, 0, 0, 0.72 + aimTilt + stride * 0.06);
+    this.applyRootAxisRotation(b.rightArm, 1, 0, 0, 0.72 + aimTilt + stride * 0.08);
     this.applyRootAxisRotation(b.rightForeArm, 1, 0, 0, 0.52 + breath * 0.018);
 
     if (includeLegsAndSpine) {
       // Smooth alternating leg stride strictly along character forward/back plane
-      this.applyRootAxisRotation(b.leftUpLeg, 1, 0, 0, stride * 0.44);
-      this.applyRootAxisRotation(b.rightUpLeg, 1, 0, 0, -stride * 0.44);
-      this.applyRootAxisRotation(b.leftLeg, 1, 0, 0, -Math.max(0, -stride) * 0.38);
-      this.applyRootAxisRotation(b.rightLeg, 1, 0, 0, -Math.max(0, stride) * 0.38);
-      this.applyRootAxisRotation(
-        b.spine,
-        1,
-        0,
-        0,
-        speedRatio * 0.05 + (1 - speedRatio) * breath * 0.014,
-      );
+      this.applyRootAxisRotation(b.leftUpLeg, 1, 0, 0, stride * 0.46);
+      this.applyRootAxisRotation(b.rightUpLeg, 1, 0, 0, -stride * 0.46);
+      this.applyRootAxisRotation(b.leftLeg, 1, 0, 0, -Math.max(0, -stride) * 0.42);
+      this.applyRootAxisRotation(b.rightLeg, 1, 0, 0, -Math.max(0, stride) * 0.42);
+      const torsoLean =
+        speedRatio * (isSprinting ? 0.14 : 0.06) +
+        clamp(slopePitch * 0.35, -0.14, 0.16) +
+        (1 - speedRatio) * breath * 0.014;
+      this.applyRootAxisRotation(b.spine, 1, 0, 0, torsoLean);
+      this.applyRootAxisRotation(b.head, 1, 0, 0, -torsoLean * 0.45 + aimTilt * 0.35);
     }
-  }
-
-  /**
-   * Inspects animation clips for incompatible shoulder/arm/forearm rotation tracks (e.g. clips
-   * exported with mismatched bind axes that fold arms behind the back) and strips distorted arm
-   * tracks so our clean rest-pose + gentle walk swing keeps the character natural.
-   */
-  private sanitizeClipForRig(clip: THREE.AnimationClip): THREE.AnimationClip {
-    let strippedArmTracks = false;
-    const keptTracks = clip.tracks.filter((track) => {
-      const isArmTrack = /(?:left|right)(?:shoulder|arm|forearm)/i.test(track.name);
-      if (!isArmTrack || !(track instanceof THREE.QuaternionKeyframeTrack)) return true;
-
-      // Sample quaternion magnitudes/angles vs bind pose; if a track twists > 95 deg from identity, strip it
-      const vals = track.values;
-      for (let i = 0; i + 3 < vals.length; i += 4) {
-        const w = Math.abs(vals[i + 3]);
-        if (w < 0.65) {
-          strippedArmTracks = true;
-          return false;
-        }
-      }
-      return true;
-    });
-
-    if (strippedArmTracks) {
-      this.sanitizedClipArmSwing = true;
-      return new THREE.AnimationClip(clip.name, clip.duration, keptTracks);
-    }
-    return clip;
   }
 
   private setupAnimations(model: THREE.Group, rawClips: THREE.AnimationClip[]): void {
-    const clips = rawClips.map((c) => this.sanitizeClipForRig(c));
     const mixer = new THREE.AnimationMixer(model);
 
+    const isPoseOrDeath = (name: string): boolean => /t-?pose|a-?pose|dead|death|die/i.test(name);
+
     const idleClip =
-      clips.find((c) => /idle|stand|breath/i.test(c.name)) ??
-      clips.find((c) => !/walk|run|jog/i.test(c.name)) ??
-      clips[0];
+      rawClips.find((c) => /(\||^|_)idle(_animation)?$/i.test(c.name)) ??
+      rawClips.find((c) => /idle|stand|breath/i.test(c.name) && !isPoseOrDeath(c.name)) ??
+      rawClips.find((c) => !/walk|run|jog|sprint/i.test(c.name) && !isPoseOrDeath(c.name)) ??
+      null;
 
     const walkClip =
-      clips.find((c) => /walk|jog|stride/i.test(c.name)) ??
-      clips.find((c) => /run/i.test(c.name)) ??
-      clips.find((c) => c !== idleClip) ??
-      clips[0];
+      rawClips.find((c) => /(\||^|_)walk$/i.test(c.name)) ??
+      rawClips.find(
+        (c) => /walk|jog|stride/i.test(c.name) && !/side|back|left|right/i.test(c.name),
+      ) ??
+      null;
+
+    const runClip =
+      rawClips.find((c) => /(\||^|_)run$/i.test(c.name)) ??
+      rawClips.find((c) => /\brun\b|sprint/i.test(c.name) && !/side|back/i.test(c.name)) ??
+      null;
 
     this.mixer = mixer;
     this.idleAction = idleClip ? mixer.clipAction(idleClip) : null;
     this.walkAction = walkClip ? mixer.clipAction(walkClip) : null;
+    this.runAction = runClip ? mixer.clipAction(runClip) : null;
+    this.hasLocomotionClips = Boolean(
+      (this.walkAction && this.walkAction !== this.idleAction) ||
+        (this.runAction && this.runAction !== this.idleAction),
+    );
+    this.animIdleWeight = 1;
+    this.animWalkWeight = 0;
+    this.animRunWeight = 0;
 
     if (this.idleAction) {
       this.idleAction.enabled = true;
@@ -448,6 +497,15 @@ export class PlayerOnFootController {
       this.walkAction.enabled = true;
       this.walkAction.setEffectiveWeight(0);
       this.walkAction.play();
+    }
+    if (
+      this.runAction &&
+      this.runAction !== this.idleAction &&
+      this.runAction !== this.walkAction
+    ) {
+      this.runAction.enabled = true;
+      this.runAction.setEffectiveWeight(0);
+      this.runAction.play();
     }
   }
 
@@ -649,11 +707,21 @@ export class PlayerOnFootController {
     } else {
       this.walkPhase *= Math.exp(-8 * dt);
     }
-    if (this.rigBones) {
-      this.applyNaturalArmAndStridePose(strideRatio, this.walkPhase, true);
+    if (this.mixer && this.hasLocomotionClips && this.walkAction) {
+      this.idleAction?.setEffectiveWeight(1 - strideRatio);
+      this.walkAction.setEffectiveWeight(strideRatio);
+      this.runAction?.setEffectiveWeight(0);
+      this.walkAction.timeScale = 1.05;
+      this.mixer.update(dt);
+      this.bodyGroup.position.y = 0;
+    } else if (this.rigBones) {
+      this.applyNaturalArmAndStridePose(strideRatio, this.walkPhase, true, false, 0);
+      this.bodyGroup.position.y =
+        strideRatio > 0.05 ? Math.abs(Math.sin(this.walkPhase)) * 0.04 * strideRatio : 0;
+    } else {
+      this.bodyGroup.position.y =
+        strideRatio > 0.05 ? Math.abs(Math.sin(this.walkPhase)) * 0.04 * strideRatio : 0;
     }
-    this.bodyGroup.position.y =
-      strideRatio > 0.05 ? Math.abs(Math.sin(this.walkPhase)) * 0.04 * strideRatio : 0;
   }
 
   /**
@@ -834,9 +902,11 @@ export class PlayerOnFootController {
     const prevX = this.state.x;
     const prevZ = this.state.z;
 
+    const isSprinting = Boolean(input.sprint) && mag > 0.05;
+    const targetMoveSpeed = isSprinting ? SPRINT_SPEED_MS : WALK_SPEED_MS;
     if (mag > 0.05) {
-      vx = (vx / mag) * WALK_SPEED_MS;
-      vz = (vz / mag) * WALK_SPEED_MS;
+      vx = (vx / mag) * targetMoveSpeed;
+      vz = (vz / mag) * targetMoveSpeed;
       this.state.x += vx * dt;
       this.state.z += vz * dt;
     }
@@ -868,6 +938,11 @@ export class PlayerOnFootController {
 
     const actualSpeed = dt > 1e-4 ? Math.hypot(this.state.x - prevX, this.state.z - prevZ) / dt : 0;
     const speedRatio = clamp(actualSpeed / WALK_SPEED_MS, 0, 1);
+    const runRatio = clamp((actualSpeed - WALK_SPEED_MS * 0.92) / (SPRINT_SPEED_MS - WALK_SPEED_MS * 0.92), 0, 1);
+    const terrainNormal = sampleDuneNormal(this.state.x, this.state.z);
+    // Forward slope pitch (+ when walking uphill, - when walking downhill)
+    const rawSlopePitch = clamp(-(terrainNormal.x * fwdX + terrainNormal.z * fwdZ), -0.42, 0.42);
+    this.smoothSlopePitch += (rawSlopePitch - this.smoothSlopePitch) * Math.min(1, 8.0 * dt);
 
     // Grounded terrain/slab height & vehicle proximity
     this.state.y = sampleDriveableHeight(this.state.x, this.state.z);
@@ -887,50 +962,84 @@ export class PlayerOnFootController {
     this.root.rotation.set(0, this.state.heading, 0);
     configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, false, 1);
 
-    // Drive AnimationMixer if GLB ships clips; otherwise animate skeleton bones (or subtle bob on fallback)
+    // Drive AnimationMixer with damped cross-fading (idle / walk / sprint) when clips exist;
+    // gracefully fall back to procedural limb/torso/head locomotion synced to velocity & terrain slope.
     this.idlePhase += dt;
-    if (this.mixer) {
-      const targetWalk = speedRatio > 0.08 ? 1 : 0;
-      this.walkBlendWeight += (targetWalk - this.walkBlendWeight) * Math.min(1, 8.5 * dt);
+    const blendAlpha = 1 - Math.exp(-8.5 * dt);
+    if (this.mixer && this.hasLocomotionClips) {
+      const isMoving = speedRatio > 0.08;
+      const targetRun = isMoving && this.runAction ? (isSprinting ? 1 : runRatio) : 0;
+      const targetWalk = isMoving ? 1 - targetRun : 0;
+      const targetIdle = isMoving ? 0 : 1;
 
-      if (this.idleAction && this.walkAction && this.walkAction !== this.idleAction) {
-        this.idleAction.setEffectiveWeight(1 - this.walkBlendWeight);
-        this.walkAction.setEffectiveWeight(this.walkBlendWeight);
-        this.walkAction.timeScale = clamp(0.65 + speedRatio * 0.6, 0.55, 1.35);
-      } else if (this.walkAction) {
-        this.walkAction.timeScale =
-          speedRatio > 0.08 ? clamp(0.65 + speedRatio * 0.6, 0.55, 1.35) : 0.2;
+      this.animIdleWeight += (targetIdle - this.animIdleWeight) * blendAlpha;
+      this.animWalkWeight += (targetWalk - this.animWalkWeight) * blendAlpha;
+      this.animRunWeight += (targetRun - this.animRunWeight) * blendAlpha;
+
+      this.idleAction?.setEffectiveWeight(this.animIdleWeight);
+      if (this.walkAction && this.walkAction !== this.idleAction) {
+        this.walkAction.setEffectiveWeight(this.animWalkWeight);
+        this.walkAction.timeScale = clamp(0.75 + speedRatio * 0.55, 0.65, 1.4);
+      }
+      if (
+        this.runAction &&
+        this.runAction !== this.idleAction &&
+        this.runAction !== this.walkAction
+      ) {
+        this.runAction.setEffectiveWeight(this.animRunWeight);
+        this.runAction.timeScale = clamp(0.85 + runRatio * 0.45, 0.8, 1.45);
+      }
+
+      if (isMoving) {
+        this.walkPhase += dt * (isSprinting ? 11.5 : 7.5 + speedRatio * 3.5);
+      } else {
+        this.walkPhase *= Math.exp(-8 * dt);
       }
 
       this.mixer.update(dt);
-      if (this.sanitizedClipArmSwing && this.rigBones) {
-        if (speedRatio > 0.08) {
-          this.walkPhase += dt * (7.2 + speedRatio * 4.0);
-        } else {
-          this.walkPhase *= Math.exp(-8 * dt);
-        }
-        this.applyNaturalArmAndStridePose(speedRatio, this.walkPhase, false);
-      }
+      // Subtle terrain slope torso compensation without breaking clip animations
+      this.bodyGroup.position.y = 0;
+      this.bodyGroup.rotation.set(clamp(this.smoothSlopePitch * 0.16, -0.09, 0.09), 0, 0);
+      this.bodyGroup.scale.set(1, 1, 1);
+    } else if (this.mixer && this.idleAction && speedRatio <= 0.08) {
+      // Idle-only embedded clip (e.g. char_tactical.glb): play smooth embedded idle when standing
+      this.animIdleWeight += (1 - this.animIdleWeight) * blendAlpha;
+      this.idleAction.setEffectiveWeight(this.animIdleWeight);
+      this.walkPhase *= Math.exp(-8 * dt);
+      this.mixer.update(dt);
       this.bodyGroup.position.y = 0;
       this.bodyGroup.rotation.set(0, 0, 0);
       this.bodyGroup.scale.set(1, 1, 1);
     } else if (this.rigBones && this.glbModelRoot) {
+      if (this.idleAction) {
+        this.animIdleWeight += (0 - this.animIdleWeight) * blendAlpha;
+        this.idleAction.setEffectiveWeight(this.animIdleWeight);
+      }
       if (speedRatio > 0.08) {
-        this.walkPhase += dt * (7.2 + speedRatio * 4.0);
+        this.walkPhase += dt * (isSprinting ? 11.2 : 7.2 + speedRatio * 4.0);
       } else {
         this.walkPhase *= Math.exp(-8 * dt);
       }
-      this.applyNaturalArmAndStridePose(speedRatio, this.walkPhase, true);
+      this.applyNaturalArmAndStridePose(
+        speedRatio,
+        this.walkPhase,
+        true,
+        isSprinting,
+        this.smoothSlopePitch,
+      );
       this.bodyGroup.position.y =
-        speedRatio > 0.08 ? Math.abs(Math.sin(this.walkPhase)) * 0.045 * speedRatio : 0;
+        speedRatio > 0.08
+          ? Math.abs(Math.sin(this.walkPhase)) * (isSprinting ? 0.068 : 0.045) * speedRatio
+          : 0;
       this.bodyGroup.rotation.set(0, 0, 0);
       this.bodyGroup.scale.set(1, 1, 1);
     } else {
       if (speedRatio > 0.08) {
-        this.walkPhase += dt * (7.5 + speedRatio * 4.2);
-        this.bodyGroup.position.y = Math.abs(Math.sin(this.walkPhase)) * 0.072 * speedRatio;
+        this.walkPhase += dt * (isSprinting ? 11.5 : 7.5 + speedRatio * 4.2);
+        this.bodyGroup.position.y =
+          Math.abs(Math.sin(this.walkPhase)) * (isSprinting ? 0.095 : 0.072) * speedRatio;
         this.bodyGroup.rotation.z = Math.sin(this.walkPhase) * 0.036 * speedRatio;
-        this.bodyGroup.rotation.x = 0.045 * speedRatio;
+        this.bodyGroup.rotation.x = (isSprinting ? 0.08 : 0.045) * speedRatio;
         this.bodyGroup.scale.set(1, 1, 1);
       } else {
         this.walkPhase = 0;

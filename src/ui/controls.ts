@@ -489,9 +489,11 @@ export class InputController {
     const back = this.keys.has('KeyS') || this.keys.has('ArrowDown') || this.hasTouchHold('backward') ? 1 : 0;
     const left = this.keys.has('KeyA') || this.keys.has('ArrowLeft') || this.hasTouchHold('left') ? 1 : 0;
     const right = this.keys.has('KeyD') || this.keys.has('ArrowRight') || this.hasTouchHold('right') ? 1 : 0;
+    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
     return {
       moveZ: fwd - back,
       moveX: right - left, // +1 right (D/ArrowRight), -1 left (A/ArrowLeft)
+      sprint,
     };
   }
 

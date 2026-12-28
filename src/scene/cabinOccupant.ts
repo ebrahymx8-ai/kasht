@@ -160,28 +160,91 @@ export function captureHumanoidRigBones(
 
   model.traverse((node) => {
     if (!(node instanceof THREE.Bone) && node.type !== 'Bone') return;
-    const n = node.name.toLowerCase();
-    if (!bones.hips && /^hips(_\d+)?$/i.test(n)) bones.hips = record(node);
-    else if (!bones.spine && /^spine(_\d+)?$/i.test(n)) bones.spine = record(node);
-    else if (!bones.spine1 && /^spine1(_\d+)?$/i.test(n)) bones.spine1 = record(node);
-    else if (!bones.spine2 && /^spine2(_\d+)?$/i.test(n)) bones.spine2 = record(node);
-    else if (!bones.neck && /^neck(_\d+)?$/i.test(n)) bones.neck = record(node);
-    else if (!bones.head && /^head(_\d+)?$/i.test(n)) bones.head = record(node);
-    else if (!bones.headTop && /headtop/i.test(n)) bones.headTop = record(node);
-    else if (!bones.leftShoulder && /leftshoulder/i.test(n)) bones.leftShoulder = record(node);
-    else if (!bones.rightShoulder && /rightshoulder/i.test(n)) bones.rightShoulder = record(node);
-    else if (!bones.leftArm && /leftarm/i.test(n) && !/forearm/i.test(n)) bones.leftArm = record(node);
-    else if (!bones.rightArm && /rightarm/i.test(n) && !/forearm/i.test(n)) bones.rightArm = record(node);
-    else if (!bones.leftForeArm && /leftforearm/i.test(n)) bones.leftForeArm = record(node);
-    else if (!bones.rightForeArm && /rightforearm/i.test(n)) bones.rightForeArm = record(node);
-    else if (!bones.leftHand && /lefthand/i.test(n) && !/thumb|index|middle|ring|pinky/i.test(n)) {
+    // Normalize Mixamo (`mixamorig:`), Blender (`upper_arm_L_07`), and Wolf3D (`LeftArm_27`) bone names
+    const raw = node.name.toLowerCase();
+    const n = raw.replace(/^mixamorig:/, '');
+
+    if (!bones.hips && /^(?:hips|pelvis)(?:_\d+)?$/.test(n)) {
+      bones.hips = record(node);
+    } else if (!bones.spine && /^spine(?:_0?0|_\d+)?$/.test(n) && !/^spine[12]/.test(n)) {
+      bones.spine = record(node);
+    } else if (!bones.spine1 && /^spine1(?:_\d+)?$/.test(n)) {
+      bones.spine1 = record(node);
+    } else if (!bones.spine2 && /^spine2(?:_\d+)?$/.test(n)) {
+      bones.spine2 = record(node);
+    } else if (!bones.neck && /^neck(?:_\d+)?$/.test(n)) {
+      bones.neck = record(node);
+    } else if (!bones.head && /^head(?:_\d+)?$/.test(n)) {
+      bones.head = record(node);
+    } else if (!bones.headTop && /headtop/.test(n)) {
+      bones.headTop = record(node);
+    } else if (
+      !bones.leftShoulder &&
+      (/leftshoulder/.test(n) || /^clavicle_l(?:_\d+)?$/.test(n) || /^shoulder_l(?:_\d+)?$/.test(n))
+    ) {
+      bones.leftShoulder = record(node);
+    } else if (
+      !bones.rightShoulder &&
+      (/rightshoulder/.test(n) || /^clavicle_r(?:_\d+)?$/.test(n) || /^shoulder_r(?:_\d+)?$/.test(n))
+    ) {
+      bones.rightShoulder = record(node);
+    } else if (
+      !bones.leftArm &&
+      ((/leftarm/.test(n) && !/forearm/.test(n)) || /^upper_arm_l(?:_\d+)?$/.test(n))
+    ) {
+      bones.leftArm = record(node);
+    } else if (
+      !bones.rightArm &&
+      ((/rightarm/.test(n) && !/forearm/.test(n)) || /^upper_arm_r(?:_\d+)?$/.test(n))
+    ) {
+      bones.rightArm = record(node);
+    } else if (
+      !bones.leftForeArm &&
+      (/leftforearm/.test(n) || /^lower_arm_l(?:_\d+)?$/.test(n))
+    ) {
+      bones.leftForeArm = record(node);
+    } else if (
+      !bones.rightForeArm &&
+      (/rightforearm/.test(n) || /^lower_arm_r(?:_\d+)?$/.test(n))
+    ) {
+      bones.rightForeArm = record(node);
+    } else if (
+      !bones.leftHand &&
+      ((/lefthand/.test(n) && !/thumb|index|middle|ring|pinky/.test(n)) ||
+        /^hand_l(?:_\d+)?$/.test(n))
+    ) {
       bones.leftHand = record(node);
-    } else if (!bones.rightHand && /righthand/i.test(n) && !/thumb|index|middle|ring|pinky/i.test(n)) {
+    } else if (
+      !bones.rightHand &&
+      ((/righthand/.test(n) && !/thumb|index|middle|ring|pinky/.test(n)) ||
+        /^hand_r(?:_\d+)?$/.test(n))
+    ) {
       bones.rightHand = record(node);
-    } else if (!bones.leftUpLeg && /leftupleg/i.test(n)) bones.leftUpLeg = record(node);
-    else if (!bones.rightUpLeg && /rightupleg/i.test(n)) bones.rightUpLeg = record(node);
-    else if (!bones.leftLeg && /leftleg/i.test(n) && !/upleg/i.test(n)) bones.leftLeg = record(node);
-    else if (!bones.rightLeg && /rightleg/i.test(n) && !/upleg/i.test(n)) bones.rightLeg = record(node);
+    } else if (
+      !bones.leftUpLeg &&
+      (/leftupleg/.test(n) || /^upper_leg_l(?:_\d+)?$/.test(n) || /^thigh_l(?:_\d+)?$/.test(n))
+    ) {
+      bones.leftUpLeg = record(node);
+    } else if (
+      !bones.rightUpLeg &&
+      (/rightupleg/.test(n) || /^upper_leg_r(?:_\d+)?$/.test(n) || /^thigh_r(?:_\d+)?$/.test(n))
+    ) {
+      bones.rightUpLeg = record(node);
+    } else if (
+      !bones.leftLeg &&
+      ((/leftleg/.test(n) && !/upleg/.test(n)) ||
+        /^lower_leg_l(?:_\d+)?$/.test(n) ||
+        /^calf_l(?:_\d+)?$/.test(n))
+    ) {
+      bones.leftLeg = record(node);
+    } else if (
+      !bones.rightLeg &&
+      ((/rightleg/.test(n) && !/upleg/.test(n)) ||
+        /^lower_leg_r(?:_\d+)?$/.test(n) ||
+        /^calf_r(?:_\d+)?$/.test(n))
+    ) {
+      bones.rightLeg = record(node);
+    }
   });
 
   if (!foundAny) return null;
@@ -200,6 +263,13 @@ export function captureHumanoidRigBones(
     bones.headTop.getWorldPosition(tmpBonePos);
     parent.worldToLocal(tmpBonePos);
     const delta = tmpBonePos.y - bones.hipsHeightM;
+    if (Number.isFinite(delta) && delta > 0.45 && delta < 1.1) {
+      bones.hipsToHeadTopM = delta;
+    }
+  } else if (bones.head) {
+    bones.head.getWorldPosition(tmpBonePos);
+    parent.worldToLocal(tmpBonePos);
+    const delta = tmpBonePos.y + 0.21 - bones.hipsHeightM;
     if (Number.isFinite(delta) && delta > 0.45 && delta < 1.1) {
       bones.hipsToHeadTopM = delta;
     }

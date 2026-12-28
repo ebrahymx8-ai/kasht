@@ -8,6 +8,11 @@ import {
   WORKSHOP_ZONE,
 } from './lib/terrain.ts';
 import {
+  resolveInitialCharacterId,
+  saveCharacterId,
+  type CharacterId,
+} from './lib/characters.ts';
+import {
   getVehicleInteriorId,
   getVehiclePaintId,
   getVehiclePlateConfig,
@@ -248,7 +253,8 @@ function bootstrap(): void {
   const sandDust = new SandDustSystem(scene);
   const aiBots = new AiBotManager(scene);
   const towSystem = new TowSystem(scene, aiBots, progress);
-  const onFoot = new PlayerOnFootController(scene);
+  const initialCharacterId: CharacterId = resolveInitialCharacterId();
+  const onFoot = new PlayerOnFootController(scene, initialCharacterId);
 
   // Hunting, horses, weapon & online multiplayer systems are initialized AFTER initial vehicle spawn inside try/catch guards
   let horseSystem: DesertHorseSystem | null = null;
@@ -891,7 +897,14 @@ function bootstrap(): void {
     onSelectWeather: (preset) => {
       weatherSystem.setPreset(preset);
     },
+    onSelectCharacter: (charId) => {
+      saveCharacterId(charId, true);
+      onFoot.setCharacterId(charId);
+      multiplayer?.setLocalCharacterId(charId);
+      hud.syncCharacter(charId);
+    },
   });
+  hud.syncCharacter(initialCharacterId);
 
   // PWA install prompt support ("تثبيت كاشت")
   window.addEventListener('beforeinstallprompt', (e) => {
@@ -947,7 +960,11 @@ function bootstrap(): void {
     horseSystem = null;
   }
   try {
-    multiplayer = new MultiplayerManager(scene, progress, rig, horseSystem);
+    multiplayer = new MultiplayerManager(scene, progress, rig, horseSystem, initialCharacterId);
+    multiplayer.setLocalCharacterAssignedListener((assignedCharId) => {
+      onFoot.setCharacterId(assignedCharId);
+      hud.syncCharacter(assignedCharId);
+    });
     mpModal = new MultiplayerModalController(multiplayer);
   } catch (err) {
     logSubsystemError('init-multiplayer', 'Failed to initialize MultiplayerManager:', err);

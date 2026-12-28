@@ -1852,6 +1852,12 @@ kbd {
   gap: 3px;
 }
 
+.character-preset-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
 .weather-pill-btn {
   appearance: none;
   padding: 4px 2px;

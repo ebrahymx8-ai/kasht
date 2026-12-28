@@ -2,6 +2,7 @@ import type { HorseHudState } from '../game/horses.ts';
 import type { HuntingHudState } from '../game/hunting.ts';
 import type { MultiplayerHudState } from '../game/multiplayer.ts';
 import type { WeaponHudState } from '../game/weapons.ts';
+import type { CharacterId } from '../lib/characters.ts';
 import type { WeaponId } from '../lib/progression.ts';
 import { clamp } from '../lib/terrain.ts';
 import type { VehicleConfig, VehicleState } from '../lib/vehiclePhysics.ts';
@@ -43,6 +44,7 @@ export interface HudActions {
   onToggleBlinker(mode: 'left' | 'right' | 'hazard'): void;
   onTogglePanel(panel: 'hood' | 'trunk' | 'doorFL' | 'doorFR'): void;
   onSelectWeather(preset: WeatherPreset): void;
+  onSelectCharacter(id: CharacterId): void;
 }
 
 export class HudController {
@@ -145,6 +147,7 @@ export class HudController {
   private readonly weatherBadgeEl: HTMLElement | null;
   private readonly sandstormBannerEl: HTMLElement | null;
   private readonly weatherBtns: Record<WeatherPreset, HTMLButtonElement | null>;
+  private readonly characterBtns: Record<CharacterId, HTMLButtonElement | null>;
 
   private readonly onAirDownClick: () => void;
   private readonly onAirUpClick: () => void;
@@ -268,6 +271,17 @@ export class HudController {
       this.weatherBtns[presetKey]?.addEventListener('click', () => {
         actions.onSelectWeather(presetKey);
         this.weatherBtns[presetKey]?.blur();
+      });
+    });
+    this.characterBtns = {
+      char_adventurer: document.getElementById('btn-char-adventurer') as HTMLButtonElement | null,
+      char_casual: document.getElementById('btn-char-casual') as HTMLButtonElement | null,
+      char_tactical: document.getElementById('btn-char-tactical') as HTMLButtonElement | null,
+    };
+    (['char_adventurer', 'char_casual', 'char_tactical'] as const).forEach((charId) => {
+      this.characterBtns[charId]?.addEventListener('click', () => {
+        actions.onSelectCharacter(charId);
+        this.characterBtns[charId]?.blur();
       });
     });
 
@@ -454,6 +468,12 @@ export class HudController {
     this.sandstormBannerEl?.classList.toggle('hidden', weather.sandstormIntensity < 0.28);
     (['auto', 'sun', 'rain', 'night', 'sandstorm'] as const).forEach((presetKey) => {
       this.weatherBtns[presetKey]?.classList.toggle('is-active', weather.preset === presetKey);
+    });
+  }
+
+  public syncCharacter(id: CharacterId): void {
+    (['char_adventurer', 'char_casual', 'char_tactical'] as const).forEach((charId) => {
+      this.characterBtns[charId]?.classList.toggle('is-active', charId === id);
     });
   }
 

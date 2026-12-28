@@ -17,7 +17,17 @@ import {
 } from 'firebase/firestore';
 import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
-import { loadCachedGltf } from '../lib/glbCache.ts';
+import {
+  CHARACTER_IDS,
+  getCharacterSpec,
+  hasManualCharacterPreference,
+  isValidCharacterId,
+  pickRandomCharacterId,
+  resolveAndLoadCharacterGltf,
+  resolveInitialCharacterId,
+  saveCharacterId,
+  type CharacterId,
+} from '../lib/characters.ts';
 import {
   getVehicleInteriorId,
   getVehiclePaintId,
@@ -65,8 +75,15 @@ const ACTIVE_WRITE_INTERVAL_S = 0.11;
 const IDLE_HEARTBEAT_INTERVAL_S = 3.5;
 const HEARTBEAT_STALE_MS = 20_000;
 const RIDE_PROMPT_RANGE_M = 5.6;
-const PLAYER_MODEL_URL = '/models/player.glb';
 const NAME_STORAGE_KEY = 'desert-offroad-web:player-name:v1';
+
+function fallbackCharacterIdForPeer(peerId: string): CharacterId {
+  let hash = 0;
+  for (let i = 0; i < peerId.length; i++) {
+    hash = (hash * 31 + peerId.charCodeAt(i)) | 0;
+  }
+  return CHARACTER_IDS[Math.abs(hash) % CHARACTER_IDS.length] ?? CHARACTER_IDS[0];
+}
 
 function round3(v: number): number {
   return Number.isFinite(v) ? Math.round(v * 1000) / 1000 : 0;
@@ -133,6 +150,7 @@ export interface MultiplayerPlayerState {
   name: string;
   joinedAt: number;
   mode: PlayerMode;
+  characterId?: CharacterId;
   vehicleId: VehicleId;
   /** 0 = driver, 1..3 = passenger seats */
   seatIndex: number;
@@ -171,6 +189,7 @@ export interface RoomMemberInfo {
   isHost: boolean;
   isLocal: boolean;
   mode: PlayerMode;
+  characterId?: CharacterId;
   vehicleId: VehicleId;
   seatIndex: number;
 }
@@ -220,8 +239,18 @@ interface RemotePeerRuntime {
   // 3D visuals (playerRoot holds seated/standing avatarGroup; nameSprite stays upright in world space above roof)
   playerRoot: THREE.Group;
   avatarGroup: THREE.Group;
+  fallbackBody: THREE.Group;
   glbAvatarWrap: THREE.Group | null;
+  glbModelRoot: THREE.Group | null;
   rigBones: HumanoidRigBones | null;
+  loadedCharacterId: CharacterId | null;
+  charLoadToken: number;
+  mixer: THREE.AnimationMixer | null;
+  idleAction: THREE.AnimationAction | null;
+  walkAction: THREE.AnimationAction | null;
+  hasLocomotionClips: boolean;
+  animIdleWeight: number;
+  animWalkWeight: number;
   nameSprite: THREE.Sprite;
   nameTex: THREE.CanvasTexture;
   vehicleRig: OffroadRigVisual;
@@ -405,7 +434,9 @@ export class MultiplayerManager {
 
   private readonly localPlayerId: string;
   private localPlayerName: string;
+  private localCharacterId: CharacterId;
   private localJoinedAt = Date.now();
+  private onLocalCharacterAssigned: ((id: CharacterId) => void) | null = null;
 
   private roomCode: string | null = null;
   private roomHostId: string | null = null;
@@ -463,6 +494,7 @@ export class MultiplayerManager {
     progress: PlayerProgress,
     localVehicleRig: OffroadRigVisual | null = null,
     horseSystem: DesertHorseSystem | null = null,
+    initialCharacterId?: CharacterId,
   ) {
     this.scene = scene;
     this.progress = progress;
@@ -470,6 +502,7 @@ export class MultiplayerManager {
     this.horseSystem = horseSystem;
     this.lastObservedCashSar = progress.cashSar;
     this.localPlayerName = loadSavedPlayerName();
+    this.localCharacterId = initialCharacterId ?? resolveInitialCharacterId();
     this.localPlayerId =
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
@@ -486,6 +519,20 @@ export class MultiplayerManager {
 
   public setStateChangeListener(cb: () => void): void {
     this.onStateChanged = cb;
+  }
+
+  public setLocalCharacterAssignedListener(cb: (id: CharacterId) => void): void {
+    this.onLocalCharacterAssigned = cb;
+  }
+
+  public getLocalCharacterId(): CharacterId {
+    return this.localCharacterId;
+  }
+
+  public setLocalCharacterId(id: CharacterId): void {
+    if (this.localCharacterId === id) return;
+    this.localCharacterId = id;
+    this.lastSentSig = ''; // Force immediate Firestore sync of newly selected character
   }
 
   public isBackendConfigured(): boolean {
@@ -587,6 +634,21 @@ export class MultiplayerManager {
         return { ok: false, errorAr: fullMsg };
       }
 
+      // Avoid duplicate character models in the same room whenever an unused character is available
+      if (!hasManualCharacterPreference()) {
+        const usedCharIds = activeOthers
+          .map((p) => p.characterId)
+          .filter((cid): cid is CharacterId => isValidCharacterId(cid));
+        if (usedCharIds.includes(this.localCharacterId)) {
+          const uniqueChar = pickRandomCharacterId(usedCharIds);
+          if (uniqueChar !== this.localCharacterId) {
+            this.localCharacterId = uniqueChar;
+            saveCharacterId(uniqueChar, false);
+            this.onLocalCharacterAssigned?.(uniqueChar);
+          }
+        }
+      }
+
       // 2. Initialize or join room document (`rooms/{roomCode}`: hostId, wallet, updatedAt)
       const existingRoom = roomSnap.exists() ? (roomSnap.data() as Partial<RoomDocumentData>) : null;
       const existingHostActive =
@@ -640,6 +702,7 @@ export class MultiplayerManager {
         name: this.localPlayerName,
         joinedAt: this.localJoinedAt,
         mode: 'driver',
+        characterId: this.localCharacterId,
         vehicleId: vid,
         seatIndex: 0,
         ridingWithId: null,
@@ -833,6 +896,34 @@ export class MultiplayerManager {
       }
     }
 
+    // Simultaneous-join duplicate guard: if an earlier joiner already holds our auto-assigned character, pick an unused one
+    if (!hasManualCharacterPreference()) {
+      const earlierUsed: CharacterId[] = [];
+      for (const entry of activeEntries) {
+        if (entry.id === this.localPlayerId) continue;
+        if (!isValidCharacterId(entry.characterId)) continue;
+        const entryJoined = entry.joinedAt || 0;
+        if (
+          entryJoined < this.localJoinedAt ||
+          (entryJoined === this.localJoinedAt && entry.id.localeCompare(this.localPlayerId) < 0)
+        ) {
+          earlierUsed.push(entry.characterId);
+        }
+      }
+      if (earlierUsed.includes(this.localCharacterId)) {
+        const allRemoteChars = activeEntries
+          .filter((e) => e.id !== this.localPlayerId && isValidCharacterId(e.characterId))
+          .map((e) => e.characterId as CharacterId);
+        const replacement = pickRandomCharacterId(allRemoteChars);
+        if (replacement !== this.localCharacterId) {
+          this.localCharacterId = replacement;
+          saveCharacterId(replacement, false);
+          this.lastSentSig = '';
+          this.onLocalCharacterAssigned?.(replacement);
+        }
+      }
+    }
+
     const activePeerIds = new Set<string>();
     for (const entry of activeEntries) {
       if (entry.id === this.localPlayerId) continue;
@@ -936,8 +1027,18 @@ export class MultiplayerManager {
       wheelSpin: 0,
       playerRoot,
       avatarGroup,
+      fallbackBody,
       glbAvatarWrap: null,
+      glbModelRoot: null,
       rigBones: null,
+      loadedCharacterId: null,
+      charLoadToken: 0,
+      mixer: null,
+      idleAction: null,
+      walkAction: null,
+      hasLocomotionClips: false,
+      animIdleWeight: 1,
+      animWalkWeight: 0,
       nameSprite,
       nameTex,
       vehicleRig,
@@ -946,14 +1047,47 @@ export class MultiplayerManager {
     };
     this.peers.set(entry.id, peer);
 
-    // Load /models/player.glb for remote player cleanly & capture bones for seated/standing posing
-    void loadCachedGltf(PLAYER_MODEL_URL).then((asset) => {
-      if (this.isDisposed || !this.peers.has(entry.id) || !asset) return;
+    const targetCharId: CharacterId = isValidCharacterId(entry.characterId)
+      ? entry.characterId
+      : fallbackCharacterIdForPeer(entry.id);
+    this.loadPeerCharacterModel(peer, targetCharId);
+
+    return peer;
+  }
+
+  private loadPeerCharacterModel(peer: RemotePeerRuntime, charId: CharacterId): void {
+    if (peer.loadedCharacterId === charId) return;
+    peer.loadedCharacterId = charId;
+    const token = ++peer.charLoadToken;
+    const spec = getCharacterSpec(charId);
+
+    void resolveAndLoadCharacterGltf(charId).then((resolved) => {
+      if (this.isDisposed || !this.peers.has(peer.id) || token !== peer.charLoadToken || !resolved) {
+        return;
+      }
       try {
-        const model = cloneSkinned(asset.scene) as THREE.Group;
+        if (peer.mixer) {
+          peer.mixer.stopAllAction();
+          if (peer.glbModelRoot) {
+            peer.mixer.uncacheRoot(peer.glbModelRoot);
+          }
+          peer.mixer = null;
+          peer.idleAction = null;
+          peer.walkAction = null;
+          peer.hasLocomotionClips = false;
+        }
+        if (peer.glbAvatarWrap) {
+          peer.avatarGroup.remove(peer.glbAvatarWrap);
+          peer.glbAvatarWrap = null;
+          peer.glbModelRoot = null;
+        }
+
+        const model = cloneSkinned(resolved.asset.scene) as THREE.Group;
+        model.visible = true;
         model.rotation.y = Math.PI;
         model.traverse((n) => {
           n.visible = true;
+          n.frustumCulled = false;
           if (n instanceof THREE.Mesh) {
             n.castShadow = true;
             n.receiveShadow = true;
@@ -961,29 +1095,65 @@ export class MultiplayerManager {
           }
         });
         const wrap = new THREE.Group();
+        wrap.visible = true;
         wrap.add(model);
         wrap.updateMatrixWorld(true);
         const b = new THREE.Box3().setFromObject(wrap);
         const s = b.getSize(new THREE.Vector3());
         const c = b.getCenter(new THREE.Vector3());
+        const targetH = spec.targetHeightM || 1.78;
         if (s.y > 0.05) {
-          const sc = 1.8 / s.y;
+          const sc = targetH / s.y;
           wrap.scale.setScalar(sc);
           wrap.position.set(-c.x * sc, -b.min.y * sc, -c.z * sc);
         }
         wrap.updateMatrixWorld(true);
-        fallbackBody.visible = false;
-        avatarGroup.add(wrap);
+        peer.fallbackBody.visible = false;
+        peer.avatarGroup.add(wrap);
         peer.glbAvatarWrap = wrap;
+        peer.glbModelRoot = model;
         peer.rigBones = captureHumanoidRigBones(model, wrap);
+
+        if (resolved.asset.animations.length > 0) {
+          const clips = resolved.asset.animations;
+          const isPoseOrDeath = (name: string): boolean => /t-?pose|a-?pose|dead|death|die/i.test(name);
+          const idleClip =
+            clips.find((cl) => /(\||^|_)idle(_animation)?$/i.test(cl.name)) ??
+            clips.find((cl) => /idle|stand|breath/i.test(cl.name) && !isPoseOrDeath(cl.name)) ??
+            null;
+          const walkClip =
+            clips.find((cl) => /(\||^|_)walk$/i.test(cl.name)) ??
+            clips.find(
+              (cl) => /walk|jog|stride|run/i.test(cl.name) && !/side|back|left|right/i.test(cl.name),
+            ) ??
+            null;
+          if (idleClip || walkClip) {
+            const mixer = new THREE.AnimationMixer(model);
+            peer.mixer = mixer;
+            peer.idleAction = idleClip ? mixer.clipAction(idleClip) : null;
+            peer.walkAction = walkClip ? mixer.clipAction(walkClip) : null;
+            peer.hasLocomotionClips = Boolean(peer.walkAction && peer.walkAction !== peer.idleAction);
+            peer.animIdleWeight = 1;
+            peer.animWalkWeight = 0;
+            if (peer.idleAction) {
+              peer.idleAction.enabled = true;
+              peer.idleAction.setEffectiveWeight(1);
+              peer.idleAction.play();
+            }
+            if (peer.walkAction && peer.walkAction !== peer.idleAction) {
+              peer.walkAction.enabled = true;
+              peer.walkAction.setEffectiveWeight(0);
+              peer.walkAction.play();
+            }
+          }
+        }
+
         applyRelaxedStandingPose(wrap, peer.rigBones, 0, 0);
         peer.playerGlbLoaded = true;
       } catch {
         // Keep capsule fallback cleanly
       }
     });
-
-    return peer;
   }
 
   private removePeer(id: string): void {
@@ -993,6 +1163,13 @@ export class MultiplayerManager {
       this.ridingDriverId = null;
       this.ridingSeatIndex = 0;
       this.showToast('غادر السائق الغرفة — نزلت من المركبة بأمان', 3.4);
+    }
+    if (peer.mixer) {
+      peer.mixer.stopAllAction();
+      if (peer.glbModelRoot) {
+        peer.mixer.uncacheRoot(peer.glbModelRoot);
+      }
+      peer.mixer = null;
     }
     this.scene.remove(peer.playerRoot);
     this.scene.remove(peer.nameSprite);
@@ -1020,6 +1197,9 @@ export class MultiplayerManager {
     peer.lastSnapshotMs = nowMs;
     peer.name = snapshot.name || peer.name;
     peer.isHost = snapshot.id === this.roomHostId;
+    if (isValidCharacterId(snapshot.characterId) && peer.loadedCharacterId !== snapshot.characterId) {
+      this.loadPeerCharacterModel(peer, snapshot.characterId);
+    }
 
     const pos = Array.isArray(snapshot.pos) ? snapshot.pos : [0, 1, 0];
     const rot = Array.isArray(snapshot.rot) ? snapshot.rot : [0, 0, 0];
@@ -1308,10 +1488,33 @@ export class MultiplayerManager {
         }
 
         configureHumanoidBodyForSeat(peer.avatarGroup, peer.rigBones, false, 1);
-        if (peer.glbAvatarWrap && peer.rigBones) {
-          applyRelaxedStandingPose(peer.glbAvatarWrap, peer.rigBones, speedRatio, peer.walkPhase);
+        const peerBlend = 1 - Math.exp(-8.5 * safeDt);
+        if (peer.mixer && peer.hasLocomotionClips) {
+          const targetWalk = speedRatio > 0.08 ? 1 : 0;
+          peer.animWalkWeight += (targetWalk - peer.animWalkWeight) * peerBlend;
+          peer.animIdleWeight += (1 - targetWalk - peer.animIdleWeight) * peerBlend;
+          peer.idleAction?.setEffectiveWeight(peer.animIdleWeight);
+          if (peer.walkAction) {
+            peer.walkAction.setEffectiveWeight(peer.animWalkWeight);
+            peer.walkAction.timeScale = clamp(0.75 + speedRatio * 0.55, 0.65, 1.4);
+          }
+          peer.mixer.update(safeDt);
+          peer.avatarGroup.position.y = 0;
+        } else if (peer.mixer && peer.idleAction && speedRatio <= 0.08) {
+          peer.animIdleWeight += (1 - peer.animIdleWeight) * peerBlend;
+          peer.idleAction.setEffectiveWeight(peer.animIdleWeight);
+          peer.mixer.update(safeDt);
+          peer.avatarGroup.position.y = 0;
+        } else {
+          if (peer.idleAction) {
+            peer.animIdleWeight += (0 - peer.animIdleWeight) * peerBlend;
+            peer.idleAction.setEffectiveWeight(peer.animIdleWeight);
+          }
+          if (peer.glbAvatarWrap && peer.rigBones) {
+            applyRelaxedStandingPose(peer.glbAvatarWrap, peer.rigBones, speedRatio, peer.walkPhase);
+          }
+          peer.avatarGroup.position.y = speedRatio > 0.08 ? Math.abs(Math.sin(peer.walkPhase)) * 0.045 : 0;
         }
-        peer.avatarGroup.position.y = speedRatio > 0.08 ? Math.abs(Math.sin(peer.walkPhase)) * 0.045 : 0;
 
         peer.playerRoot.visible = true;
         peer.avatarGroup.visible = true;
@@ -1507,7 +1710,7 @@ export class MultiplayerManager {
       const accSig = acc
         ? `${acc.headlights}|${acc.blinker}|${acc.hoodOpen ? 1 : 0}${acc.trunkOpen ? 1 : 0}${acc.doorFLOpen ? 1 : 0}${acc.doorFROpen ? 1 : 0}`
         : '';
-      const sig = `${localMode}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${horseSync?.horseId ?? ''}|${horseSync?.gait ?? ''}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}|${accSig}`;
+      const sig = `${localMode}|${this.localCharacterId}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${horseSync?.horseId ?? ''}|${horseSync?.gait ?? ''}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}|${accSig}`;
       const movedEnough =
         Math.hypot(curX - this.lastSentPos.x, curY - this.lastSentPos.y, curZ - this.lastSentPos.z) > 0.035 ||
         Math.abs(Math.atan2(Math.sin(curYaw - this.lastSentYaw), Math.cos(curYaw - this.lastSentYaw))) > 0.025 ||
@@ -1536,6 +1739,7 @@ export class MultiplayerManager {
           name: this.localPlayerName,
           joinedAt: this.localJoinedAt,
           mode: localMode,
+          characterId: this.localCharacterId,
           vehicleId: vid,
           seatIndex: this.ridingDriverId ? this.ridingSeatIndex : 0,
           ridingWithId: this.ridingDriverId,
