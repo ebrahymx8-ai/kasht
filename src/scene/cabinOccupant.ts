@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { clamp } from '../lib/terrain.ts';
 import type { VehicleId } from '../lib/vehicles.ts';
 
@@ -45,8 +46,12 @@ export interface HumanoidRigBones {
   rightUpLeg?: THREE.Object3D;
   leftLeg?: THREE.Object3D;
   rightLeg?: THREE.Object3D;
+  allBones: THREE.Bone[];
+  basePos: Map<THREE.Object3D, THREE.Vector3>;
   baseQuat: Map<THREE.Object3D, THREE.Quaternion>;
-  /** Measured standing hip Y in normalized 1.8m character space (default ~0.988m) */
+  baseScale: Map<THREE.Object3D, THREE.Vector3>;
+  skeletons: THREE.Skeleton[];
+  /** Measured standing hip Y in normalized 1.78m character space (default ~0.988m) */
   hipsHeightM: number;
   /** Measured standing distance from hips to top of head (default ~0.833m) */
   hipsToHeadTopM: number;
@@ -63,6 +68,246 @@ const tmpParentInvQuat = new THREE.Quaternion();
 const tmpLocalAxis = new THREE.Vector3();
 const tmpDeltaQuat = new THREE.Quaternion();
 const tmpBonePos = new THREE.Vector3();
+const tmpSkinVert = new THREE.Vector3();
+const tmpDecompPos = new THREE.Vector3();
+const tmpDecompQuat = new THREE.Quaternion();
+const tmpDecompScale = new THREE.Vector3();
+
+function isIgnoredHelperNode(node: THREE.Object3D): boolean {
+  if (
+    node instanceof THREE.BoxHelper ||
+    node instanceof THREE.Line ||
+    node instanceof THREE.LineSegments ||
+    node instanceof THREE.Points
+  ) {
+    return true;
+  }
+  return /(?:^|[\s_\-.])(?:helper|wireframe|bbox|bounding|collider|mock_gun)/i.test(node.name);
+}
+
+/**
+ * Computes the true rendered skinned bounding box in world space (applying bone transforms on
+ * `SkinnedMesh`es and ignoring helpers/wireframes/bounding boxes) so cm-space or complex rigs
+ * normalize to exact ~1.78m standing height with soles flush at y = 0.
+ */
+export function computeTrueSkinnedBounds(root: THREE.Object3D): THREE.Box3 {
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+  root.traverse((obj) => {
+    if (!obj.visible || isIgnoredHelperNode(obj)) return;
+    if (obj instanceof THREE.SkinnedMesh) {
+      obj.skeleton?.update();
+      const posAttr = obj.geometry.getAttribute('position');
+      if (!posAttr || posAttr.count === 0) return;
+      const step = Math.max(1, Math.floor(posAttr.count / 1200));
+      for (let i = 0; i < posAttr.count; i += step) {
+        tmpSkinVert.fromBufferAttribute(posAttr, i);
+        obj.applyBoneTransform(i, tmpSkinVert);
+        tmpSkinVert.applyMatrix4(obj.matrixWorld);
+        if (
+          Number.isFinite(tmpSkinVert.x) &&
+          Number.isFinite(tmpSkinVert.y) &&
+          Number.isFinite(tmpSkinVert.z)
+        ) {
+          box.expandByPoint(tmpSkinVert);
+        }
+      }
+    } else if (obj instanceof THREE.Mesh) {
+      const posAttr = obj.geometry.getAttribute('position');
+      if (!posAttr || posAttr.count === 0) return;
+      const step = Math.max(1, Math.floor(posAttr.count / 600));
+      for (let i = 0; i < posAttr.count; i += step) {
+        tmpSkinVert.fromBufferAttribute(posAttr, i);
+        tmpSkinVert.applyMatrix4(obj.matrixWorld);
+        if (
+          Number.isFinite(tmpSkinVert.x) &&
+          Number.isFinite(tmpSkinVert.y) &&
+          Number.isFinite(tmpSkinVert.z)
+        ) {
+          box.expandByPoint(tmpSkinVert);
+        }
+      }
+    }
+  });
+  return box;
+}
+
+/**
+ * Detects upright humanoid facing yaw directly from left/right arm or shoulder bone world X
+ * coordinates so detached face/eye meshes can never invert forward direction.
+ * Returns `Math.PI` when bind pose faces `+Z` (rotates to `-Z` forward), or `0` if already `-Z`.
+ */
+function detectHumanoidForwardYawFromRig(
+  model: THREE.Object3D,
+  bones: HumanoidRigBones | null,
+): number {
+  model.updateMatrixWorld(true);
+  const leftRef = bones?.leftArm ?? bones?.leftShoulder ?? bones?.leftUpLeg;
+  const rightRef = bones?.rightArm ?? bones?.rightShoulder ?? bones?.rightUpLeg;
+  if (leftRef && rightRef) {
+    const lPos = new THREE.Vector3();
+    const rPos = new THREE.Vector3();
+    leftRef.getWorldPosition(lPos);
+    rightRef.getWorldPosition(rPos);
+    if (Number.isFinite(lPos.x) && Number.isFinite(rPos.x) && Math.abs(lPos.x - rPos.x) > 0.04) {
+      // Facing +Z puts character's LEFT arm at +X and RIGHT arm at -X -> rotate PI to face -Z
+      return lPos.x > rPos.x ? Math.PI : 0;
+    }
+  }
+  return Math.PI;
+}
+
+/**
+ * Clones, sanitizes, and normalizes any character GLB (`char_adventurer`, `char_casual`,
+ * `char_tactical`, or `player` fallback) to stand upright at `~1.78m` with soles flush at `y = 0`:
+ * - Strips helper/wireframe/bounding-box/mock_gun nodes
+ * - Sanitizes negative/non-finite local scales on `Bone` & `SkinnedMesh` nodes
+ * - Detects and repairs corrupted non-uniform `inverseBindMatrices` (e.g. Sketchfab FBX skins
+ *   whose shared skin baked an incompatible non-uniform sub-mesh scale) by recomputing clean
+ *   unit-scale bind inverses and re-binding in `AttachedBindMode`
+ * - Computes exact skinned `Box3` height normalization and captures full bind pose (`pos/quat/scale`)
+ */
+export function prepareNormalizedCharacterModel(
+  rawScene: THREE.Object3D,
+  targetHeightM = 1.78,
+): {
+  wrap: THREE.Group;
+  model: THREE.Group;
+  rigBones: HumanoidRigBones | null;
+} {
+  const model = cloneSkinned(rawScene) as THREE.Group;
+  model.visible = true;
+  model.position.set(0, 0, 0);
+  model.rotation.set(0, 0, 0);
+  model.scale.set(1, 1, 1);
+
+  const skinnedMeshes: THREE.SkinnedMesh[] = [];
+
+  model.traverse((node) => {
+    if (isIgnoredHelperNode(node)) {
+      node.visible = false;
+      return;
+    }
+    node.visible = true;
+    node.frustumCulled = false;
+
+    // Sanitize negative or NaN scale on Bone / SkinnedMesh nodes (never break valid uniform unit scales)
+    if (node instanceof THREE.Bone || node instanceof THREE.SkinnedMesh) {
+      const s = node.scale;
+      if (
+        !Number.isFinite(s.x) ||
+        !Number.isFinite(s.y) ||
+        !Number.isFinite(s.z) ||
+        s.x <= 0 ||
+        s.y <= 0 ||
+        s.z <= 0
+      ) {
+        const avg = (Math.abs(s.x) + Math.abs(s.y) + Math.abs(s.z)) / 3;
+        const safeScale = Number.isFinite(avg) && avg > 1e-4 ? avg : 1;
+        s.set(safeScale, safeScale, safeScale);
+      }
+    }
+
+    if (node instanceof THREE.SkinnedMesh) {
+      skinnedMeshes.push(node);
+    }
+
+    if (node instanceof THREE.Mesh) {
+      node.castShadow = true;
+      node.receiveShadow = true;
+      node.frustumCulled = false;
+      const mats = Array.isArray(node.material) ? node.material : [node.material];
+      for (const mat of mats) {
+        if (mat instanceof THREE.MeshStandardMaterial) {
+          mat.side = THREE.FrontSide;
+          mat.needsUpdate = true;
+        }
+      }
+    }
+  });
+
+  model.updateMatrixWorld(true);
+
+  // Repair corrupted non-uniform or negative-scale inverseBindMatrices (e.g. char_adventurer.glb)
+  const repairedSkeletons = new Set<THREE.Skeleton>();
+  for (const mesh of skinnedMeshes) {
+    const skel = mesh.skeleton;
+    if (!skel || skel.boneInverses.length === 0) continue;
+
+    const sampleInv = skel.boneInverses[Math.min(2, skel.boneInverses.length - 1)];
+    sampleInv.decompose(tmpDecompPos, tmpDecompQuat, tmpDecompScale);
+    const sx = tmpDecompScale.x;
+    const sy = tmpDecompScale.y;
+    const sz = tmpDecompScale.z;
+    const maxAbs = Math.max(Math.abs(sx), Math.abs(sy), Math.abs(sz));
+    const minAbs = Math.min(Math.abs(sx), Math.abs(sy), Math.abs(sz));
+    const anisotropy = maxAbs / Math.max(1e-12, minAbs);
+    const hasCorruptedBind =
+      !Number.isFinite(anisotropy) ||
+      anisotropy > 1.25 ||
+      sx <= 0 ||
+      sy <= 0 ||
+      sz <= 0;
+
+    if (hasCorruptedBind) {
+      mesh.geometry.computeBoundingBox();
+      const gb = mesh.geometry.boundingBox;
+      if (!gb || gb.isEmpty()) {
+        mesh.visible = false;
+        continue;
+      }
+      const gSize = gb.getSize(new THREE.Vector3());
+      const isCmMainBody = gSize.y > 100 && gb.min.y >= -5 && gb.min.y <= 15;
+      const isMeterMainBody = gSize.y > 0.8 && gSize.y < 4 && gb.min.y >= -0.25 && gb.min.y <= 0.4;
+
+      if (!isCmMainBody && !isMeterMainBody) {
+        // Hide exploded/detached sub-meshes exported in an incompatible local space (e.g. eyes at y=-281)
+        mesh.visible = false;
+        continue;
+      }
+
+      if (!repairedSkeletons.has(skel)) {
+        repairedSkeletons.add(skel);
+        skel.boneInverses = skel.bones.map((bone) => bone.matrixWorld.clone().invert());
+      }
+
+      if (isCmMainBody) {
+        mesh.geometry = mesh.geometry.clone();
+        mesh.geometry.scale(0.01, 0.01, 0.01);
+        mesh.geometry.computeBoundingBox();
+        mesh.geometry.computeBoundingSphere();
+      }
+      mesh.bindMode = THREE.AttachedBindMode;
+      mesh.bind(skel, new THREE.Matrix4());
+      skel.update();
+    } else {
+      skel.update();
+    }
+  }
+
+  const wrap = new THREE.Group();
+  wrap.visible = true;
+  wrap.add(model);
+  wrap.updateMatrixWorld(true);
+
+  const preBones = captureHumanoidRigBones(model, wrap);
+  model.rotation.y = detectHumanoidForwardYawFromRig(model, preBones);
+  wrap.updateMatrixWorld(true);
+
+  const bounds = computeTrueSkinnedBounds(wrap);
+  const size = bounds.getSize(new THREE.Vector3());
+  const center = bounds.getCenter(new THREE.Vector3());
+
+  if (!bounds.isEmpty() && Number.isFinite(size.y) && size.y > 0.2) {
+    const scale = clamp(targetHeightM / size.y, 0.005, 50);
+    wrap.scale.setScalar(scale);
+    wrap.position.set(-center.x * scale, -bounds.min.y * scale, -center.z * scale);
+  }
+
+  wrap.updateMatrixWorld(true);
+  const rigBones = captureHumanoidRigBones(model, wrap);
+  return { wrap, model, rigBones };
+}
 
 /**
  * Computes per-vehicle interior cabin seat anchors (driver + 3 passengers) directly from
@@ -146,23 +391,37 @@ export function captureHumanoidRigBones(
   normalizedWrap: THREE.Object3D,
 ): HumanoidRigBones | null {
   const bones: HumanoidRigBones = {
+    allBones: [],
+    basePos: new Map(),
     baseQuat: new Map(),
+    baseScale: new Map(),
+    skeletons: [],
     hipsHeightM: DEFAULT_HIPS_HEIGHT_M,
     hipsToHeadTopM: DEFAULT_HIPS_TO_HEAD_TOP_M,
   };
+  const seenSkeletons = new Set<THREE.Skeleton>();
   let foundAny = false;
 
   const record = (bone: THREE.Object3D): THREE.Object3D => {
-    bones.baseQuat.set(bone, bone.quaternion.clone());
     foundAny = true;
     return bone;
   };
 
   model.traverse((node) => {
+    if (node instanceof THREE.SkinnedMesh && node.skeleton && !seenSkeletons.has(node.skeleton)) {
+      seenSkeletons.add(node.skeleton);
+      bones.skeletons.push(node.skeleton);
+    }
     if (!(node instanceof THREE.Bone) && node.type !== 'Bone') return;
-    // Normalize Mixamo (`mixamorig:`), Blender (`upper_arm_L_07`), and Wolf3D (`LeftArm_27`) bone names
+
+    bones.allBones.push(node as THREE.Bone);
+    bones.basePos.set(node, node.position.clone());
+    bones.baseQuat.set(node, node.quaternion.clone());
+    bones.baseScale.set(node, node.scale.clone());
+
+    // Normalize Mixamo (`mixamorig:` / `mixamorig` after GLTFLoader colon-stripping), Blender (`upper_arm_L_07`), and Wolf3D (`LeftArm_27`) bone names
     const raw = node.name.toLowerCase();
-    const n = raw.replace(/^mixamorig:/, '');
+    const n = raw.replace(/^mixamorig[:_]?/, '');
 
     if (!bones.hips && /^(?:hips|pelvis)(?:_\d+)?$/.test(n)) {
       bones.hips = record(node);
@@ -307,11 +566,21 @@ export function applyCharacterSpaceBoneRotation(
 }
 
 /**
- * Resets all captured humanoid bones back to their clean bind rest pose.
+ * Resets ALL captured humanoid bones (position, quaternion, and scale) back to their exact
+ * sanitized bind rest pose and refreshes skeletons so prior AnimationMixer clips never leak
+ * mutated bone offsets/scales into manual seated or horseback poses.
  */
 export function resetHumanoidRigBones(bones: HumanoidRigBones): void {
-  for (const [bone, quat] of bones.baseQuat.entries()) {
-    bone.quaternion.copy(quat);
+  for (const bone of bones.allBones) {
+    const pos = bones.basePos.get(bone);
+    if (pos) bone.position.copy(pos);
+    const quat = bones.baseQuat.get(bone);
+    if (quat) bone.quaternion.copy(quat);
+    const scl = bones.baseScale.get(bone);
+    if (scl) bone.scale.copy(scl);
+  }
+  for (const skel of bones.skeletons) {
+    skel.update();
   }
 }
 

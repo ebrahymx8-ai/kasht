@@ -16,7 +16,6 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import * as THREE from 'three';
-import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import {
   CHARACTER_IDS,
   getCharacterSpec,
@@ -61,9 +60,10 @@ import {
   applyHorseRiderPose,
   applyRelaxedStandingPose,
   applySeatedHumanoidPose,
-  captureHumanoidRigBones,
   configureHumanoidBodyForSeat,
   getHumanoidHandWorldPositions,
+  prepareNormalizedCharacterModel,
+  resetHumanoidRigBones,
   type HumanoidRigBones,
 } from '../scene/cabinOccupant.ts';
 import type { OnFootState } from '../scene/playerOnFoot.ts';
@@ -249,6 +249,7 @@ interface RemotePeerRuntime {
   idleAction: THREE.AnimationAction | null;
   walkAction: THREE.AnimationAction | null;
   hasLocomotionClips: boolean;
+  mixerSuspended: boolean;
   animIdleWeight: number;
   animWalkWeight: number;
   nameSprite: THREE.Sprite;
@@ -1037,6 +1038,7 @@ export class MultiplayerManager {
       idleAction: null,
       walkAction: null,
       hasLocomotionClips: false,
+      mixerSuspended: false,
       animIdleWeight: 1,
       animWalkWeight: 0,
       nameSprite,
@@ -1082,37 +1084,17 @@ export class MultiplayerManager {
           peer.glbModelRoot = null;
         }
 
-        const model = cloneSkinned(resolved.asset.scene) as THREE.Group;
-        model.visible = true;
-        model.rotation.y = Math.PI;
-        model.traverse((n) => {
-          n.visible = true;
-          n.frustumCulled = false;
-          if (n instanceof THREE.Mesh) {
-            n.castShadow = true;
-            n.receiveShadow = true;
-            n.frustumCulled = false;
-          }
-        });
-        const wrap = new THREE.Group();
-        wrap.visible = true;
-        wrap.add(model);
-        wrap.updateMatrixWorld(true);
-        const b = new THREE.Box3().setFromObject(wrap);
-        const s = b.getSize(new THREE.Vector3());
-        const c = b.getCenter(new THREE.Vector3());
         const targetH = spec.targetHeightM || 1.78;
-        if (s.y > 0.05) {
-          const sc = targetH / s.y;
-          wrap.scale.setScalar(sc);
-          wrap.position.set(-c.x * sc, -b.min.y * sc, -c.z * sc);
-        }
-        wrap.updateMatrixWorld(true);
+        const { wrap, model, rigBones } = prepareNormalizedCharacterModel(
+          resolved.asset.scene,
+          targetH,
+        );
         peer.fallbackBody.visible = false;
         peer.avatarGroup.add(wrap);
         peer.glbAvatarWrap = wrap;
         peer.glbModelRoot = model;
-        peer.rigBones = captureHumanoidRigBones(model, wrap);
+        peer.rigBones = rigBones;
+        peer.mixerSuspended = false;
 
         if (resolved.asset.animations.length > 0) {
           const clips = resolved.asset.animations;
@@ -1148,7 +1130,9 @@ export class MultiplayerManager {
           }
         }
 
-        applyRelaxedStandingPose(wrap, peer.rigBones, 0, 0);
+        if (!peer.mixer && peer.rigBones) {
+          applyRelaxedStandingPose(wrap, peer.rigBones, 0, 0);
+        }
         peer.playerGlbLoaded = true;
       } catch {
         // Keep capsule fallback cleanly
@@ -1487,6 +1471,16 @@ export class MultiplayerManager {
           peer.walkPhase *= Math.exp(-8 * safeDt);
         }
 
+        if (peer.mixer && peer.mixerSuspended) {
+          if (peer.rigBones) resetHumanoidRigBones(peer.rigBones);
+          peer.mixerSuspended = false;
+          if (peer.idleAction) {
+            peer.idleAction.reset().setEffectiveWeight(1).play();
+          }
+          if (peer.walkAction && peer.walkAction !== peer.idleAction) {
+            peer.walkAction.reset().setEffectiveWeight(0).play();
+          }
+        }
         configureHumanoidBodyForSeat(peer.avatarGroup, peer.rigBones, false, 1);
         const peerBlend = 1 - Math.exp(-8.5 * safeDt);
         if (peer.mixer && peer.hasLocomotionClips) {
@@ -1500,16 +1494,15 @@ export class MultiplayerManager {
           }
           peer.mixer.update(safeDt);
           peer.avatarGroup.position.y = 0;
-        } else if (peer.mixer && peer.idleAction && speedRatio <= 0.08) {
+        } else if (peer.mixer && peer.idleAction) {
           peer.animIdleWeight += (1 - peer.animIdleWeight) * peerBlend;
           peer.idleAction.setEffectiveWeight(peer.animIdleWeight);
           peer.mixer.update(safeDt);
-          peer.avatarGroup.position.y = 0;
+          peer.avatarGroup.position.y =
+            speedRatio > 0.08 ? Math.abs(Math.sin(peer.walkPhase)) * 0.05 * speedRatio : 0;
+          peer.avatarGroup.rotation.z =
+            speedRatio > 0.08 ? Math.sin(peer.walkPhase) * 0.03 * speedRatio : 0;
         } else {
-          if (peer.idleAction) {
-            peer.animIdleWeight += (0 - peer.animIdleWeight) * peerBlend;
-            peer.idleAction.setEffectiveWeight(peer.animIdleWeight);
-          }
           if (peer.glbAvatarWrap && peer.rigBones) {
             applyRelaxedStandingPose(peer.glbAvatarWrap, peer.rigBones, speedRatio, peer.walkPhase);
           }
@@ -1540,6 +1533,11 @@ export class MultiplayerManager {
           snap.horseGait,
         );
         if (synced) {
+          if (peer.mixer && !peer.mixerSuspended) {
+            peer.mixer.stopAllAction();
+            peer.mixerSuspended = true;
+            if (peer.rigBones) resetHumanoidRigBones(peer.rigBones);
+          }
           peer.playerRoot.visible = true;
           peer.playerRoot.scale.set(1, 1, 1);
           peer.avatarGroup.visible = true;
@@ -1575,6 +1573,11 @@ export class MultiplayerManager {
         }
       } else {
         // Remote driver visibly SEATED inside the cabin (seat 0 behind steering wheel, never on roof / never T-pose!)
+        if (peer.mixer && !peer.mixerSuspended) {
+          peer.mixer.stopAllAction();
+          peer.mixerSuspended = true;
+          if (peer.rigBones) resetHumanoidRigBones(peer.rigBones);
+        }
         const seatInfo = peer.vehicleRig.getSeatWorldTransform(0, this.tmpSeatWorld, this.tmpSeatQuat);
         peer.playerRoot.visible = true;
         peer.avatarGroup.visible = true;
@@ -1619,6 +1622,11 @@ export class MultiplayerManager {
       const hostRig = isRidingWithLocal ? this.localVehicleRig : hostPeer?.vehicleRig ?? null;
 
       if (hostRig) {
+        if (peer.mixer && !peer.mixerSuspended) {
+          peer.mixer.stopAllAction();
+          peer.mixerSuspended = true;
+          if (peer.rigBones) resetHumanoidRigBones(peer.rigBones);
+        }
         const seatInfo = hostRig.getSeatWorldTransform(seatIdx, this.tmpSeatWorld, this.tmpSeatQuat);
         peer.playerRoot.visible = true;
         peer.avatarGroup.visible = true;

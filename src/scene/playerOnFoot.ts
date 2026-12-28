@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import {
   getCharacterSpec,
   resolveAndLoadCharacterGltf,
@@ -22,9 +21,10 @@ import {
   applyCharacterSpaceBoneRotation,
   applyHorseRiderPose,
   applySeatedHumanoidPose,
-  captureHumanoidRigBones,
   configureHumanoidBodyForSeat,
   getHumanoidHandWorldPositions,
+  prepareNormalizedCharacterModel,
+  resetHumanoidRigBones,
   type HumanoidRigBones,
 } from './cabinOccupant.ts';
 import type { OffroadRigVisual } from './offroadRig.ts';
@@ -57,43 +57,11 @@ const PLAYER_RADIUS = 0.48;
 const PLAYER_TARGET_HEIGHT_M = 1.78;
 
 /**
- * Auto-detects whether a loaded humanoid GLB faces +Z or -Z by checking eye/face/footwear Z bias
- * relative to the torso center, returning the Y rotation needed so the character faces -Z forward.
- */
-function detectHumanoidForwardYaw(model: THREE.Object3D): number {
-  model.updateMatrixWorld(true);
-  const fullBox = new THREE.Box3().setFromObject(model);
-  if (fullBox.isEmpty()) return Math.PI;
-  const fullCenter = fullBox.getCenter(new THREE.Vector3());
-
-  let faceZBias = 0;
-  let faceCount = 0;
-
-  model.traverse((node) => {
-    const n = node.name.toLowerCase();
-    if (/eye|teeth|nose|face|headwear|footwear|shoe/i.test(n)) {
-      const b = new THREE.Box3().setFromObject(node);
-      if (!b.isEmpty()) {
-        const c = b.getCenter(new THREE.Vector3());
-        faceZBias += c.z - fullCenter.z;
-        faceCount++;
-      }
-    }
-  });
-
-  if (faceCount > 0) {
-    // ReadyPlayerMe / Mixamo avatars have eyes/toes at +Z -> rotate PI so front faces -Z forward
-    return faceZBias >= 0 ? Math.PI : 0;
-  }
-
-  return Math.PI;
-}
-
-/**
- * Grounded on-foot desert driver controller using /models/player.glb (with SkeletonUtils cloning,
- * full-bounds 1.8m normalization, auto-yaw detection, AnimationMixer Idle/Walk blending, humanoid
- * bone stride/breathing procedural fallback, and capsule fallback only if loading fails).
- * Strictly excluded from the Garage vehicle catalog and AI bot fleet.
+ * Grounded on-foot desert driver controller supporting the 3-character local pool
+ * (`char_adventurer`, `char_casual`, `char_tactical`) plus `/models/player.glb` fallback:
+ * - Strict separation between embedded `AnimationMixer` clips and manual bone poses
+ * - Clean bind-matrix sanitization & skinned `Box3` 1.78m height normalization grounded to `y = 0`
+ * - Smooth upright ground snapping on terrain heightmap & workshop slab
  */
 export class PlayerOnFootController {
   public readonly state: OnFootState = {
@@ -139,6 +107,7 @@ export class PlayerOnFootController {
   private walkAction: THREE.AnimationAction | null = null;
   private runAction: THREE.AnimationAction | null = null;
   private hasLocomotionClips = false;
+  private mixerSuspended = false;
   private animIdleWeight = 1;
   private animWalkWeight = 0;
   private animRunWeight = 0;
@@ -278,45 +247,12 @@ export class PlayerOnFootController {
           this.glbModelRoot = null;
         }
 
-        const model = cloneSkinned(resolved.asset.scene) as THREE.Group;
-        model.visible = true;
-
-        model.traverse((node) => {
-          node.visible = true;
-          node.frustumCulled = false;
-          if (node instanceof THREE.Mesh) {
-            node.castShadow = true;
-            node.receiveShadow = true;
-            node.frustumCulled = false; // Prevent SkinnedMesh bounding-sphere culling glitches
-            const mats = Array.isArray(node.material) ? node.material : [node.material];
-            for (const mat of mats) {
-              if (mat instanceof THREE.MeshStandardMaterial) {
-                mat.side = THREE.FrontSide;
-                mat.needsUpdate = true;
-              }
-            }
-          }
-        });
-
-        const wrap = new THREE.Group();
-        wrap.visible = true;
-        model.rotation.y = detectHumanoidForwardYaw(model);
-        wrap.add(model);
-        wrap.updateMatrixWorld(true);
-
-        // Normalize full Box3 height to ~1.78m and ground feet cleanly to y = 0
-        const bounds = new THREE.Box3().setFromObject(wrap);
-        const size = bounds.getSize(new THREE.Vector3());
-        const center = bounds.getCenter(new THREE.Vector3());
         const targetHeight = spec.targetHeightM || PLAYER_TARGET_HEIGHT_M;
+        const { wrap, model, rigBones } = prepareNormalizedCharacterModel(
+          resolved.asset.scene,
+          targetHeight,
+        );
 
-        if (size.y > 0.05) {
-          const scale = targetHeight / size.y;
-          wrap.scale.setScalar(scale);
-          wrap.position.set(-center.x * scale, -bounds.min.y * scale, -center.z * scale);
-        }
-
-        wrap.updateMatrixWorld(true);
         this.glbAvatarWrap = wrap;
         this.glbModelRoot = model;
         this.bodyGroup.add(wrap);
@@ -324,13 +260,15 @@ export class PlayerOnFootController {
         // Hide capsule placeholder once character GLB is mounted
         this.fallbackMeshGroup.visible = false;
 
-        this.rigBones = captureHumanoidRigBones(model, wrap);
+        this.rigBones = rigBones;
+        this.mixerSuspended = false;
 
         if (resolved.asset.animations.length > 0) {
           this.setupAnimations(model, resolved.asset.animations);
         }
 
         if (this.isMountedOnHorse) {
+          this.suspendMixerForManualPose();
           this.root.visible = true;
           this.bodyGroup.visible = true;
           wrap.visible = true;
@@ -345,10 +283,11 @@ export class PlayerOnFootController {
           );
           this.root.updateMatrixWorld(true);
         } else if (this.isSeatedInCabin) {
+          this.suspendMixerForManualPose();
           configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, this.seatedScale);
           this.root.updateMatrixWorld(true);
           applySeatedHumanoidPose(wrap, this.rigBones, this.seatedIsDriver, this.seatedSteerAngle);
-        } else if (!this.hasLocomotionClips && !this.idleAction) {
+        } else if (!this.mixer) {
           this.applyNaturalArmAndStridePose(0, 0, true, false, 0);
         }
       } catch (err) {
@@ -397,24 +336,17 @@ export class PlayerOnFootController {
       if (base) bone.quaternion.copy(base);
     };
 
-    reset(b.leftShoulder);
-    reset(b.rightShoulder);
-    reset(b.leftArm);
-    reset(b.rightArm);
-    reset(b.leftForeArm);
-    reset(b.rightForeArm);
-    reset(b.leftHand);
-    reset(b.rightHand);
     if (includeLegsAndSpine) {
-      reset(b.leftUpLeg);
-      reset(b.rightUpLeg);
-      reset(b.leftLeg);
-      reset(b.rightLeg);
-      reset(b.spine);
-      reset(b.spine1);
-      reset(b.spine2);
-      reset(b.neck);
-      reset(b.head);
+      resetHumanoidRigBones(b);
+    } else {
+      reset(b.leftShoulder);
+      reset(b.rightShoulder);
+      reset(b.leftArm);
+      reset(b.rightArm);
+      reset(b.leftForeArm);
+      reset(b.rightForeArm);
+      reset(b.leftHand);
+      reset(b.rightHand);
     }
 
     const sprintBoost = isSprinting ? 1.28 : 1.0;
@@ -450,6 +382,55 @@ export class PlayerOnFootController {
         (1 - speedRatio) * breath * 0.014;
       this.applyRootAxisRotation(b.spine, 1, 0, 0, torsoLean);
       this.applyRootAxisRotation(b.head, 1, 0, 0, -torsoLean * 0.45 + aimTilt * 0.35);
+    }
+  }
+
+  /**
+   * Stops active AnimationMixer clips and restores the clean bind rest pose before applying
+   * manual cabin seating or horseback riding poses so clips and manual bones NEVER conflict.
+   */
+  private suspendMixerForManualPose(): void {
+    if (!this.mixer || this.mixerSuspended) return;
+    this.mixer.stopAllAction();
+    this.mixerSuspended = true;
+    if (this.rigBones) {
+      resetHumanoidRigBones(this.rigBones);
+    }
+  }
+
+  /**
+   * Restores clean bind rest pose and resumes embedded AnimationMixer clips when returning on foot.
+   */
+  private resumeMixerForOnFoot(): void {
+    if (!this.mixer || !this.mixerSuspended) return;
+    if (this.rigBones) {
+      resetHumanoidRigBones(this.rigBones);
+    }
+    this.mixerSuspended = false;
+    this.animIdleWeight = 1;
+    this.animWalkWeight = 0;
+    this.animRunWeight = 0;
+    if (this.idleAction) {
+      this.idleAction.reset();
+      this.idleAction.enabled = true;
+      this.idleAction.setEffectiveWeight(1);
+      this.idleAction.play();
+    }
+    if (this.walkAction && this.walkAction !== this.idleAction) {
+      this.walkAction.reset();
+      this.walkAction.enabled = true;
+      this.walkAction.setEffectiveWeight(0);
+      this.walkAction.play();
+    }
+    if (
+      this.runAction &&
+      this.runAction !== this.idleAction &&
+      this.runAction !== this.walkAction
+    ) {
+      this.runAction.reset();
+      this.runAction.enabled = true;
+      this.runAction.setEffectiveWeight(0);
+      this.runAction.play();
     }
   }
 
@@ -615,6 +596,7 @@ export class PlayerOnFootController {
       this.root.position.set(this.state.x, this.state.y, this.state.z);
       this.root.rotation.set(0, this.state.heading, 0);
       this.root.visible = true;
+      this.resumeMixerForOnFoot();
       configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, false, 1);
       if (this.rigBones && !this.mixer) {
         this.applyNaturalArmAndStridePose(0, 0, true);
@@ -663,6 +645,7 @@ export class PlayerOnFootController {
       this.glbAvatarWrap.visible = true;
       this.fallbackMeshGroup.visible = false;
     }
+    this.resumeMixerForOnFoot();
     configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, false, 1);
     if (this.rigBones && !this.mixer) {
       this.applyNaturalArmAndStridePose(0, 0, true);
@@ -700,6 +683,7 @@ export class PlayerOnFootController {
     this.root.quaternion.identity();
     this.root.position.set(x, y, z);
     this.root.rotation.set(0, heading, 0);
+    this.resumeMixerForOnFoot();
     configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, false, 1);
     this.idlePhase += dt;
     if (strideRatio > 0.05) {
@@ -714,6 +698,12 @@ export class PlayerOnFootController {
       this.walkAction.timeScale = 1.05;
       this.mixer.update(dt);
       this.bodyGroup.position.y = 0;
+    } else if (this.mixer && this.idleAction) {
+      // Exclusive embedded idle clip + clean root-helper stride bob (zero manual bone edits!)
+      this.idleAction.setEffectiveWeight(1);
+      this.mixer.update(dt);
+      this.bodyGroup.position.y =
+        strideRatio > 0.05 ? Math.abs(Math.sin(this.walkPhase)) * 0.045 * strideRatio : 0;
     } else if (this.rigBones) {
       this.applyNaturalArmAndStridePose(strideRatio, this.walkPhase, true, false, 0);
       this.bodyGroup.position.y =
@@ -750,6 +740,7 @@ export class PlayerOnFootController {
     this.root.position.copy(seatPos);
     this.root.quaternion.copy(vehicleQuat);
 
+    this.suspendMixerForManualPose();
     configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, seatScale);
     this.root.updateMatrixWorld(true);
     if (this.glbAvatarWrap && this.rigBones) {
@@ -819,6 +810,7 @@ export class PlayerOnFootController {
       this.fallbackMeshGroup.visible = true;
     }
 
+    this.suspendMixerForManualPose();
     this.root.position.copy(saddlePos);
     this.root.quaternion.copy(saddleQuat);
     configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, true, 1.0);
@@ -960,10 +952,13 @@ export class PlayerOnFootController {
     this.root.quaternion.identity();
     this.root.position.set(this.state.x, this.state.y, this.state.z);
     this.root.rotation.set(0, this.state.heading, 0);
+    this.resumeMixerForOnFoot();
     configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, false, 1);
 
-    // Drive AnimationMixer with damped cross-fading (idle / walk / sprint) when clips exist;
-    // gracefully fall back to procedural limb/torso/head locomotion synced to velocity & terrain slope.
+    // Strictly separate AnimationMixer clips from manual procedural bone rotations:
+    // 1. Full locomotion clips (char_adventurer): exclusively drive AnimationMixer (idle/walk/run)
+    // 2. Idle-only clip (char_tactical): exclusively drive AnimationMixer idle + clean root-helper bob/lean
+    // 3. No clips (char_casual / player.glb): procedural bone stride cleanly from bind rest pose
     this.idlePhase += dt;
     const blendAlpha = 1 - Math.exp(-8.5 * dt);
     if (this.mixer && this.hasLocomotionClips) {
@@ -997,24 +992,32 @@ export class PlayerOnFootController {
       }
 
       this.mixer.update(dt);
-      // Subtle terrain slope torso compensation without breaking clip animations
       this.bodyGroup.position.y = 0;
-      this.bodyGroup.rotation.set(clamp(this.smoothSlopePitch * 0.16, -0.09, 0.09), 0, 0);
+      this.bodyGroup.rotation.set(clamp(this.smoothSlopePitch * 0.14, -0.08, 0.08), 0, 0);
       this.bodyGroup.scale.set(1, 1, 1);
-    } else if (this.mixer && this.idleAction && speedRatio <= 0.08) {
-      // Idle-only embedded clip (e.g. char_tactical.glb): play smooth embedded idle when standing
+    } else if (this.mixer && this.idleAction) {
+      // Idle-only clip (e.g. char_tactical.glb): keep AnimationMixer exclusive on bones;
+      // drive clean stride bob, subtle sway, and sprint/slope lean strictly on bodyGroup root helper
       this.animIdleWeight += (1 - this.animIdleWeight) * blendAlpha;
       this.idleAction.setEffectiveWeight(this.animIdleWeight);
-      this.walkPhase *= Math.exp(-8 * dt);
+      this.idleAction.timeScale = speedRatio > 0.08 ? (isSprinting ? 1.35 : 1.15) : 1.0;
       this.mixer.update(dt);
-      this.bodyGroup.position.y = 0;
-      this.bodyGroup.rotation.set(0, 0, 0);
+
+      if (speedRatio > 0.08) {
+        this.walkPhase += dt * (isSprinting ? 11.4 : 7.6 + speedRatio * 3.8);
+        this.bodyGroup.position.y =
+          Math.abs(Math.sin(this.walkPhase)) * (isSprinting ? 0.078 : 0.05) * speedRatio;
+        this.bodyGroup.rotation.z = Math.sin(this.walkPhase) * 0.032 * speedRatio;
+        this.bodyGroup.rotation.x =
+          (isSprinting ? 0.095 : 0.045) * speedRatio +
+          clamp(this.smoothSlopePitch * 0.16, -0.08, 0.08);
+      } else {
+        this.walkPhase *= Math.exp(-8 * dt);
+        this.bodyGroup.position.y = 0;
+        this.bodyGroup.rotation.set(0, 0, 0);
+      }
       this.bodyGroup.scale.set(1, 1, 1);
     } else if (this.rigBones && this.glbModelRoot) {
-      if (this.idleAction) {
-        this.animIdleWeight += (0 - this.animIdleWeight) * blendAlpha;
-        this.idleAction.setEffectiveWeight(this.animIdleWeight);
-      }
       if (speedRatio > 0.08) {
         this.walkPhase += dt * (isSprinting ? 11.2 : 7.2 + speedRatio * 4.0);
       } else {
