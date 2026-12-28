@@ -1810,6 +1810,86 @@ kbd {
   color: #fef3c7;
 }
 
+/* Day/Night Cycle & Weather Pills */
+.hud-time-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.hud-time-pill {
+  color: #fde68a;
+  letter-spacing: 0.01em;
+}
+
+.hud-weather-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(244, 198, 128, 0.24);
+  color: var(--text-primary);
+  font-size: 10px;
+}
+
+.hud-weather-pill.is-storm {
+  background: rgba(217, 119, 6, 0.32);
+  border-color: rgba(251, 191, 36, 0.85);
+  color: #fef3c7;
+}
+
+.hud-weather-pill.is-rain {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: rgba(125, 211, 252, 0.72);
+  color: #e0f2fe;
+}
+
+.weather-preset-row {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 3px;
+}
+
+.weather-pill-btn {
+  appearance: none;
+  padding: 4px 2px;
+  border-radius: 6px;
+  border: 1px solid rgba(244, 198, 128, 0.24);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-muted);
+  font-family: var(--font-arabic);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: center;
+}
+
+.weather-pill-btn.is-active {
+  background: rgba(240, 180, 84, 0.28);
+  border-color: rgba(240, 180, 84, 0.9);
+  color: #fef3c7;
+}
+
+.sandstorm-banner {
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(120, 62, 18, 0.86);
+  border: 1px solid rgba(251, 191, 36, 0.8);
+  color: #fef3c7;
+  font-family: var(--font-arabic);
+  font-size: 12px;
+  font-weight: 800;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+  pointer-events: none;
+  z-index: 26;
+}
+
 .ride-offer-banner {
   position: fixed;
   bottom: 72px;

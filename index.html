@@ -44,6 +44,11 @@
         <span>انقلبت المركبة! اضغط <kbd dir="ltr">F</kbd> لإعادة الوضع الطبيعي أو <kbd dir="ltr">R</kbd> للإعادة</span>
       </div>
 
+      <!-- Scheduled 2-Day Sandstorm (غبار / عجاج) Alert Banner -->
+      <div id="sandstorm-banner" class="sandstorm-banner hidden" role="status" aria-live="polite" dir="rtl">
+        <span>عاصفة غبارية (عجاج) — شغّل الأنوار والفلشر</span>
+      </div>
+
       <!-- Diff-Lock Trap / Steering-Saw Breakout Alert (>= 85% bogging) -->
       <div id="difflock-trap-alert" class="trap-alert hidden" role="status" aria-live="polite">
         <span id="difflock-trap-text">تغريز شديد! فعّل قفل الدفرنس <kbd dir="ltr">L</kbd> للخروج</span>
@@ -265,6 +270,11 @@
           </span>
         </div>
 
+        <div class="hud-time-row" dir="rtl" aria-label="الوقت والطقس">
+          <span id="hud-day-phase" class="hud-time-pill">اليوم 1 · العصر</span>
+          <span id="hud-weather-badge" class="hud-weather-pill">صافي</span>
+        </div>
+
         <div class="hud-speed-row">
           <div class="hud-speed-block">
             <span class="hud-label">السرعة</span>
@@ -429,6 +439,16 @@
                 <span>باب الراكب</span>
                 <kbd dir="ltr">I</kbd>
               </button>
+            </div>
+          </div>
+          <div class="veh-drawer-section">
+            <span class="veh-drawer-label">الطقس والوقت</span>
+            <div class="weather-preset-row">
+              <button type="button" id="btn-weather-auto" class="weather-pill-btn is-active" data-weather-preset="auto">تلقائي</button>
+              <button type="button" id="btn-weather-sun" class="weather-pill-btn" data-weather-preset="sun">شمس</button>
+              <button type="button" id="btn-weather-rain" class="weather-pill-btn" data-weather-preset="rain">مطر</button>
+              <button type="button" id="btn-weather-night" class="weather-pill-btn" data-weather-preset="night">ليل</button>
+              <button type="button" id="btn-weather-sandstorm" class="weather-pill-btn" data-weather-preset="sandstorm">عجاج</button>
             </div>
           </div>
         </div>

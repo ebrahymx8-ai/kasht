@@ -27,6 +27,7 @@ import { VehiclePhysics } from './lib/vehiclePhysics.ts';
 import { createDesertEnvironment } from './scene/desertEnvironment.ts';
 import { createOffroadRig } from './scene/offroadRig.ts';
 import { SandDustSystem, TireTrackSystem } from './scene/effects.ts';
+import { DesertWeatherSystem } from './scene/weatherSystem.ts';
 import { AiBotManager } from './scene/aiBots.ts';
 import { TowSystem } from './scene/towSystem.ts';
 import { PlayerOnFootController } from './scene/playerOnFoot.ts';
@@ -238,6 +239,7 @@ function bootstrap(): void {
 
   // 3. Core desert environment (golden-hour PMREM HDRI, volumetric sun haze, lighting, sky, terrain, workshop) + player rig FIRST
   const environment = createDesertEnvironment(scene, renderer);
+  const weatherSystem = new DesertWeatherSystem(scene);
   const speedMotionEl = document.getElementById('speed-motion-overlay');
   const rig = createOffroadRig(physics.config);
   scene.add(rig.root);
@@ -518,9 +520,12 @@ function bootstrap(): void {
   let doorAnim: VehicleDoorAnimState | null = null;
   const tmpDoorStand = new THREE.Vector3();
 
+  let manualHeadlightsOverride = false;
+
   const handleCycleHeadlights = (): void => {
     const cur = rig.getAccessoryState().headlights;
     const next = cur === 'off' ? 'low' : cur === 'low' ? 'high' : 'off';
+    manualHeadlightsOverride = true;
     rig.setAccessoryState({ headlights: next });
   };
 
@@ -883,6 +888,9 @@ function bootstrap(): void {
     onCycleHeadlights: handleCycleHeadlights,
     onToggleBlinker: handleToggleBlinker,
     onTogglePanel: handleTogglePanel,
+    onSelectWeather: (preset) => {
+      weatherSystem.setPreset(preset);
+    },
   });
 
   // PWA install prompt support ("تثبيت كاشت")
@@ -1263,8 +1271,30 @@ function bootstrap(): void {
     } catch (err) {
       logSubsystemError('tick-effects', 'Effects update failed:', err);
     }
+    let weatherSnap = weatherSystem.update(
+      frameDt,
+      elapsedSeconds,
+      focusX,
+      state.position.y,
+      focusZ,
+    );
     try {
-      environment.setScopedMode(Boolean(weaponHud?.scoped));
+      const scopedNow = Boolean(weaponHud?.scoped);
+      weatherSystem.setScopedMode(scopedNow);
+      environment.setScopedMode(scopedNow);
+      environment.applyWeather(weatherSnap, scopedNow, renderer);
+      rig.setRainWetness(weatherSnap.rainIntensity);
+
+      // Auto-enable headlights/tail lights during المغرب، العشا، الليل، الفجر, rain, or عجاج unless manually overridden
+      if (!manualHeadlightsOverride) {
+        const curHl = rig.getAccessoryState().headlights;
+        if (weatherSnap.autoHeadlightsRecommended && curHl === 'off') {
+          rig.setAccessoryState({ headlights: 'low' });
+        } else if (!weatherSnap.autoHeadlightsRecommended && curHl === 'low') {
+          rig.setAccessoryState({ headlights: 'off' });
+        }
+      }
+
       environment.stepSandSimulation(frameDt, state);
       const mountedHorseNow = horseSystem?.getMountedHorseState();
       if (mountedHorseNow && Math.abs(mountedHorseNow.speedMs) > 0.6) {
@@ -1530,8 +1560,9 @@ function bootstrap(): void {
       camera.fov = clamp(camera.fov, 12, 85);
       camera.updateProjectionMatrix();
       camera.position.copy(smoothCamPos);
-      if (!isScopedOrModal && (camShakeImpulse > 0.01 || hoofStrideShake > 0.001)) {
-        const shakeAmp = Math.min(0.11, camShakeImpulse * 0.12 + hoofStrideShake);
+      const stormWindShake = weatherSnap.windBuffet * 0.022;
+      if (!isScopedOrModal && (camShakeImpulse > 0.01 || hoofStrideShake > 0.001 || stormWindShake > 0.002)) {
+        const shakeAmp = Math.min(0.11, camShakeImpulse * 0.12 + hoofStrideShake + stormWindShake);
         camera.position.x += Math.sin(elapsedSeconds * 54) * shakeAmp;
         camera.position.y += Math.cos(elapsedSeconds * 66) * shakeAmp * 0.72;
       }
@@ -1578,6 +1609,7 @@ function bootstrap(): void {
 
     try {
       hud.syncVehicleAccessories(rig.getAccessoryState(), elapsedSeconds);
+      hud.syncWeather(weatherSnap);
       hud.update(
         state,
         physics.config,

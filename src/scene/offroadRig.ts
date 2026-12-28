@@ -85,6 +85,7 @@ export interface OffroadRigVisual {
   setLicensePlate(plate: SaudiPlateConfig): void;
   setAccessoryState(partial: Partial<VehicleAccessoryState>): void;
   getAccessoryState(): VehicleAccessoryState;
+  setRainWetness(wetness: number): void;
   getDriverDoorWorldStandPos(outPos: THREE.Vector3): THREE.Vector3;
   /** Returns active normalized vehicle bounding radius (meters) for consistent chase camera framing */
   getBoundingRadius(): number;
@@ -706,6 +707,7 @@ export function createOffroadRig(
   let activeLoadToken = 0;
   let accessoryState: VehicleAccessoryState = createDefaultAccessoryState();
   let internalClockS = 0;
+  let lastAppliedRainWetness = -1;
 
   const computeNeutralHubY = (): number => {
     const staticComp = (config.mass * config.gravity) / (4 * config.springStiffness);
@@ -1321,6 +1323,32 @@ export function createOffroadRig(
     },
     getAccessoryState() {
       return { ...accessoryState };
+    },
+    setRainWetness(wetness: number) {
+      const clamped = Math.max(0, Math.min(1, wetness));
+      if (Math.abs(clamped - lastAppliedRainWetness) < 0.03) return;
+      lastAppliedRainWetness = clamped;
+
+      const isBlack = currentPaintHex.toLowerCase() === '#1a1a1a';
+      const baseBodyRough = isBlack ? 0.44 : 0.34;
+      const wetRough = baseBodyRough * (1 - clamped * 0.48);
+      bodyMat.roughness = wetRough;
+      bodyMat.needsUpdate = true;
+
+      if (glbMountedGroup) {
+        glbMountedGroup.traverse((node) => {
+          if (!(node instanceof THREE.Mesh)) return;
+          const mats = Array.isArray(node.material) ? node.material : [node.material];
+          for (const m of mats) {
+            if (!(m instanceof THREE.MeshStandardMaterial)) continue;
+            // Gloss up painted exterior panels subtly when wet without disturbing chrome or matte tires
+            if (m.metalness > 0.14 && m.metalness < 0.45 && m.roughness < 0.65 && !m.transparent) {
+              m.roughness = Math.max(0.14, wetRough);
+              m.envMapIntensity = (isBlack ? 0.95 : 1.25) + clamped * 0.35;
+            }
+          }
+        });
+      }
     },
     getDriverDoorWorldStandPos(outPos: THREE.Vector3) {
       root.updateMatrixWorld(true);

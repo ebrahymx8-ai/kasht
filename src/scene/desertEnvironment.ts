@@ -18,11 +18,14 @@ import {
   WORLD_RADIUS,
 } from '../lib/terrain.ts';
 import type { VehicleState } from '../lib/vehiclePhysics.ts';
+import type { WeatherSnapshot } from './weatherSystem.ts';
 
 export interface DesertEnvironment {
   sunLight: THREE.DirectionalLight;
   sunDirection: THREE.Vector3;
   setScopedMode(isScoped: boolean): void;
+  /** Syncs 3-minute day/night sky, Rayleigh scattering, sun/moon lighting, rain wetness, sandstorm fog & exposure */
+  applyWeather(weather: WeatherSnapshot, isScoped: boolean, renderer?: THREE.WebGLRenderer): void;
   /** Updates live GPU/CPU sand heightfield deformation under the 4 wheels & resets cleanly on demand */
   stepSandSimulation(dt: number, vehicleState: VehicleState): void;
   /** Stamps a single sand impression (e.g. galloping horse hooves) into the live sand heightfield */
@@ -1506,6 +1509,8 @@ function createDesertSky(sunDirection: THREE.Vector3, horizonHazeHex: string): T
       uHorizonColor: { value: new THREE.Color(horizonHazeHex) },
       uSunColor: { value: new THREE.Color('#ffe5b8') },
       uWarmGlowColor: { value: new THREE.Color('#f4a866') },
+      uSunDiscVisible: { value: 1.0 },
+      uRayleighStrength: { value: 0.34 },
     },
     vertexShader: /* glsl */ `
       varying vec3 vWorldDir;
@@ -1522,6 +1527,8 @@ function createDesertSky(sunDirection: THREE.Vector3, horizonHazeHex: string): T
       uniform vec3 uHorizonColor;
       uniform vec3 uSunColor;
       uniform vec3 uWarmGlowColor;
+      uniform float uSunDiscVisible;
+      uniform float uRayleighStrength;
       varying vec3 vWorldDir;
 
       void main() {
@@ -1530,14 +1537,16 @@ function createDesertSky(sunDirection: THREE.Vector3, horizonHazeHex: string): T
         vec3 col = mix(uHorizonColor, uMidSkyColor, smoothstep(0.015, 0.24, h));
         col = mix(col, uZenithColor, smoothstep(0.18, 0.82, h));
 
-        // Golden-hour sunset atmospheric Mie scatter & glowing horizon band toward the sun
-        float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+        // Physical Rayleigh + Mie atmospheric scattering around the sun/horizon
+        vec3 sDir = normalize(uSunDir);
+        float sunDot = max(dot(dir, sDir), 0.0);
+        float rayleighPhase = 0.75 * (1.0 + sunDot * sunDot);
         float aboveHorizon = smoothstep(-0.04, 0.14, dir.y);
-        float horizonBand = exp(-abs(dir.y) * 5.2);
-        col = mix(col, uWarmGlowColor, pow(sunDot, 3.0) * 0.32 * horizonBand);
-        col = mix(col, uSunColor, pow(sunDot, 12.0) * 0.24 * aboveHorizon);
-        col += uSunColor * pow(sunDot, 180.0) * 0.58 * aboveHorizon;
-        col += uSunColor * smoothstep(0.9989, 0.9997, sunDot) * 1.15 * aboveHorizon;
+        float horizonBand = exp(-abs(dir.y) * 5.0);
+        col = mix(col, uWarmGlowColor, pow(sunDot, 2.6) * uRayleighStrength * horizonBand * uSunDiscVisible);
+        col = mix(col, uSunColor, pow(sunDot, 10.0) * 0.22 * rayleighPhase * aboveHorizon * uSunDiscVisible);
+        col += uSunColor * pow(sunDot, 180.0) * 0.58 * aboveHorizon * uSunDiscVisible;
+        col += uSunColor * smoothstep(0.9989, 0.9997, sunDot) * 1.15 * aboveHorizon * uSunDiscVisible;
 
         gl_FragColor = vec4(col, 1.0);
       }
@@ -1946,6 +1955,7 @@ export function createDesertEnvironment(
     uGroundNormalMap: { value: neutralNormalTex as THREE.Texture },
     uHasGroundNormal: { value: 0.0 },
     uSunDir: { value: sunDirection.clone().normalize() },
+    uRainWetness: { value: 0.0 },
     uSandDeformMap: { value: sandSimTex as THREE.Texture },
     uSandSimCenter: { value: new THREE.Vector2(0, 0) },
     uSandSimWorldSize: { value: SAND_SIM_WORLD_SIZE },
@@ -1969,6 +1979,7 @@ export function createDesertEnvironment(
     shader.uniforms.uGroundNormalMap = detailUniforms.uGroundNormalMap;
     shader.uniforms.uHasGroundNormal = detailUniforms.uHasGroundNormal;
     shader.uniforms.uSunDir = detailUniforms.uSunDir;
+    shader.uniforms.uRainWetness = detailUniforms.uRainWetness;
     shader.uniforms.uSandDeformMap = detailUniforms.uSandDeformMap;
     shader.uniforms.uSandSimCenter = detailUniforms.uSandSimCenter;
     shader.uniforms.uSandSimWorldSize = detailUniforms.uSandSimWorldSize;
@@ -2019,6 +2030,7 @@ export function createDesertEnvironment(
         uniform sampler2D uGroundNormalMap;
         uniform float uHasGroundNormal;
         uniform vec3 uSunDir;
+        uniform float uRainWetness;
         uniform sampler2D uSandDeformMap;
         uniform vec2 uSandSimCenter;
         uniform float uSandSimWorldSize;
@@ -2100,10 +2112,10 @@ export function createDesertEnvironment(
             blendedCol *= (1.0 + rippleWave * uWindRippleStrength * (1.0 - kashtGrassWeight * 0.85));
           }
 
-          // Live sand simulation shading: churned tire grooves reveal slightly deeper damp-underlayer sand,
-          // while pushed-aside sand berms catch slightly brighter sunlit sand highlights (zero dark asphalt!)
+          // Live sand simulation shading + darker wet sand albedo response during rain (مطر)
           float kashtRutDarken = 1.0 - kashtFragDef.r * 0.22 - kashtFragDef.b * 0.06 + kashtFragDef.g * 0.05;
           blendedCol *= clamp(kashtRutDarken, 0.72, 1.06);
+          blendedCol *= mix(1.0, 0.72, clamp(uRainWetness, 0.0, 1.0));
 
           diffuseColor.rgb *= blendedCol;
         #endif`,
@@ -2111,8 +2123,9 @@ export function createDesertEnvironment(
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        // Keep grass/ground flats & freshly churned tire ruts slightly more matte for tactile contrast
-        roughnessFactor = clamp(mix(roughnessFactor, roughnessFactor + 0.07, kashtGrassWeight) + kashtFragDef.b * 0.06, 0.58, 0.98);`,
+        // Keep grass/ground flats & freshly churned tire ruts matte, while rain creates glossy damp sheen
+        roughnessFactor = clamp(mix(roughnessFactor, roughnessFactor + 0.07, kashtGrassWeight) + kashtFragDef.b * 0.06, 0.58, 0.98);
+        roughnessFactor = mix(roughnessFactor, 0.36, clamp(uRainWetness, 0.0, 1.0) * 0.68);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
@@ -2185,7 +2198,7 @@ export function createDesertEnvironment(
         reflectedLight.directDiffuse += vec3(0.98, 0.69, 0.40) * kashtBackSun * (0.35 + 0.65 * kashtRim) * kashtCrestMask * 0.22;`,
       );
   };
-  terrainMat.customProgramCacheKey = () => 'kasht_desert_sand_sim_v5';
+  terrainMat.customProgramCacheKey = () => 'kasht_desert_sand_sim_weather_v6';
 
   // Safe sand albedo texture loader (primary -> fallback texture -> solid baseline sand color)
   const applyBaselineSandColor = (): void => {
@@ -2524,12 +2537,152 @@ export function createDesertEnvironment(
     scene.add(contactShadow);
   }
 
+  // Pre-allocated colors for zero-GC per-frame 3-minute day/night & weather sky/fog blending
+  const skyUniforms = (skyMesh.material as THREE.ShaderMaterial).uniforms;
+  const colZenithNoon = new THREE.Color('#2d6db5');
+  const colZenithGold = new THREE.Color('#3b6796');
+  const colZenithSunset = new THREE.Color('#283c6b');
+  const colZenithNight = new THREE.Color('#060b18');
+  const colZenithRain = new THREE.Color('#4a5664');
+  const colZenithStorm = new THREE.Color('#a87948');
+
+  const colMidNoon = new THREE.Color('#9cc4e2');
+  const colMidGold = new THREE.Color('#cfb090');
+  const colMidSunset = new THREE.Color('#d47f56');
+  const colMidNight = new THREE.Color('#0f1b33');
+  const colMidRain = new THREE.Color('#6c7886');
+  const colMidStorm = new THREE.Color('#c28d54');
+
+  const colHorizNoon = new THREE.Color(harmonizedFogHex);
+  const colHorizSunset = new THREE.Color('#e69860');
+  const colHorizNight = new THREE.Color('#132038');
+  const colHorizRain = new THREE.Color('#7f8c99');
+  const colHorizStorm = new THREE.Color('#c9945a');
+
+  const colSunNoon = new THREE.Color('#fff7e6');
+  const colSunSunset = new THREE.Color('#ff9d52');
+  const colMoonLight = new THREE.Color('#8cb4e6');
+
+  const tmpZenith = new THREE.Color();
+  const tmpMid = new THREE.Color();
+  const tmpHoriz = new THREE.Color();
+  const tmpSunCol = new THREE.Color();
+  const activeLightDir = sunDirection.clone();
+
   return {
     sunLight,
     sunDirection,
     setScopedMode(isScoped: boolean) {
       targetVolumetricStrength = isScoped ? 0.0 : 1.0;
       volumetricHaze.mesh.visible = !isScoped;
+    },
+    applyWeather(weather: WeatherSnapshot, isScoped: boolean, activeRenderer?: THREE.WebGLRenderer) {
+      const sunY = weather.sunDir.y;
+      const night = weather.nightFactor;
+      const rain = weather.rainIntensity;
+      const storm = weather.sandstormIntensity;
+
+      // Golden/sunset band peaks when sun sits near the horizon (-0.06..+0.35)
+      const goldenBand = clamp(1 - Math.abs(sunY - 0.14) / 0.28, 0, 1) * (1 - night * 0.75);
+      const dayFactor = clamp(smoothstep01((sunY + 0.06) / 0.36), 0, 1);
+
+      // 1. Blend Rayleigh sky dome palette smoothly across Dawn / Noon / Afternoon / Sunset / Dusk / Night
+      tmpZenith.copy(colZenithNight).lerp(colZenithGold, dayFactor);
+      tmpZenith.lerp(colZenithNoon, clamp((sunY - 0.35) / 0.5, 0, 1));
+      tmpZenith.lerp(colZenithSunset, goldenBand * 0.55);
+
+      tmpMid.copy(colMidNight).lerp(colMidGold, dayFactor);
+      tmpMid.lerp(colMidNoon, clamp((sunY - 0.35) / 0.5, 0, 1));
+      tmpMid.lerp(colMidSunset, goldenBand * 0.65);
+
+      tmpHoriz.copy(colHorizNight).lerp(colHorizNoon, dayFactor);
+      tmpHoriz.lerp(colHorizSunset, goldenBand * 0.62);
+
+      // Layer Rain overcast & Sandstorm (عجاج) warm ochre atmospheric tints
+      if (rain > 0.005) {
+        const rainT = clamp(rain * 0.86, 0, 0.88);
+        tmpZenith.lerp(colZenithRain, rainT * (1 - night * 0.65));
+        tmpMid.lerp(colMidRain, rainT * (1 - night * 0.6));
+        tmpHoriz.lerp(colHorizRain, rainT * (1 - night * 0.55));
+      }
+      if (storm > 0.005) {
+        const stormT = clamp(storm * 0.92, 0, 0.94);
+        tmpZenith.lerp(colZenithStorm, stormT * (1 - night * 0.65));
+        tmpMid.lerp(colMidStorm, stormT * (1 - night * 0.6));
+        tmpHoriz.lerp(colHorizStorm, stormT * (1 - night * 0.55));
+      }
+
+      skyUniforms.uSunDir.value.copy(weather.sunDir);
+      skyUniforms.uZenithColor.value.copy(tmpZenith);
+      skyUniforms.uMidSkyColor.value.copy(tmpMid);
+      skyUniforms.uHorizonColor.value.copy(tmpHoriz);
+      skyUniforms.uSunDiscVisible.value = clamp(
+        (1 - night) * (1 - rain * 0.88) * (1 - storm * 0.85),
+        0,
+        1,
+      );
+      skyUniforms.uRayleighStrength.value = 0.24 + goldenBand * 0.32;
+
+      // 2. Sync Sun / Moon Directional Light, Shadow Angle, and Hemisphere Fill
+      const useMoon = sunY <= 0.03;
+      if (useMoon) {
+        activeLightDir.copy(weather.moonDir);
+        if (activeLightDir.y < 0.22) activeLightDir.y = 0.22;
+        activeLightDir.normalize();
+        sunLight.color.copy(colMoonLight);
+        const moonPower = clamp(0.62 * (1 - rain * 0.45) * (1 - storm * 0.55), 0.22, 0.65);
+        sunLight.intensity = moonPower;
+      } else {
+        activeLightDir.copy(weather.sunDir);
+        if (activeLightDir.y < 0.14) activeLightDir.y = 0.14;
+        activeLightDir.normalize();
+        tmpSunCol.copy(colSunNoon).lerp(colSunSunset, goldenBand * 0.78);
+        sunLight.color.copy(tmpSunCol);
+        const baseSunPower = 1.15 + clamp(sunY, 0, 1) * 1.25;
+        sunLight.intensity = baseSunPower * (1 - rain * 0.52) * (1 - storm * 0.48);
+      }
+      sunDirection.copy(activeLightDir);
+      detailUniforms.uSunDir.value.copy(activeLightDir);
+      detailUniforms.uRainWetness.value = rain;
+
+      hemiLight.color.copy(tmpMid).lerp(colSunNoon, dayFactor * 0.3);
+      hemiLight.groundColor
+        .set(sandTheme.hemiGroundHex)
+        .multiplyScalar(0.32 + dayFactor * 0.68);
+      hemiLight.intensity = (0.34 + dayFactor * 0.56) * (1 - rain * 0.16);
+
+      // 3. Harmonized FogExp2 & Background (clamped gently inside منظار so scope optics remain usable!)
+      if (scene.fog instanceof THREE.FogExp2) {
+        scene.fog.color.copy(tmpHoriz);
+        let targetDensity =
+          (0.0046 + night * 0.0008 + rain * 0.0034 + storm * 0.0132) *
+          SAND_TERRAIN_CONFIG.fogDensityMultiplier;
+        if (isScoped) {
+          targetDensity = Math.min(targetDensity, 0.0068);
+        }
+        scene.fog.density = targetDensity;
+      }
+      if (scene.background instanceof THREE.Color) {
+        scene.background.copy(tmpHoriz);
+      }
+      skirtMat.color.copy(tmpHoriz);
+
+      // 4. Volumetric sun haze dims cleanly at night, in rain, or inside منظار
+      volumetricHaze.uniforms.uSunDir.value.copy(weather.sunDir);
+      targetVolumetricStrength = isScoped
+        ? 0.0
+        : clamp((1 - night * 0.92) * (1 - rain * 0.85) * (1 + storm * 0.35), 0, 1.15);
+      volumetricHaze.mesh.visible = !isScoped && targetVolumetricStrength > 0.02;
+
+      // 5. Balanced ACESFilmicToneMapping exposure across bright noon, sunset, rain & moonlit night
+      if (activeRenderer) {
+        const targetExp = clamp(
+          0.88 + dayFactor * 0.16 - rain * 0.06 - storm * 0.05,
+          0.82,
+          1.08,
+        );
+        activeRenderer.toneMappingExposure = targetExp;
+      }
     },
     stepSandSimulation(dt: number, vehicleState: VehicleState) {
       const psiNorm = clamp((vehicleState.tirePressure - 10) / 30, 0, 1);

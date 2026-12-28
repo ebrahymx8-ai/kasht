@@ -7,6 +7,7 @@ import { clamp } from '../lib/terrain.ts';
 import type { VehicleConfig, VehicleState } from '../lib/vehiclePhysics.ts';
 import type { TowHudState } from '../scene/towSystem.ts';
 import type { VehicleAccessoryState } from '../scene/vehicleAccessories.ts';
+import type { WeatherPreset, WeatherSnapshot } from '../scene/weatherSystem.ts';
 
 export interface WorkshopHudState {
   inWorkshopBay: boolean;
@@ -41,6 +42,7 @@ export interface HudActions {
   onCycleHeadlights(): void;
   onToggleBlinker(mode: 'left' | 'right' | 'hazard'): void;
   onTogglePanel(panel: 'hood' | 'trunk' | 'doorFL' | 'doorFR'): void;
+  onSelectWeather(preset: WeatherPreset): void;
 }
 
 export class HudController {
@@ -138,6 +140,11 @@ export class HudController {
   private readonly vehTrunkBtnEl: HTMLButtonElement | null;
   private readonly vehDoorFLBtnEl: HTMLButtonElement | null;
   private readonly vehDoorFRBtnEl: HTMLButtonElement | null;
+  // Day/Night cycle & Weather HUD elements
+  private readonly dayPhaseEl: HTMLElement | null;
+  private readonly weatherBadgeEl: HTMLElement | null;
+  private readonly sandstormBannerEl: HTMLElement | null;
+  private readonly weatherBtns: Record<WeatherPreset, HTMLButtonElement | null>;
 
   private readonly onAirDownClick: () => void;
   private readonly onAirUpClick: () => void;
@@ -247,6 +254,22 @@ export class HudController {
     this.vehTrunkBtnEl = document.getElementById('btn-veh-trunk') as HTMLButtonElement | null;
     this.vehDoorFLBtnEl = document.getElementById('btn-veh-door-fl') as HTMLButtonElement | null;
     this.vehDoorFRBtnEl = document.getElementById('btn-veh-door-fr') as HTMLButtonElement | null;
+    this.dayPhaseEl = document.getElementById('hud-day-phase');
+    this.weatherBadgeEl = document.getElementById('hud-weather-badge');
+    this.sandstormBannerEl = document.getElementById('sandstorm-banner');
+    this.weatherBtns = {
+      auto: document.getElementById('btn-weather-auto') as HTMLButtonElement | null,
+      sun: document.getElementById('btn-weather-sun') as HTMLButtonElement | null,
+      rain: document.getElementById('btn-weather-rain') as HTMLButtonElement | null,
+      night: document.getElementById('btn-weather-night') as HTMLButtonElement | null,
+      sandstorm: document.getElementById('btn-weather-sandstorm') as HTMLButtonElement | null,
+    };
+    (['auto', 'sun', 'rain', 'night', 'sandstorm'] as const).forEach((presetKey) => {
+      this.weatherBtns[presetKey]?.addEventListener('click', () => {
+        actions.onSelectWeather(presetKey);
+        this.weatherBtns[presetKey]?.blur();
+      });
+    });
 
     this.vehDrawerBtnEl?.addEventListener('click', () => {
       this.toggleVehicleDrawer();
@@ -417,6 +440,21 @@ export class HudController {
     this.vehTrunkBtnEl?.classList.toggle('is-active', acc.trunkOpen);
     this.vehDoorFLBtnEl?.classList.toggle('is-active', acc.doorFLOpen);
     this.vehDoorFRBtnEl?.classList.toggle('is-active', acc.doorFROpen);
+  }
+
+  public syncWeather(weather: WeatherSnapshot): void {
+    if (this.dayPhaseEl) {
+      this.dayPhaseEl.textContent = `اليوم ${weather.dayCount} · ${weather.phaseLabelAr}`;
+    }
+    if (this.weatherBadgeEl) {
+      this.weatherBadgeEl.textContent = weather.weatherLabelAr;
+      this.weatherBadgeEl.classList.toggle('is-storm', weather.sandstormIntensity > 0.22);
+      this.weatherBadgeEl.classList.toggle('is-rain', weather.rainIntensity > 0.22);
+    }
+    this.sandstormBannerEl?.classList.toggle('hidden', weather.sandstormIntensity < 0.28);
+    (['auto', 'sun', 'rain', 'night', 'sandstorm'] as const).forEach((presetKey) => {
+      this.weatherBtns[presetKey]?.classList.toggle('is-active', weather.preset === presetKey);
+    });
   }
 
   public update(
