@@ -175,6 +175,72 @@ export function getHarmonizedDustColorHex(): string {
   return `#${c.getHexString()}`;
 }
 
+const TRACK_SAND_RED = new THREE.Color('#b87d57');
+const TRACK_SAND_CLASSIC = new THREE.Color('#d4b98d');
+const TRACK_GRASS_EARTH = new THREE.Color('#77714e');
+
+function terrainHash21(px: number, pz: number): number {
+  let x = px * 123.34;
+  x = x - Math.floor(x);
+  let z = pz * 456.21;
+  z = z - Math.floor(z);
+  const d = x * (x + 45.32) + z * (z + 45.32);
+  x += d;
+  z += d;
+  const prod = x * z;
+  return prod - Math.floor(prod);
+}
+
+function terrainNoise2D(px: number, pz: number): number {
+  const ix = Math.floor(px);
+  const iz = Math.floor(pz);
+  let fx = px - ix;
+  let fz = pz - iz;
+  fx = fx * fx * (3 - 2 * fx);
+  fz = fz * fz * (3 - 2 * fz);
+  const a = terrainHash21(ix, iz);
+  const b = terrainHash21(ix + 1, iz);
+  const c = terrainHash21(ix, iz + 1);
+  const d = terrainHash21(ix + 1, iz + 1);
+  return (a * (1 - fx) + b * fx) * (1 - fz) + (c * (1 - fx) + d * fx) * fz;
+}
+
+/**
+ * Samples the blended local terrain surface tint (matching the terrain shader's sand-to-grass
+ * height, slope, and multi-octave noise blend) so tire ruts match the exact local sand/earth color.
+ */
+export function sampleTerrainSurfaceTint(
+  x: number,
+  z: number,
+  y: number,
+  normalY: number,
+  outColor: THREE.Color,
+): THREE.Color {
+  const theme = getActiveSandTheme();
+  outColor.copy(theme.mode === 'red_sand' ? TRACK_SAND_RED : TRACK_SAND_CLASSIC);
+
+  if (theme.detailTexturePath) {
+    const nMacro = terrainNoise2D(x * 0.022, z * 0.022);
+    const nMid = terrainNoise2D(x * 0.068 + 13.7, z * 0.068 + 9.2);
+    const patchNoise = nMacro * 0.68 + nMid * 0.32;
+
+    const slope = clamp(1 - normalY, 0, 1);
+    const slopeMask =
+      1 - smoothstep01((slope - SAND_TERRAIN_CONFIG.grassSlopeMax * 0.25) / (SAND_TERRAIN_CONFIG.grassSlopeMax * 0.75));
+    const heightBias = (patchNoise - 0.5) * 3.2;
+    const heightMask = 1 - smoothstep01((y + heightBias + 2.4) / 5.8);
+    const patchMask = smoothstep01((patchNoise - 0.32) / 0.42);
+    const grassWeight = clamp(
+      slopeMask * heightMask * patchMask * SAND_TERRAIN_CONFIG.sandGrassBlend,
+      0,
+      0.85,
+    );
+    outColor.lerp(TRACK_GRASS_EARTH, grassWeight);
+  }
+
+  return outColor;
+}
+
 function configureTiledTexture(
   tex: THREE.Texture,
   repeat: number,

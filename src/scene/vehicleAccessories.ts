@@ -266,10 +266,35 @@ export interface VehicleLightsRig {
   dispose(): void;
 }
 
+let cachedLensGlowTex: THREE.CanvasTexture | null = null;
+
+function getSoftLensGlowTexture(): THREE.CanvasTexture {
+  if (cachedLensGlowTex) return cachedLensGlowTex;
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
+    grad.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+    grad.addColorStop(0.38, 'rgba(255, 255, 255, 0.52)');
+    grad.addColorStop(0.74, 'rgba(255, 255, 255, 0.14)');
+    grad.addColorStop(1, 'rgba(255, 255, 255, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  cachedLensGlowTex = tex;
+  return tex;
+}
+
 /**
  * Builds vehicle lighting & blinker/hazard rig (headlights off/low/high with clamped SpotLights,
- * tail/brake lights, white reverse lights, and left/right/hazard amber blinkers with 1.5 Hz cadence)
- * cleanly aligned to the normalized vehicle bounding box.
+ * tail/brake lights, white reverse lights, and left/right/hazard amber blinkers with 1.5 Hz cadence).
+ * Zero floating/protruding bumper bars: drives native GLB light meshes when present and seats
+ * soft radial optical lens glows flush INSIDE the vehicle's `Box3` housing bounds (hidden when off).
  */
 export function buildVehicleLightsRig(
   parent: THREE.Object3D,
@@ -283,85 +308,80 @@ export function buildVehicleLightsRig(
 
   const size = bounds.getSize(new THREE.Vector3());
   const center = bounds.getCenter(new THREE.Vector3());
-  const frontZ = bounds.min.z - 0.015;
-  const rearZ = bounds.max.z + 0.015;
-  const lampX = Math.max(0.55, size.x * 0.35);
-  const blinkX = Math.max(0.68, size.x * 0.43);
-  const frontLampY = bounds.min.y + size.y * 0.46;
+  // Seat optical glow anchors flush INSIDE the vehicle's housing Box3 (never protruding off bumper corners!)
+  const frontZ = bounds.min.z + Math.min(0.08, size.z * 0.018);
+  const rearZ = bounds.max.z - Math.min(0.08, size.z * 0.018);
+  const lampX = Math.max(0.48, size.x * 0.31);
+  const blinkX = Math.max(0.56, size.x * 0.36);
+  const frontLampY = bounds.min.y + size.y * 0.45;
   const rearLampY = bounds.min.y + size.y * 0.48;
 
   const disposables: Array<{ dispose(): void }> = [];
+  const glowTex = getSoftLensGlowTexture();
 
-  const headlightMat = new THREE.MeshStandardMaterial({
-    color: '#e8e4da',
-    emissive: '#fff2d6',
-    emissiveIntensity: 0.06,
-    roughness: 0.2,
-    metalness: 0.1,
-  });
-  const tailMat = new THREE.MeshStandardMaterial({
-    color: '#6b1414',
-    emissive: '#ff1e1e',
-    emissiveIntensity: 0.1,
-    roughness: 0.25,
-    metalness: 0.08,
-  });
-  const reverseMat = new THREE.MeshStandardMaterial({
-    color: '#d8dee6',
-    emissive: '#eef6ff',
-    emissiveIntensity: 0.04,
-    roughness: 0.22,
-    metalness: 0.08,
-  });
-  const leftBlinkMat = new THREE.MeshStandardMaterial({
-    color: '#9e5c10',
-    emissive: '#ff9914',
-    emissiveIntensity: 0.04,
-    roughness: 0.24,
-    metalness: 0.08,
-  });
-  const rightBlinkMat = new THREE.MeshStandardMaterial({
-    color: '#9e5c10',
-    emissive: '#ff9914',
-    emissiveIntensity: 0.04,
-    roughness: 0.24,
-    metalness: 0.08,
-  });
-  disposables.push(headlightMat, tailMat, reverseMat, leftBlinkMat, rightBlinkMat);
+  const makeLensSpriteMat = (hex: string): THREE.SpriteMaterial => {
+    const m = new THREE.SpriteMaterial({
+      map: glowTex,
+      color: hex,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    disposables.push(m);
+    return m;
+  };
 
-  const hlGeo = new THREE.BoxGeometry(0.26, 0.09, 0.04);
-  const tlGeo = new THREE.BoxGeometry(0.28, 0.09, 0.04);
-  const revGeo = new THREE.BoxGeometry(0.14, 0.065, 0.04);
-  const blkGeo = new THREE.BoxGeometry(0.13, 0.075, 0.045);
-  disposables.push(hlGeo, tlGeo, revGeo, blkGeo);
+  const headGlowMat = makeLensSpriteMat('#ffefd0');
+  const tailGlowMat = makeLensSpriteMat('#ff2424');
+  const revGlowMat = makeLensSpriteMat('#edf5ff');
+  const leftBlinkGlowMat = makeLensSpriteMat('#ff9814');
+  const rightBlinkGlowMat = makeLensSpriteMat('#ff9814');
 
-  // Subtle front headlight glow lenses + rear tail/brake/reverse + 4 corner amber blinkers
+  const headGlows: THREE.Sprite[] = [];
+  const tailGlows: THREE.Sprite[] = [];
+  const revGlows: THREE.Sprite[] = [];
+  const leftBlinkGlows: THREE.Sprite[] = [];
+  const rightBlinkGlows: THREE.Sprite[] = [];
+
   for (const side of [-1, 1]) {
-    const hl = new THREE.Mesh(hlGeo, headlightMat);
+    const hl = new THREE.Sprite(headGlowMat);
     hl.position.set(center.x + side * lampX, frontLampY, frontZ);
-    hl.userData.isCabinDetail = true;
+    hl.scale.set(0.36, 0.22, 1);
+    hl.visible = false;
     group.add(hl);
+    headGlows.push(hl);
 
-    const tl = new THREE.Mesh(tlGeo, tailMat);
+    const tl = new THREE.Sprite(tailGlowMat);
     tl.position.set(center.x + side * lampX, rearLampY, rearZ);
-    tl.userData.isCabinDetail = true;
+    tl.scale.set(0.34, 0.2, 1);
+    tl.visible = false;
     group.add(tl);
+    tailGlows.push(tl);
 
-    const rev = new THREE.Mesh(revGeo, reverseMat);
-    rev.position.set(center.x + side * (lampX - 0.16), rearLampY - 0.075, rearZ);
-    rev.userData.isCabinDetail = true;
+    const rev = new THREE.Sprite(revGlowMat);
+    rev.position.set(center.x + side * (lampX - 0.12), rearLampY - 0.05, rearZ);
+    rev.scale.set(0.22, 0.16, 1);
+    rev.visible = false;
     group.add(rev);
+    revGlows.push(rev);
 
-    const bMat = side < 0 ? leftBlinkMat : rightBlinkMat;
-    const fBlk = new THREE.Mesh(blkGeo, bMat);
-    fBlk.position.set(center.x + side * blinkX, frontLampY - 0.02, frontZ + 0.04);
-    fBlk.userData.isCabinDetail = true;
+    const bMat = side < 0 ? leftBlinkGlowMat : rightBlinkGlowMat;
+    const bList = side < 0 ? leftBlinkGlows : rightBlinkGlows;
+
+    const fBlk = new THREE.Sprite(bMat);
+    fBlk.position.set(center.x + side * blinkX, frontLampY - 0.02, frontZ + 0.03);
+    fBlk.scale.set(0.26, 0.2, 1);
+    fBlk.visible = false;
     group.add(fBlk);
+    bList.push(fBlk);
 
-    const rBlk = new THREE.Mesh(blkGeo, bMat);
-    rBlk.position.set(center.x + side * blinkX, rearLampY + 0.02, rearZ - 0.02);
-    rBlk.userData.isCabinDetail = true;
+    const rBlk = new THREE.Sprite(bMat);
+    rBlk.position.set(center.x + side * blinkX, rearLampY + 0.01, rearZ - 0.03);
+    rBlk.scale.set(0.26, 0.2, 1);
+    rBlk.visible = false;
     group.add(rBlk);
+    bList.push(rBlk);
   }
 
   // Clamped real spotlights for low/high beam headlights (only on active local vehicle to protect GPU budget)
@@ -376,54 +396,70 @@ export function buildVehicleLightsRig(
     for (const side of [-1, 1]) {
       const spot = new THREE.SpotLight('#fff1d6', 0, 42, 0.58, 0.65, 1.5);
       spot.castShadow = false;
-      spot.position.set(center.x + side * lampX, frontLampY + 0.04, frontZ - 0.08);
+      spot.position.set(center.x + side * lampX, frontLampY + 0.03, bounds.min.z + 0.02);
       const target = new THREE.Object3D();
-      target.position.set(center.x + side * (lampX * 0.7), frontLampY - 1.35, frontZ - 18);
+      target.position.set(center.x + side * (lampX * 0.7), frontLampY - 1.35, bounds.min.z - 18);
       group.add(spot, target);
       spot.target = target;
       spots.push(spot);
       spotTargets.push(target);
     }
 
-    brakePoint = new THREE.PointLight('#ff2020', 0, 5.5, 1.8);
-    brakePoint.position.set(center.x, rearLampY, rearZ + 0.25);
+    brakePoint = new THREE.PointLight('#ff2020', 0, 5.2, 1.8);
+    brakePoint.position.set(center.x, rearLampY, bounds.max.z + 0.14);
     group.add(brakePoint);
 
-    reversePoint = new THREE.PointLight('#edf4ff', 0, 7.5, 1.7);
-    reversePoint.position.set(center.x, rearLampY - 0.08, rearZ + 0.3);
+    reversePoint = new THREE.PointLight('#edf4ff', 0, 7.2, 1.7);
+    reversePoint.position.set(center.x, rearLampY - 0.06, bounds.max.z + 0.18);
     group.add(reversePoint);
 
-    leftBlinkPoint = new THREE.PointLight('#ff9a18', 0, 5.2, 1.8);
-    leftBlinkPoint.position.set(center.x - blinkX - 0.15, frontLampY, center.z);
-    rightBlinkPoint = new THREE.PointLight('#ff9a18', 0, 5.2, 1.8);
-    rightBlinkPoint.position.set(center.x + blinkX + 0.15, frontLampY, center.z);
+    leftBlinkPoint = new THREE.PointLight('#ff9a18', 0, 4.8, 1.8);
+    leftBlinkPoint.position.set(center.x - blinkX - 0.05, frontLampY, center.z);
+    rightBlinkPoint = new THREE.PointLight('#ff9a18', 0, 4.8, 1.8);
+    rightBlinkPoint.position.set(center.x + blinkX + 0.05, frontLampY, center.z);
     group.add(leftBlinkPoint, rightBlinkPoint);
   }
 
-  // Optionally boost native GLB emissive light meshes when present
+  // Clone & bind native GLB emissive light meshes when present (never mutating shared cached GLB materials)
   const nativeHeadMats: THREE.MeshStandardMaterial[] = [];
   const nativeBrakeMats: THREE.MeshStandardMaterial[] = [];
   const nativeRevMats: THREE.MeshStandardMaterial[] = [];
+  const nativeBlinkMats: THREE.MeshStandardMaterial[] = [];
 
   if (nativeModel) {
-    const seen = new Set<THREE.Material>();
+    const clonedByUuid = new Map<string, THREE.MeshStandardMaterial>();
     nativeModel.traverse((n) => {
       if (!(n instanceof THREE.Mesh)) return;
       const nn = n.name.toLowerCase();
-      const mats = Array.isArray(n.material) ? n.material : [n.material];
-      for (const m of mats) {
-        if (!(m instanceof THREE.MeshStandardMaterial) || seen.has(m)) continue;
+      const srcMats = Array.isArray(n.material) ? n.material : [n.material];
+      let replaced = false;
+      const nextMats = srcMats.map((m) => {
+        if (!(m instanceof THREE.MeshStandardMaterial)) return m;
         const mn = m.name.toLowerCase();
+        let targetList: THREE.MeshStandardMaterial[] | null = null;
         if (/headlight|front_light/i.test(nn) || /headlight/i.test(mn)) {
-          seen.add(m);
-          nativeHeadMats.push(m);
+          targetList = nativeHeadMats;
         } else if (/brakelight|break_light|taillight/i.test(nn) || /brakelight|taillight/i.test(mn)) {
-          seen.add(m);
-          nativeBrakeMats.push(m);
+          targetList = nativeBrakeMats;
         } else if (/reversinglight|reverse_light/i.test(nn)) {
-          seen.add(m);
-          nativeRevMats.push(m);
+          targetList = nativeRevMats;
+        } else if (/indicator|blinker|turn_signal/i.test(nn) || /indicator/i.test(mn)) {
+          targetList = nativeBlinkMats;
         }
+        if (!targetList) return m;
+
+        let copy = clonedByUuid.get(m.uuid);
+        if (!copy) {
+          copy = m.clone();
+          clonedByUuid.set(m.uuid, copy);
+          targetList.push(copy);
+          disposables.push(copy);
+        }
+        replaced = true;
+        return copy;
+      });
+      if (replaced) {
+        n.material = Array.isArray(n.material) ? nextMats : nextMats[0];
       }
     });
   }
@@ -432,15 +468,17 @@ export function buildVehicleLightsRig(
     group,
     update(acc, braking, reversing, elapsedSeconds) {
       // 1. Headlights (Off / Low / High) — clamped cleanly for ACESFilmicToneMapping
-      const hlIntensity = acc.headlights === 'high' ? 2.6 : acc.headlights === 'low' ? 1.65 : 0.06;
-      headlightMat.emissiveIntensity = hlIntensity;
-      headlightMat.emissive.set(acc.headlights === 'high' ? '#ffffff' : '#ffefd0');
+      const hlOn = acc.headlights !== 'off';
+      const hlOpacity = acc.headlights === 'high' ? 0.72 : acc.headlights === 'low' ? 0.46 : 0;
+      headGlowMat.opacity = hlOpacity;
+      headGlowMat.color.set(acc.headlights === 'high' ? '#ffffff' : '#ffefd0');
+      for (const s of headGlows) s.visible = hlOn;
 
       const spotPower = acc.headlights === 'high' ? 10.5 : acc.headlights === 'low' ? 5.2 : 0;
       const spotDist = acc.headlights === 'high' ? 62 : 36;
       const spotAngle = acc.headlights === 'high' ? 0.68 : 0.56;
       const aimY = acc.headlights === 'high' ? frontLampY - 0.35 : frontLampY - 1.55;
-      const aimZ = acc.headlights === 'high' ? frontZ - 26 : frontZ - 16;
+      const aimZ = acc.headlights === 'high' ? bounds.min.z - 26 : bounds.min.z - 16;
 
       for (let i = 0; i < spots.length; i++) {
         spots[i].intensity = spotPower;
@@ -451,41 +489,54 @@ export function buildVehicleLightsRig(
         spotTargets[i].position.z = aimZ;
       }
 
+      const nativeHlEmit = acc.headlights === 'high' ? 1.85 : acc.headlights === 'low' ? 1.15 : 0.04;
       for (const m of nativeHeadMats) {
         m.emissive.set(acc.headlights === 'high' ? '#ffffff' : '#ffefd0');
-        m.emissiveIntensity = acc.headlights === 'off' ? 0.05 : hlIntensity * 0.75;
+        m.emissiveIntensity = nativeHlEmit;
       }
 
       // 2. Tail & Brake lights
-      const tailEmissive = braking ? 2.6 : acc.headlights !== 'off' ? 0.8 : 0.1;
-      tailMat.emissiveIntensity = tailEmissive;
+      const tailActive = braking || hlOn;
+      tailGlowMat.opacity = braking ? 0.74 : hlOn ? 0.34 : 0;
+      for (const s of tailGlows) s.visible = tailActive;
       if (brakePoint) {
-        brakePoint.intensity = braking ? 1.8 : acc.headlights !== 'off' ? 0.35 : 0;
+        brakePoint.intensity = braking ? 1.75 : hlOn ? 0.32 : 0;
       }
+      const nativeTailEmit = braking ? 1.9 : hlOn ? 0.65 : 0.05;
       for (const m of nativeBrakeMats) {
         m.emissive.set('#ff1e1e');
-        m.emissiveIntensity = tailEmissive * 0.75;
+        m.emissiveIntensity = nativeTailEmit;
       }
 
       // 3. Reverse lights
-      reverseMat.emissiveIntensity = reversing ? 2.4 : 0.04;
+      revGlowMat.opacity = reversing ? 0.68 : 0;
+      for (const s of revGlows) s.visible = reversing;
       if (reversePoint) {
-        reversePoint.intensity = reversing ? 1.9 : 0;
+        reversePoint.intensity = reversing ? 1.85 : 0;
       }
       for (const m of nativeRevMats) {
         m.emissive.set('#eef6ff');
-        m.emissiveIntensity = reversing ? 2.0 : 0.04;
+        m.emissiveIntensity = reversing ? 1.75 : 0.04;
       }
 
-      // 4. Blinkers & Hazards (crisp 1.5 Hz automotive flasher cadence)
+      // 4. Blinkers & Hazards (crisp 1.5 Hz automotive flasher cadence, hidden cleanly when off)
       const blinkOn = Math.floor(elapsedSeconds * 3.0) % 2 === 0;
       const leftActive = (acc.blinker === 'left' || acc.blinker === 'hazard') && blinkOn;
       const rightActive = (acc.blinker === 'right' || acc.blinker === 'hazard') && blinkOn;
 
-      leftBlinkMat.emissiveIntensity = leftActive ? 2.65 : 0.04;
-      rightBlinkMat.emissiveIntensity = rightActive ? 2.65 : 0.04;
-      if (leftBlinkPoint) leftBlinkPoint.intensity = leftActive ? 1.65 : 0;
-      if (rightBlinkPoint) rightBlinkPoint.intensity = rightActive ? 1.65 : 0;
+      leftBlinkGlowMat.opacity = leftActive ? 0.78 : 0;
+      rightBlinkGlowMat.opacity = rightActive ? 0.78 : 0;
+      for (const s of leftBlinkGlows) s.visible = leftActive;
+      for (const s of rightBlinkGlows) s.visible = rightActive;
+
+      if (leftBlinkPoint) leftBlinkPoint.intensity = leftActive ? 1.55 : 0;
+      if (rightBlinkPoint) rightBlinkPoint.intensity = rightActive ? 1.55 : 0;
+
+      const anyBlinkActive = leftActive || rightActive;
+      for (const m of nativeBlinkMats) {
+        m.emissive.set('#ff9814');
+        m.emissiveIntensity = anyBlinkActive ? 1.85 : 0.04;
+      }
     },
     dispose() {
       parent.remove(group);
@@ -495,11 +546,11 @@ export function buildVehicleLightsRig(
 }
 
 interface HingedPanelSlot {
-  pivot: THREE.Group;
+  /** Native GLB hinge pivot if real sub-meshes exist; null on merged-shell GLBs (no flat slab fallbacks!) */
+  pivot: THREE.Group | null;
   axis: 'x' | 'y';
   openAngleRad: number;
   currentProgress: number;
-  isProceduralFallback: boolean;
 }
 
 export interface VehiclePanelsRig {
@@ -513,38 +564,19 @@ export interface VehiclePanelsRig {
 
 /**
  * Wires openable Hood (الكبوت), Trunk/Tailgate (الشنطة), and Front Doors (الأبواب) with smooth
- * damped hinge pivots: binds real GLB sub-meshes when present (e.g. Land Cruiser 300, F-150 Raptor)
- * and provides clean body-colored procedural hinge fallbacks for merged-shell GLBs so every car works.
+ * damped hinge pivots ONLY for real matched GLB sub-meshes (e.g. Land Cruiser 300, F-150 Raptor).
+ * Never spawns flat procedural Box/Plane slabs on merged-shell GLBs while keeping door-ajar HUD
+ * state, Firestore sync, and smooth enter/exit transitions working cleanly across every vehicle.
  */
 export function buildVehiclePanelsRig(
   stagedGroup: THREE.Group,
   alignGroup: THREE.Group | null,
   bounds: THREE.Box3,
-  initialPaintHex: string,
+  _initialPaintHex: string,
   isPickup: boolean,
 ): VehiclePanelsRig {
   const size = bounds.getSize(new THREE.Vector3());
   const center = bounds.getCenter(new THREE.Vector3());
-  const disposables: Array<{ dispose(): void }> = [];
-  const fallbackGroups: THREE.Group[] = [];
-
-  const fallbackBodyMat = new THREE.MeshStandardMaterial({
-    color: initialPaintHex,
-    roughness: initialPaintHex === '#1a1a1a' ? 0.44 : 0.34,
-    metalness: 0.24,
-    envMapIntensity: 1.15,
-  });
-  const innerTrimMat = new THREE.MeshStandardMaterial({
-    color: '#1b1d21',
-    roughness: 0.78,
-    metalness: 0.1,
-  });
-  const engineBlockMat = new THREE.MeshStandardMaterial({
-    color: '#2a2d32',
-    roughness: 0.62,
-    metalness: 0.48,
-  });
-  disposables.push(fallbackBodyMat, innerTrimMat, engineBlockMat);
 
   const attachNativePanel = (
     nodes: THREE.Object3D[],
@@ -571,30 +603,25 @@ export function buildVehiclePanelsRig(
     let openAngleRad = 0;
 
     if (hingeMode === 'hood') {
-      // Hinge at rear edge of hood near windshield (max.z, max.y); lift front (-Z) up -> +X rotation!
       pivot.position.set((box.min.x + box.max.x) * 0.5, box.max.y, box.max.z);
       axis = 'x';
-      openAngleRad = 0.66;
+      openAngleRad = 0.62;
     } else if (hingeMode === 'trunk_suv') {
-      // Hinge at upper roof edge of rear hatch (min.z/max.y); lift lower rear (+Z) up -> -X rotation!
       pivot.position.set((box.min.x + box.max.x) * 0.5, box.max.y, box.min.z + bSize.z * 0.2);
       axis = 'x';
-      openAngleRad = -0.82;
+      openAngleRad = -0.78;
     } else if (hingeMode === 'trunk_pickup') {
-      // Hinge at bottom bed edge; fold rear (+Z) down -> +X rotation!
       pivot.position.set((box.min.x + box.max.x) * 0.5, box.min.y, box.max.z);
       axis = 'x';
-      openAngleRad = 1.25;
+      openAngleRad = 1.18;
     } else if (hingeMode === 'door_fl') {
-      // Front-left (-X) door hinged at front A-pillar (min.z, min.x); swing rear (+Z) outward (-X) -> -Y rotation!
       pivot.position.set(box.min.x + 0.03, (box.min.y + box.max.y) * 0.5, box.min.z + 0.03);
       axis = 'y';
-      openAngleRad = -1.06;
+      openAngleRad = -0.98;
     } else {
-      // Front-right (+X) door hinged at front A-pillar (min.z, max.x); swing rear (+Z) outward (+X) -> +Y rotation!
       pivot.position.set(box.max.x - 0.03, (box.min.y + box.max.y) * 0.5, box.min.z + 0.03);
       axis = 'y';
-      openAngleRad = 1.06;
+      openAngleRad = 0.98;
     }
 
     stagedGroup.add(pivot);
@@ -608,11 +635,17 @@ export function buildVehiclePanelsRig(
       axis,
       openAngleRad,
       currentProgress: 0,
-      isProceduralFallback: false,
     };
   };
 
-  // Discover native GLB panel groups (e.g. Land Cruiser 300 SK_Door_FL/FR/SK_Hood/SK_Trunk, Raptor doors)
+  const makeVirtualSlot = (): HingedPanelSlot => ({
+    pivot: null,
+    axis: 'y',
+    openAngleRad: 0,
+    currentProgress: 0,
+  });
+
+  // Discover real native GLB panel sub-meshes (e.g. Land Cruiser 300 SK_Door_FL/FR/SK_Hood/SK_Trunk, Raptor doors)
   const nativeHood: THREE.Object3D[] = [];
   const nativeTrunk: THREE.Object3D[] = [];
   const nativeDoorFL: THREE.Object3D[] = [];
@@ -654,119 +687,16 @@ export function buildVehiclePanelsRig(
     });
   }
 
-  const buildFallbackPanel = (
-    hingeMode: 'hood' | 'trunk_suv' | 'trunk_pickup' | 'door_fl' | 'door_fr',
-  ): HingedPanelSlot => {
-    const pivot = new THREE.Group();
-    pivot.name = `__panel_fallback_${hingeMode}__`;
-    pivot.visible = false; // Hidden while closed so closed GLB silhouette stays 100% pristine!
-
-    let axis: 'x' | 'y' = 'x';
-    let openAngleRad = 0;
-
-    if (hingeMode === 'hood') {
-      const w = size.x * 0.72;
-      const len = size.z * 0.28;
-      const hingeZ = bounds.min.z + size.z * 0.32;
-      const hingeY = bounds.min.y + size.y * 0.62;
-      pivot.position.set(center.x, hingeY, hingeZ);
-      axis = 'x';
-      openAngleRad = 0.66;
-
-      const panelGeo = new THREE.BoxGeometry(w, 0.045, len);
-      const linerGeo = new THREE.BoxGeometry(w * 0.9, 0.02, len * 0.88);
-      disposables.push(panelGeo, linerGeo);
-
-      const panel = new THREE.Mesh(panelGeo, fallbackBodyMat);
-      panel.position.set(0, 0.015, -len * 0.5);
-      panel.castShadow = true;
-      panel.userData.isCabinDetail = true;
-      const liner = new THREE.Mesh(linerGeo, innerTrimMat);
-      liner.position.set(0, -0.012, -len * 0.5);
-      liner.userData.isCabinDetail = true;
-      pivot.add(panel, liner);
-    } else if (hingeMode === 'trunk_pickup') {
-      const w = size.x * 0.84;
-      const h = size.y * 0.28;
-      pivot.position.set(center.x, bounds.min.y + size.y * 0.34, bounds.max.z - 0.02);
-      axis = 'x';
-      openAngleRad = 1.32;
-
-      const gateGeo = new THREE.BoxGeometry(w, h, 0.06);
-      const linerGeo = new THREE.BoxGeometry(w * 0.92, h * 0.88, 0.025);
-      disposables.push(gateGeo, linerGeo);
-      const gate = new THREE.Mesh(gateGeo, fallbackBodyMat);
-      gate.position.set(0, h * 0.5, 0);
-      gate.castShadow = true;
-      gate.userData.isCabinDetail = true;
-      const liner = new THREE.Mesh(linerGeo, innerTrimMat);
-      liner.position.set(0, h * 0.5, -0.032);
-      liner.userData.isCabinDetail = true;
-      pivot.add(gate, liner);
-    } else if (hingeMode === 'trunk_suv') {
-      const w = size.x * 0.78;
-      const h = size.y * 0.44;
-      pivot.position.set(center.x, bounds.min.y + size.y * 0.88, bounds.max.z - 0.06);
-      axis = 'x';
-      openAngleRad = -0.86;
-
-      const hatchGeo = new THREE.BoxGeometry(w, h, 0.055);
-      const linerGeo = new THREE.BoxGeometry(w * 0.9, h * 0.86, 0.025);
-      disposables.push(hatchGeo, linerGeo);
-      const hatch = new THREE.Mesh(hatchGeo, fallbackBodyMat);
-      hatch.position.set(0, -h * 0.5, 0.02);
-      hatch.castShadow = true;
-      hatch.userData.isCabinDetail = true;
-      const liner = new THREE.Mesh(linerGeo, innerTrimMat);
-      liner.position.set(0, -h * 0.5, -0.012);
-      liner.userData.isCabinDetail = true;
-      pivot.add(hatch, liner);
-    } else {
-      const isLeft = hingeMode === 'door_fl';
-      const side = isLeft ? -1 : 1;
-      const doorLen = size.z * 0.24;
-      const doorH = size.y * 0.42;
-      const hingeX = center.x + side * (size.x * 0.47);
-      const hingeY = bounds.min.y + size.y * 0.48;
-      const hingeZ = center.z - size.z * 0.16;
-
-      pivot.position.set(hingeX, hingeY, hingeZ);
-      axis = 'y';
-      openAngleRad = isLeft ? -1.05 : 1.05;
-
-      const doorGeo = new THREE.BoxGeometry(0.055, doorH, doorLen);
-      const trimGeo = new THREE.BoxGeometry(0.025, doorH * 0.86, doorLen * 0.88);
-      disposables.push(doorGeo, trimGeo);
-
-      const doorMesh = new THREE.Mesh(doorGeo, fallbackBodyMat);
-      doorMesh.position.set(0, 0, doorLen * 0.5);
-      doorMesh.castShadow = true;
-      doorMesh.userData.isCabinDetail = true;
-      const trimMesh = new THREE.Mesh(trimGeo, innerTrimMat);
-      trimMesh.position.set(-side * 0.032, 0, doorLen * 0.5);
-      trimMesh.userData.isCabinDetail = true;
-      pivot.add(doorMesh, trimMesh);
-    }
-
-    stagedGroup.add(pivot);
-    fallbackGroups.push(pivot);
-    return {
-      pivot,
-      axis,
-      openAngleRad,
-      currentProgress: 0,
-      isProceduralFallback: true,
-    };
-  };
-
-  const hoodSlot = attachNativePanel(nativeHood, 'hood') ?? buildFallbackPanel('hood');
+  const hoodSlot = attachNativePanel(nativeHood, 'hood') ?? makeVirtualSlot();
   const trunkSlot =
-    attachNativePanel(nativeTrunk, isPickup ? 'trunk_pickup' : 'trunk_suv') ??
-    buildFallbackPanel(isPickup ? 'trunk_pickup' : 'trunk_suv');
-  const doorFLSlot = attachNativePanel(nativeDoorFL, 'door_fl') ?? buildFallbackPanel('door_fl');
-  const doorFRSlot = attachNativePanel(nativeDoorFR, 'door_fr') ?? buildFallbackPanel('door_fr');
+    attachNativePanel(nativeTrunk, isPickup ? 'trunk_pickup' : 'trunk_suv') ?? makeVirtualSlot();
+  const doorFLSlot = attachNativePanel(nativeDoorFL, 'door_fl') ?? makeVirtualSlot();
+  const doorFRSlot = attachNativePanel(nativeDoorFR, 'door_fr') ?? makeVirtualSlot();
 
-  const slots: Array<{ key: keyof Pick<VehicleAccessoryState, 'hoodOpen' | 'trunkOpen' | 'doorFLOpen' | 'doorFROpen'>; slot: HingedPanelSlot }> = [
+  const slots: Array<{
+    key: keyof Pick<VehicleAccessoryState, 'hoodOpen' | 'trunkOpen' | 'doorFLOpen' | 'doorFROpen'>;
+    slot: HingedPanelSlot;
+  }> = [
     { key: 'hoodOpen', slot: hoodSlot },
     { key: 'trunkOpen', slot: trunkSlot },
     { key: 'doorFLOpen', slot: doorFLSlot },
@@ -790,21 +720,18 @@ export function buildVehiclePanelsRig(
         if (Math.abs(target - s.currentProgress) < 0.004) {
           s.currentProgress = target;
         }
-        const angle = s.currentProgress * s.openAngleRad;
-        if (s.axis === 'x') {
-          s.pivot.rotation.x = angle;
-        } else {
-          s.pivot.rotation.y = angle;
-        }
-        if (s.isProceduralFallback) {
-          s.pivot.visible = s.currentProgress > 0.015;
+        if (s.pivot) {
+          const angle = s.currentProgress * s.openAngleRad;
+          if (s.axis === 'x') {
+            s.pivot.rotation.x = angle;
+          } else {
+            s.pivot.rotation.y = angle;
+          }
         }
       }
     },
-    setPaintColor(hex: string) {
-      fallbackBodyMat.color.set(hex);
-      fallbackBodyMat.roughness = hex.toLowerCase() === '#1a1a1a' ? 0.44 : 0.34;
-      fallbackBodyMat.needsUpdate = true;
+    setPaintColor(_hex: string) {
+      // No procedural slab panels exist; native GLB panels already inherit vehicle paint customization
     },
     getDriverDoorStandLocalPos(out: THREE.Vector3) {
       return out.copy(driverStandLocal);
@@ -813,10 +740,7 @@ export function buildVehiclePanelsRig(
       return doorFLSlot.currentProgress;
     },
     dispose() {
-      for (const fg of fallbackGroups) {
-        stagedGroup.remove(fg);
-      }
-      for (const d of disposables) d.dispose();
+      // Native panel meshes stay owned by stagedGroup
     },
   };
 }

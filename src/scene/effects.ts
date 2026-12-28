@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { clamp, sampleDuneHeight, sampleDuneNormal } from '../lib/terrain.ts';
 import type { VehicleState } from '../lib/vehiclePhysics.ts';
-import { getActiveSandTheme, getHarmonizedDustColorHex } from './desertEnvironment.ts';
+import {
+  getActiveSandTheme,
+  getHarmonizedDustColorHex,
+  sampleTerrainSurfaceTint,
+} from './desertEnvironment.ts';
 
 interface TrackSample {
   left: THREE.Vector3;
@@ -71,9 +75,9 @@ function createTireTrackAlphaMap(): THREE.CanvasTexture {
 }
 
 /**
- * Renders 4 persistent ground-hugging sand tire track decals behind all 4 wheels.
- * Uses polygonOffset, depthWrite: false, warm dark sand color (#5a4632), soft alpha fade,
- * 3-vertex cross-sections conforming closely to dune curvature, and width tied to tirePressure & bogging.
+ * Renders 4 persistent ground-hugging terrain-matched sand/earth tire rut decals behind all 4 wheels.
+ * Samples the exact local sand/grass surface tint and matte roughness, darkening only subtly for
+ * natural rut depth and deepening mildly during تنسيم (air-down), bogging, or قفل الدفرنس.
  */
 export class TireTrackSystem {
   private readonly maxPoints = 240;
@@ -82,20 +86,21 @@ export class TireTrackSystem {
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly lastPos: (THREE.Vector3 | null)[] = [null, null, null, null];
   private readonly distanceAccum: number[] = [0, 0, 0, 0];
-  private readonly material: THREE.MeshLambertMaterial;
+  private readonly material: THREE.MeshStandardMaterial;
   private readonly alphaMap: THREE.CanvasTexture;
-  private readonly baseColor = new THREE.Color('#5a4632');
-  private readonly deepColor = new THREE.Color('#3f3021');
   private readonly tmpColor = new THREE.Color();
 
   constructor(scene: THREE.Scene) {
     this.alphaMap = createTireTrackAlphaMap();
 
-    // Lit lambert decal material so tracks shade naturally with sun/shadows (no glowing/white artifact)
-    this.material = new THREE.MeshLambertMaterial({
+    // Matte PBR sand/earth rut material matching terrain roughness (zero dark asphalt/tar look)
+    this.material = new THREE.MeshStandardMaterial({
       color: '#ffffff',
       alphaMap: this.alphaMap,
       vertexColors: true,
+      roughness: 0.94,
+      metalness: 0.0,
+      envMapIntensity: 0.32,
       transparent: true,
       depthWrite: false,
       polygonOffset: true,
@@ -250,9 +255,16 @@ export class TireTrackSystem {
       const center = new THREE.Vector3(cur.x, groundY + lift, cur.z);
       const right = new THREE.Vector3(rx, sampleDuneHeight(rx, rz) + lift, rz);
 
+      const airDownDepth = (1 - psiNorm) * 0.22;
+      const diffLockDepth = state.diffLock ? 0.14 : 0;
       const intensity = clamp(
-        0.52 + state.wheelSinks[w] * 1.45 + state.bogging * 0.35 + state.wheelSlip[w] * 0.18,
-        0.42,
+        0.24 +
+          airDownDepth +
+          diffLockDepth +
+          state.wheelSinks[w] * 1.15 +
+          state.bogging * 0.36 +
+          state.wheelSlip[w] * 0.14,
+        0.22,
         1.0,
       );
 
@@ -307,11 +319,13 @@ export class TireTrackSystem {
       const isSegEnd = i === lastIdx || list[i + 1].breakHere;
       const endFade = isSegStart || isSegEnd ? 0.12 : 1.0;
 
-      // Soft warm dark sand imprint alpha (0..0.78 max)
-      const alpha = clamp(tailFade * endFade * (0.42 + 0.36 * smp.intensity), 0, 0.78);
+      // Subtle natural sand/earth rut alpha (soft on firm sand, mildly deeper when aired down / bogged / diff-locked)
+      const alpha = clamp(tailFade * endFade * (0.24 + 0.32 * smp.intensity), 0, 0.56);
 
-      // Warm dark sand (#5a4632) deepening slightly in bogged/deep ruts
-      this.tmpColor.copy(this.baseColor).lerp(this.deepColor, clamp((smp.intensity - 0.5) * 1.4, 0, 0.75));
+      // Sample exact local terrain sand/grass tint & darken only mildly for compressed rut depth (never black asphalt!)
+      sampleTerrainSurfaceTint(smp.center.x, smp.center.z, smp.center.y, n.y, this.tmpColor);
+      const rutShade = clamp(0.86 - smp.intensity * 0.18, 0.66, 0.86);
+      this.tmpColor.multiplyScalar(rutShade);
 
       const baseV = i * 3;
       const pts = [smp.left, smp.center, smp.right];
