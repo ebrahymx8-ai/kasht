@@ -7,6 +7,7 @@ import {
   sampleDuneHeight,
   sampleDuneNormal,
   sampleSandSoftness,
+  sampleTerrain,
   STABLE_ZONE,
   WORKSHOP_RAMP_HALF_W,
   WORKSHOP_RAMP_LENGTH,
@@ -16,11 +17,17 @@ import {
   WORKSHOP_ZONE,
   WORLD_RADIUS,
 } from '../lib/terrain.ts';
+import type { VehicleState } from '../lib/vehiclePhysics.ts';
 
 export interface DesertEnvironment {
   sunLight: THREE.DirectionalLight;
   sunDirection: THREE.Vector3;
   setScopedMode(isScoped: boolean): void;
+  /** Updates live GPU/CPU sand heightfield deformation under the 4 wheels & resets cleanly on demand */
+  stepSandSimulation(dt: number, vehicleState: VehicleState): void;
+  /** Stamps a single sand impression (e.g. galloping horse hooves) into the live sand heightfield */
+  stampSandPoint(worldX: number, worldZ: number, radiusM: number, depthStrength: number): void;
+  clearSandSimulation(): void;
   update(time: number, focusX: number, focusZ: number): void;
   dispose(): void;
 }
@@ -1797,12 +1804,152 @@ export function createDesertEnvironment(
   neutralNormalTex.needsUpdate = true;
   disposables.push(neutralDetailTex, neutralNormalTex);
 
+  // Live Real-Time Sand Simulation Heightfield (256x256 toroidal world-wrapped RGBA DataTexture, 90m window)
+  // R = tire rut depression depth, G = pushed-aside raised sand berm, B = churned loose sand factor
+  const SAND_SIM_RES = 256;
+  const SAND_SIM_WORLD_SIZE = 90.0;
+  const SAND_SIM_TEXEL_M = SAND_SIM_WORLD_SIZE / SAND_SIM_RES;
+  const sandSimData = new Uint8Array(SAND_SIM_RES * SAND_SIM_RES * 4);
+  const sandSimTex = new THREE.DataTexture(sandSimData, SAND_SIM_RES, SAND_SIM_RES, THREE.RGBAFormat);
+  sandSimTex.wrapS = THREE.RepeatWrapping;
+  sandSimTex.wrapT = THREE.RepeatWrapping;
+  sandSimTex.minFilter = THREE.LinearFilter;
+  sandSimTex.magFilter = THREE.LinearFilter;
+  sandSimTex.generateMipmaps = false;
+  sandSimTex.colorSpace = THREE.NoColorSpace;
+  sandSimTex.needsUpdate = true;
+  disposables.push(sandSimTex);
+
+  let sandSimCenterCellX = 0;
+  let sandSimCenterCellZ = 0;
+  let sandSimDirty = false;
+  let sandErosionRow = 0;
+
+  const clearSandCell = (cx: number, cz: number): void => {
+    const tx = ((cx % SAND_SIM_RES) + SAND_SIM_RES) % SAND_SIM_RES;
+    const tz = ((cz % SAND_SIM_RES) + SAND_SIM_RES) % SAND_SIM_RES;
+    const idx = (tz * SAND_SIM_RES + tx) * 4;
+    sandSimData[idx] = 0;
+    sandSimData[idx + 1] = 0;
+    sandSimData[idx + 2] = 0;
+    sandSimData[idx + 3] = 255;
+  };
+
+  const scrollSandWindowTo = (focusX: number, focusZ: number): void => {
+    const nextCellX = Math.floor(focusX / SAND_SIM_TEXEL_M);
+    const nextCellZ = Math.floor(focusZ / SAND_SIM_TEXEL_M);
+    const dx = nextCellX - sandSimCenterCellX;
+    const dz = nextCellZ - sandSimCenterCellZ;
+    if (dx === 0 && dz === 0) return;
+
+    const half = SAND_SIM_RES >> 1;
+    if (Math.abs(dx) >= half || Math.abs(dz) >= half) {
+      sandSimData.fill(0);
+      sandSimCenterCellX = nextCellX;
+      sandSimCenterCellZ = nextCellZ;
+      sandSimDirty = true;
+      return;
+    }
+
+    // Clear only newly entered leading strips so tracks never wrap/ghost 90m ahead
+    if (dx !== 0) {
+      const step = Math.sign(dx);
+      for (let s = 1; s <= Math.abs(dx); s++) {
+        const edgeX = sandSimCenterCellX + step * (half - 1 + s);
+        for (let z = sandSimCenterCellZ - half; z < sandSimCenterCellZ + half; z++) {
+          clearSandCell(edgeX, z);
+        }
+      }
+    }
+    if (dz !== 0) {
+      const step = Math.sign(dz);
+      for (let s = 1; s <= Math.abs(dz); s++) {
+        const edgeZ = sandSimCenterCellZ + step * (half - 1 + s);
+        for (let x = nextCellX - half; x < nextCellX + half; x++) {
+          clearSandCell(x, edgeZ);
+        }
+      }
+    }
+    sandSimCenterCellX = nextCellX;
+    sandSimCenterCellZ = nextCellZ;
+    sandSimDirty = true;
+  };
+
+  const stampSandImprint = (
+    worldX: number,
+    worldZ: number,
+    radiusM: number,
+    depthStrength: number,
+    bermStrength: number,
+  ): void => {
+    const cx = worldX / SAND_SIM_TEXEL_M;
+    const cz = worldZ / SAND_SIM_TEXEL_M;
+    const half = (SAND_SIM_RES >> 1) - 4;
+    if (Math.abs(cx - sandSimCenterCellX) > half || Math.abs(cz - sandSimCenterCellZ) > half) {
+      return;
+    }
+
+    const outerR = Math.max(radiusM * 1.95, SAND_SIM_TEXEL_M * 1.4);
+    const rCells = Math.ceil(outerR / SAND_SIM_TEXEL_M);
+    const minX = Math.floor(cx) - rCells;
+    const maxX = Math.floor(cx) + rCells;
+    const minZ = Math.floor(cz) - rCells;
+    const maxZ = Math.floor(cz) + rCells;
+
+    const dep255 = clamp(depthStrength, 0, 1) * 255;
+    const berm255 = clamp(bermStrength, 0, 1) * 255;
+
+    for (let iz = minZ; iz <= maxZ; iz++) {
+      const tz = ((iz % SAND_SIM_RES) + SAND_SIM_RES) % SAND_SIM_RES;
+      const distZ = (iz + 0.5) * SAND_SIM_TEXEL_M - worldZ;
+      for (let ix = minX; ix <= maxX; ix++) {
+        const distX = (ix + 0.5) * SAND_SIM_TEXEL_M - worldX;
+        const dist = Math.hypot(distX, distZ);
+        if (dist > outerR) continue;
+
+        const tx = ((ix % SAND_SIM_RES) + SAND_SIM_RES) % SAND_SIM_RES;
+        const idx = (tz * SAND_SIM_RES + tx) * 4;
+        const rNorm = dist / radiusM;
+
+        if (rNorm < 1.0) {
+          // Gaussian tire trench compression inside footprint
+          const groove = Math.cos(rNorm * Math.PI * 0.5);
+          const gVal = groove * groove * dep255;
+          if (gVal > sandSimData[idx]) {
+            sandSimData[idx] = Math.min(255, Math.round(gVal));
+          }
+          // Compress any existing berm inside the tire center back down
+          sandSimData[idx + 1] = Math.round(sandSimData[idx + 1] * (1 - groove * 0.72));
+          // Mark churned sand disturbance
+          const churn = Math.min(255, Math.round(groove * dep255 * 1.15));
+          if (churn > sandSimData[idx + 2]) sandSimData[idx + 2] = churn;
+        } else {
+          // Raised pushed-aside sand berm ring around the outer tire shoulder (1.0 .. 1.95 * radiusM)
+          const ringT = (rNorm - 1.0) / 0.95;
+          const ringBell = Math.sin(clamp(ringT, 0, 1) * Math.PI);
+          const bVal = ringBell * berm255;
+          if (bVal > sandSimData[idx + 1]) {
+            sandSimData[idx + 1] = Math.min(255, Math.round(bVal));
+          }
+          const churn = Math.min(255, Math.round(ringBell * berm255 * 0.65));
+          if (churn > sandSimData[idx + 2]) sandSimData[idx + 2] = churn;
+        }
+        sandSimData[idx + 3] = 255;
+      }
+    }
+    sandSimDirty = true;
+  };
+
   const detailUniforms = {
     uGrassMap: { value: neutralDetailTex as THREE.Texture },
     uHasGrassMap: { value: 0.0 },
     uGroundNormalMap: { value: neutralNormalTex as THREE.Texture },
     uHasGroundNormal: { value: 0.0 },
     uSunDir: { value: sunDirection.clone().normalize() },
+    uSandDeformMap: { value: sandSimTex as THREE.Texture },
+    uSandSimCenter: { value: new THREE.Vector2(0, 0) },
+    uSandSimWorldSize: { value: SAND_SIM_WORLD_SIZE },
+    uSandSimTexel: { value: 1.0 / SAND_SIM_RES },
     uDetailRepeatRatio: { value: SAND_TERRAIN_CONFIG.detailRepeatRatio },
     uSandGrassBlend: { value: clamp(SAND_TERRAIN_CONFIG.sandGrassBlend, 0, 1) },
     uGrassSlopeMax: { value: clamp(SAND_TERRAIN_CONFIG.grassSlopeMax, 0.01, 0.45) },
@@ -1814,14 +1961,18 @@ export function createDesertEnvironment(
   };
 
   // Seamless world-space height / slope / multi-octave noise sand-to-grass blend (kept intact)
-  // paired with multi-layer tangent-space normal blending (sand ripples + high-frequency close-up
-  // micro-grain + ground_detail Sobel normal + combined bumpMap) and dynamic roughness contrast.
+  // paired with live GPU sand deformation heightfield (vertex depression + raised berms + finite-diff
+  // rut normals), multi-layer normal/bump relief, and backlit dune-crest subsurface scattering.
   terrainMat.onBeforeCompile = (shader) => {
     shader.uniforms.uGrassMap = detailUniforms.uGrassMap;
     shader.uniforms.uHasGrassMap = detailUniforms.uHasGrassMap;
     shader.uniforms.uGroundNormalMap = detailUniforms.uGroundNormalMap;
     shader.uniforms.uHasGroundNormal = detailUniforms.uHasGroundNormal;
     shader.uniforms.uSunDir = detailUniforms.uSunDir;
+    shader.uniforms.uSandDeformMap = detailUniforms.uSandDeformMap;
+    shader.uniforms.uSandSimCenter = detailUniforms.uSandSimCenter;
+    shader.uniforms.uSandSimWorldSize = detailUniforms.uSandSimWorldSize;
+    shader.uniforms.uSandSimTexel = detailUniforms.uSandSimTexel;
     shader.uniforms.uDetailRepeatRatio = detailUniforms.uDetailRepeatRatio;
     shader.uniforms.uSandGrassBlend = detailUniforms.uSandGrassBlend;
     shader.uniforms.uGrassSlopeMax = detailUniforms.uGrassSlopeMax;
@@ -1835,12 +1986,24 @@ export function createDesertEnvironment(
       .replace(
         '#include <common>',
         `#include <common>
+        uniform sampler2D uSandDeformMap;
+        uniform vec2 uSandSimCenter;
+        uniform float uSandSimWorldSize;
         varying vec3 vTerrainWorldPos;
         varying float vTerrainNormalY;`,
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
+        vec3 kashtPreWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        vec2 kashtSimRel = abs(kashtPreWorld.xz - uSandSimCenter) / (uSandSimWorldSize * 0.5);
+        float kashtSimMask = 1.0 - smoothstep(0.76, 0.96, max(kashtSimRel.x, kashtSimRel.y));
+        if (kashtSimMask > 0.001) {
+          vec2 kashtSimUv = kashtPreWorld.xz / uSandSimWorldSize;
+          vec3 kashtDef = texture2D(uSandDeformMap, kashtSimUv).rgb;
+          // Live vertex sand compression (-rut) & raised outer sand berms (+berm)
+          transformed.y += (kashtDef.g * 0.14 - kashtDef.r * 0.22) * kashtSimMask;
+        }
         vTerrainWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
         vTerrainNormalY = normalize(mat3(modelMatrix) * objectNormal).y;`,
       );
@@ -1856,6 +2019,10 @@ export function createDesertEnvironment(
         uniform sampler2D uGroundNormalMap;
         uniform float uHasGroundNormal;
         uniform vec3 uSunDir;
+        uniform sampler2D uSandDeformMap;
+        uniform vec2 uSandSimCenter;
+        uniform float uSandSimWorldSize;
+        uniform float uSandSimTexel;
         uniform float uDetailRepeatRatio;
         uniform float uSandGrassBlend;
         uniform float uGrassSlopeMax;
@@ -1885,6 +2052,12 @@ export function createDesertEnvironment(
       .replace(
         '#include <map_fragment>',
         `float kashtGrassWeight = 0.0;
+        vec2 kashtFragSimRel = abs(vTerrainWorldPos.xz - uSandSimCenter) / (uSandSimWorldSize * 0.5);
+        float kashtFragSimMask = 1.0 - smoothstep(0.76, 0.96, max(kashtFragSimRel.x, kashtFragSimRel.y));
+        vec2 kashtFragSimUv = vTerrainWorldPos.xz / uSandSimWorldSize;
+        vec3 kashtFragDef = kashtFragSimMask > 0.001
+          ? texture2D(uSandDeformMap, kashtFragSimUv).rgb * kashtFragSimMask
+          : vec3(0.0);
         #ifdef USE_MAP
           // Anti-tiling dual-scale desert sand sample eliminates checkerboard seams across wide dunes
           vec2 sandMacroUv = vec2(vMapUv.x * 0.37 - vMapUv.y * 0.14, vMapUv.x * 0.14 + vMapUv.y * 0.37) + vec2(0.19, 0.43);
@@ -1927,14 +2100,19 @@ export function createDesertEnvironment(
             blendedCol *= (1.0 + rippleWave * uWindRippleStrength * (1.0 - kashtGrassWeight * 0.85));
           }
 
+          // Live sand simulation shading: churned tire grooves reveal slightly deeper damp-underlayer sand,
+          // while pushed-aside sand berms catch slightly brighter sunlit sand highlights (zero dark asphalt!)
+          float kashtRutDarken = 1.0 - kashtFragDef.r * 0.22 - kashtFragDef.b * 0.06 + kashtFragDef.g * 0.05;
+          blendedCol *= clamp(kashtRutDarken, 0.72, 1.06);
+
           diffuseColor.rgb *= blendedCol;
         #endif`,
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        // Keep grass/ground flats slightly more matte while sunlit dune ripple crests carve crisp highlights
-        roughnessFactor = clamp(mix(roughnessFactor, roughnessFactor + 0.07, kashtGrassWeight), 0.58, 0.96);`,
+        // Keep grass/ground flats & freshly churned tire ruts slightly more matte for tactile contrast
+        roughnessFactor = clamp(mix(roughnessFactor, roughnessFactor + 0.07, kashtGrassWeight) + kashtFragDef.b * 0.06, 0.58, 0.98);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
@@ -1973,6 +2151,20 @@ export function createDesertEnvironment(
             ) );
           }
 
+          // 4. Real-time live Sand Simulation finite-difference 3D rut & berm normals!
+          if ( kashtFragSimMask > 0.01 && (kashtFragDef.r + kashtFragDef.g + kashtFragDef.b) > 0.005 ) {
+            vec3 dL = texture2D( uSandDeformMap, kashtFragSimUv + vec2(-uSandSimTexel, 0.0) ).rgb;
+            vec3 dR = texture2D( uSandDeformMap, kashtFragSimUv + vec2( uSandSimTexel, 0.0) ).rgb;
+            vec3 dD = texture2D( uSandDeformMap, kashtFragSimUv + vec2(0.0, -uSandSimTexel) ).rgb;
+            vec3 dU = texture2D( uSandDeformMap, kashtFragSimUv + vec2(0.0,  uSandSimTexel) ).rgb;
+            float hL = dL.g * 0.65 - dL.r;
+            float hR = dR.g * 0.65 - dR.r;
+            float hD = dD.g * 0.65 - dD.r;
+            float hU = dU.g * 0.65 - dU.r;
+            vec2 rutGrad = vec2(hL - hR, hU - hD) * (2.6 * kashtFragSimMask);
+            mapN = normalize( vec3( mapN.xy + rutGrad, max( 0.15, mapN.z ) ) );
+          }
+
           normal = normalize( tbn * mapN );
           #ifdef USE_BUMPMAP
             // Apply bumpMap ON TOP of normalMap so fine grain & twigs add crisp screen-space relief
@@ -1993,7 +2185,7 @@ export function createDesertEnvironment(
         reflectedLight.directDiffuse += vec3(0.98, 0.69, 0.40) * kashtBackSun * (0.35 + 0.65 * kashtRim) * kashtCrestMask * 0.22;`,
       );
   };
-  terrainMat.customProgramCacheKey = () => 'kasht_desert_sand_grass_relief_sss_v4';
+  terrainMat.customProgramCacheKey = () => 'kasht_desert_sand_sim_v5';
 
   // Safe sand albedo texture loader (primary -> fallback texture -> solid baseline sand color)
   const applyBaselineSandColor = (): void => {
@@ -2339,9 +2531,74 @@ export function createDesertEnvironment(
       targetVolumetricStrength = isScoped ? 0.0 : 1.0;
       volumetricHaze.mesh.visible = !isScoped;
     },
+    stepSandSimulation(dt: number, vehicleState: VehicleState) {
+      const psiNorm = clamp((vehicleState.tirePressure - 10) / 30, 0, 1);
+      const airDownWidthBoost = (1 - psiNorm) * 0.16;
+      const diffBoost = vehicleState.diffLock ? 0.16 : 0;
+
+      for (let w = 0; w < 4; w++) {
+        const contact = vehicleState.wheelContacts[w];
+        if (!contact.grounded) continue;
+        const ts = sampleTerrain(contact.x, contact.z);
+        // Zero sand deformation on the concrete workshop slab
+        if (ts.softness <= 0.05) continue;
+
+        const spinAbs = Math.abs(vehicleState.wheelAngularVel[w]);
+        if (spinAbs < 0.25 && vehicleState.wheelSinks[w] < 0.03 && !vehicleState.digging) continue;
+
+        const radiusM =
+          0.38 + airDownWidthBoost + vehicleState.bogging * 0.14 + (vehicleState.digging ? 0.08 : 0);
+        const depthStrength = clamp(
+          (0.28 +
+            vehicleState.wheelSinks[w] * 2.2 +
+            vehicleState.bogging * 0.48 +
+            vehicleState.wheelSlip[w] * 0.22 +
+            diffBoost +
+            (vehicleState.digging ? 0.35 : 0)) *
+            clamp(ts.softness * 1.15, 0.45, 1.15),
+          0.2,
+          1.0,
+        );
+        const bermStrength = clamp(depthStrength * 0.88 + vehicleState.wheelSlip[w] * 0.18, 0.18, 1.0);
+        stampSandImprint(contact.x, contact.z, radiusM, depthStrength, bermStrength);
+      }
+
+      // Gentle wind-blown desert sand healing (slowly softens very old tracks without erasing active ruts)
+      if (dt > 0) {
+        for (let r = 0; r < 2; r++) {
+          const rowOff = sandErosionRow * SAND_SIM_RES * 4;
+          for (let x = 0; x < SAND_SIM_RES; x++) {
+            const idx = rowOff + x * 4;
+            if (sandSimData[idx] > 0) sandSimData[idx] -= 1;
+            if (sandSimData[idx + 1] > 0) sandSimData[idx + 1] -= 1;
+            if (sandSimData[idx + 2] > 0) sandSimData[idx + 2] -= 1;
+          }
+          sandErosionRow = (sandErosionRow + 1) % SAND_SIM_RES;
+          sandSimDirty = true;
+        }
+      }
+    },
+    stampSandPoint(worldX: number, worldZ: number, radiusM: number, depthStrength: number) {
+      const ts = sampleTerrain(worldX, worldZ);
+      if (ts.softness <= 0.05) return;
+      stampSandImprint(worldX, worldZ, radiusM, depthStrength * ts.softness, depthStrength * 0.72 * ts.softness);
+    },
+    clearSandSimulation() {
+      sandSimData.fill(0);
+      sandSimDirty = true;
+    },
     update(time: number, focusX: number, focusZ: number) {
       const safeX = Number.isFinite(focusX) ? focusX : 0;
       const safeZ = Number.isFinite(focusZ) ? focusZ : 0;
+      scrollSandWindowTo(safeX, safeZ);
+      detailUniforms.uSandSimCenter.value.set(
+        sandSimCenterCellX * SAND_SIM_TEXEL_M,
+        sandSimCenterCellZ * SAND_SIM_TEXEL_M,
+      );
+      if (sandSimDirty) {
+        sandSimTex.needsUpdate = true;
+        sandSimDirty = false;
+      }
       const snappedX = Math.round(safeX * 2) / 2;
       const snappedZ = Math.round(safeZ * 2) / 2;
       const rawFocusY = sampleDuneHeight(snappedX, snappedZ);

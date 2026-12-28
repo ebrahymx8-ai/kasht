@@ -730,10 +730,26 @@ export class SandDustSystem {
         c.y = contact.y + 0.06 + Math.random() * 0.08;
         c.z = contact.z + (Math.random() - 0.5) * sideSpread;
 
-        const latKick = -driftSign * driftFactor * (1.8 + Math.random() * 1.4) + (Math.random() - 0.5) * (1.4 + sprayEnergy);
-        c.vx = state.velocity.x * 0.25 + backX * kickSpeed * spinDir + rightX * latKick;
-        c.vz = state.velocity.z * 0.25 + backZ * kickSpeed * spinDir + rightZ * latKick;
-        c.vy = 1.35 + sprayEnergy * 2.35 + Math.random() * 1.15;
+        // Live tire bow-wave plowing: when sinking/bogged/digging, occasionally roll sand clods outward off the tire shoulder
+        const isBowWave =
+          (state.wheelSinks[w] > 0.055 || state.bogging > 0.28 || state.digging) && Math.random() < 0.34;
+        const sideOutSign = (w === 0 || w === 2 ? -1 : 1) * (0.85 + Math.random() * 0.55);
+
+        const latKick = isBowWave
+          ? sideOutSign * (1.4 + state.bogging * 1.6 + state.wheelSinks[w] * 4.5)
+          : -driftSign * driftFactor * (1.8 + Math.random() * 1.4) +
+            (Math.random() - 0.5) * (1.4 + sprayEnergy);
+        c.vx =
+          state.velocity.x * (isBowWave ? 0.45 : 0.25) +
+          backX * kickSpeed * (isBowWave ? -0.35 : spinDir) +
+          rightX * latKick;
+        c.vz =
+          state.velocity.z * (isBowWave ? 0.45 : 0.25) +
+          backZ * kickSpeed * (isBowWave ? -0.35 : spinDir) +
+          rightZ * latKick;
+        c.vy = isBowWave
+          ? 0.9 + state.bogging * 1.35 + Math.random() * 0.65
+          : 1.35 + sprayEnergy * 2.35 + Math.random() * 1.15;
 
         c.rx = Math.random() * Math.PI * 2;
         c.ry = Math.random() * Math.PI * 2;

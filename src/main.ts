@@ -440,6 +440,7 @@ function bootstrap(): void {
     physics.reset(0, 0, 0);
     tireTracks.clear();
     sandDust.clear();
+    environment.clearSandSimulation();
     cameraYaw = 0;
     footYaw = 0;
     footAimPitch = 0;
@@ -1264,6 +1265,16 @@ function bootstrap(): void {
     }
     try {
       environment.setScopedMode(Boolean(weaponHud?.scoped));
+      environment.stepSandSimulation(frameDt, state);
+      const mountedHorseNow = horseSystem?.getMountedHorseState();
+      if (mountedHorseNow && Math.abs(mountedHorseNow.speedMs) > 0.6) {
+        environment.stampSandPoint(
+          mountedHorseNow.x,
+          mountedHorseNow.z,
+          0.32,
+          mountedHorseNow.gait === 'gallop' ? 0.68 : 0.42,
+        );
+      }
       environment.update(elapsedSeconds, focusX, focusZ);
     } catch (err) {
       logSubsystemError('tick-env', 'DesertEnvironment.update failed:', err);
