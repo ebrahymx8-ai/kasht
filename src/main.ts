@@ -1139,6 +1139,7 @@ function bootstrap(): void {
       try {
         onFoot.setAimYaw(footYaw);
         onFoot.setAimPitch(footAimPitch);
+        onFoot.setScoped(Boolean(weaponSystem?.isScoped()));
         onFoot.update(
           frameDt,
           isAnyModalOpen() ? { moveX: 0, moveZ: 0 } : inputController.getOnFootInput(),

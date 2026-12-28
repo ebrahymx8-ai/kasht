@@ -21,6 +21,7 @@ import {
   applyCharacterSpaceBoneRotation,
   applyHorseRiderPose,
   applySeatedHumanoidPose,
+  applyTwoHandedWeaponIK,
   configureHumanoidBodyForSeat,
   getHumanoidHandWorldPositions,
   prepareNormalizedCharacterModel,
@@ -81,10 +82,14 @@ export class PlayerOnFootController {
   private readonly shadowRing: THREE.Mesh;
   private readonly weaponRig: PlayerWeaponRig;
   private readonly tmpHandPos = new THREE.Vector3();
+  private readonly tmpRightGripWorld = new THREE.Vector3();
+  private readonly tmpLeftGripWorld = new THREE.Vector3();
   private readonly tmpSeatPos = new THREE.Vector3();
   private readonly tmpSeatQuat = new THREE.Quaternion();
   private activeWeaponId: WeaponId = 'air_rifle';
   private lastAimPitch = 0;
+  private isScoped = false;
+  private measuredShoulderHeightM = 1.42;
   private glbAvatarWrap: THREE.Group | null = null;
   private glbModelRoot: THREE.Group | null = null;
   private rigBones: HumanoidRigBones | null = null;
@@ -262,6 +267,7 @@ export class PlayerOnFootController {
 
         this.rigBones = rigBones;
         this.mixerSuspended = false;
+        this.measuredShoulderHeightM = this.computeShoulderHeightLocal(rigBones);
 
         if (resolved.asset.animations.length > 0) {
           this.setupAnimations(model, resolved.asset.animations);
@@ -491,24 +497,53 @@ export class PlayerOnFootController {
   }
 
   /**
-   * Computes the RightHand bone position in player-root local coordinates so weaponMount locks
-   * squarely onto the player's actual right palm without inheriting bone twist or GLB scale.
+   * Measures the character's right-shoulder height in player-root local coordinates (feet at y = 0)
+   * so the two-handed weapon anchor aligns naturally with every 1.78m character's shoulders.
    */
-  private getRightHandLocalAnchor(): THREE.Vector3 | null {
-    const hand = this.rigBones?.rightHand;
-    if (!hand || !this.glbAvatarWrap) return null;
+  private computeShoulderHeightLocal(bones: HumanoidRigBones | null): number {
+    const ref = bones?.rightArm ?? bones?.rightShoulder;
+    if (!ref) return 1.42;
     this.root.updateMatrixWorld(true);
-    hand.getWorldPosition(this.tmpHandPos);
-    this.root.worldToLocal(this.tmpHandPos);
-    return this.tmpHandPos;
+    ref.getWorldPosition(this.tmpHandPos);
+    // Measure in bodyGroup local space so standing shoulder height is exact even if character swapped while seated
+    this.bodyGroup.worldToLocal(this.tmpHandPos);
+    if (Number.isFinite(this.tmpHandPos.y) && this.tmpHandPos.y > 1.2 && this.tmpHandPos.y < 1.6) {
+      return this.tmpHandPos.y;
+    }
+    return 1.42;
+  }
+
+  private applyActiveWeaponTwoHandedPose(): void {
+    if (!this.state.active || !this.glbAvatarWrap || !this.rigBones) return;
+    if (!this.weaponRig.getGripWorldPositions(this.tmpRightGripWorld, this.tmpLeftGripWorld)) return;
+    applyTwoHandedWeaponIK(
+      this.root,
+      this.glbAvatarWrap,
+      this.rigBones,
+      this.tmpRightGripWorld,
+      this.tmpLeftGripWorld,
+      this.activeWeaponId,
+      this.lastAimPitch,
+      this.weaponRig.getSprintBlend(),
+      this.weaponRig.getRecoilKick(),
+    );
   }
 
   public setActiveWeapon(id: WeaponId): void {
     this.activeWeaponId = id;
-    if (this.state.active) {
-      this.weaponRig.update(0, this.lastAimPitch, this.walkPhase, 0, true, this.getRightHandLocalAnchor());
-    }
     this.weaponRig.setActiveWeapon(id, this.state.active);
+    if (this.state.active) {
+      this.weaponRig.update(0, this.lastAimPitch, this.walkPhase, 0, true, {
+        isSprinting: false,
+        isScoped: this.isScoped,
+        shoulderHeightM: this.measuredShoulderHeightM,
+      });
+      this.applyActiveWeaponTwoHandedPose();
+    }
+  }
+
+  public setScoped(scoped: boolean): void {
+    this.isScoped = scoped;
   }
 
   public triggerWeaponRecoil(id: WeaponId): void {
@@ -601,8 +636,13 @@ export class PlayerOnFootController {
       if (this.rigBones && !this.mixer) {
         this.applyNaturalArmAndStridePose(0, 0, true);
       }
-      this.weaponRig.update(0, this.lastAimPitch, this.walkPhase, 0, true, this.getRightHandLocalAnchor());
       this.weaponRig.setActiveWeapon(this.activeWeaponId, true);
+      this.weaponRig.update(0, this.lastAimPitch, this.walkPhase, 0, true, {
+        isSprinting: false,
+        isScoped: this.isScoped,
+        shoulderHeightM: this.measuredShoulderHeightM,
+      });
+      this.applyActiveWeaponTwoHandedPose();
       return true;
     }
 
@@ -1054,15 +1094,14 @@ export class PlayerOnFootController {
       }
     }
 
-    // Sync weaponMount directly to the updated RightHand bone position (after skeleton pose!)
-    this.weaponRig.update(
-      dt,
-      this.lastAimPitch,
-      this.walkPhase,
-      speedRatio,
-      this.state.active,
-      this.getRightHandLocalAnchor(),
-    );
+    // Update two-handed weapon anchor (aim pitch, breathing sway, walk/sprint bob, low-ready, recoil)
+    // and solve analytical two-bone arm IK so both hands & arms track the weapon cleanly as one unit.
+    this.weaponRig.update(dt, this.lastAimPitch, this.walkPhase, speedRatio, this.state.active, {
+      isSprinting,
+      isScoped: this.isScoped,
+      shoulderHeightM: this.measuredShoulderHeightM,
+    });
+    this.applyActiveWeaponTwoHandedPose();
   }
 
   public dispose(): void {
