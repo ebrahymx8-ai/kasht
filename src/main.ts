@@ -192,7 +192,7 @@ function bootstrap(): void {
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 0.96;
+    renderer.toneMappingExposure = 1.02;
   } catch (err) {
     console.error('[desert-offroad] WebGLRenderer initialization failed:', err);
     recoveryBanner.show(
@@ -236,8 +236,9 @@ function bootstrap(): void {
     ...buildEffectivePhysicsOverrides(initialSpec, progress.upgrades),
   });
 
-  // 3. Core desert environment (lighting, sky, terrain, workshop) + player rig FIRST
-  const environment = createDesertEnvironment(scene);
+  // 3. Core desert environment (golden-hour PMREM HDRI, volumetric sun haze, lighting, sky, terrain, workshop) + player rig FIRST
+  const environment = createDesertEnvironment(scene, renderer);
+  const speedMotionEl = document.getElementById('speed-motion-overlay');
   const rig = createOffroadRig(physics.config);
   scene.add(rig.root);
 
@@ -925,6 +926,12 @@ function bootstrap(): void {
   let prevTime = performance.now();
   let elapsedSeconds = 0;
   let consecutiveRenderFailures = 0;
+  let smoothCamBank = 0;
+  let camShakeImpulse = 0;
+  let smoothMotionIntensity = 0;
+  let prevVehicleVelY = 0;
+  let prevHorsePitch = 0;
+  let lastMountedHorsePitch = 0;
 
   const tick = (now: number): void => {
     requestAnimationFrame(tick);
@@ -1056,6 +1063,7 @@ function bootstrap(): void {
           state.position,
         );
         const saddlePose = horseSystem.getMountedSaddlePose();
+        lastMountedHorsePitch = saddlePose?.pitch ?? 0;
         if (saddlePose) {
           onFoot.setMountedOnHorse(
             saddlePose.pos,
@@ -1127,14 +1135,19 @@ function bootstrap(): void {
       logSubsystemError('tick-effects', 'Effects update failed:', err);
     }
     try {
+      environment.setScopedMode(Boolean(weaponHud?.scoped));
       environment.update(elapsedSeconds, focusX, focusZ);
     } catch (err) {
       logSubsystemError('tick-env', 'DesertEnvironment.update failed:', err);
     }
 
-    // 3. Smooth third-person camera (horseback chase, passenger ride follow, over-shoulder aim, or vehicle chase)
+    // 3. Smooth damped chase/orbit camera with subtle banking, micro-shake & speed-streak feedback
     const mountedHorseState = horseSystem?.getMountedHorseState() ?? null;
     try {
+      let targetBank = 0;
+      let targetMotion = 0;
+      let hoofStrideShake = 0;
+
       if (mountedHorseState) {
         if (!isDragging && Math.abs(mountedHorseState.speedMs) > 1.5) {
           userOrbitYaw *= Math.exp(-3.0 * frameDt);
@@ -1143,15 +1156,16 @@ function bootstrap(): void {
           Math.sin(mountedHorseState.heading - cameraYaw),
           Math.cos(mountedHorseState.heading - cameraYaw),
         );
-        cameraYaw += headingDelta * Math.min(1, 6.2 * frameDt);
+        cameraYaw += headingDelta * (1 - Math.exp(-6.5 * frameDt));
         const effYaw = cameraYaw + userOrbitYaw;
         const fwdX = -Math.sin(effYaw);
         const fwdZ = -Math.cos(effYaw);
-        const camDist = mountedHorseState.gait === 'gallop' ? 5.8 : 5.2;
+        const horseSpeedRatio = clamp(Math.abs(mountedHorseState.speedMs) / 13.0, 0, 1);
+        const camDist = 5.15 + horseSpeedRatio * 0.82;
         const rawCamX = mountedHorseState.x - fwdX * camDist;
         const rawCamZ = mountedHorseState.z - fwdZ * camDist;
         const camTerrainY = sampleDriveableHeight(rawCamX, rawCamZ);
-        const rawCamY = Math.max(mountedHorseState.y + 2.75, camTerrainY + 1.35);
+        const rawCamY = Math.max(mountedHorseState.y + 2.72, camTerrainY + 1.35);
 
         const wallClamped = clampCameraAgainstWorkshop(
           mountedHorseState.x,
@@ -1161,25 +1175,37 @@ function bootstrap(): void {
           rawCamY,
           rawCamZ,
         );
-        const camLerp = Math.min(1, 9.0 * frameDt);
+        const camLerp = 1 - Math.exp(-(wallClamped.obstructed ? 16.0 : 9.2) * frameDt);
         smoothCamPos.x += (wallClamped.x - smoothCamPos.x) * camLerp;
         smoothCamPos.y += (wallClamped.y - smoothCamPos.y) * camLerp;
         smoothCamPos.z += (wallClamped.z - smoothCamPos.z) * camLerp;
 
-        const lookLerp = Math.min(1, 11.0 * frameDt);
-        smoothLookAt.x += (mountedHorseState.x + fwdX * 1.4 - smoothLookAt.x) * lookLerp;
+        const lookLerp = 1 - Math.exp(-11.5 * frameDt);
+        smoothLookAt.x += (mountedHorseState.x + fwdX * 1.45 - smoothLookAt.x) * lookLerp;
         smoothLookAt.y += (mountedHorseState.y + 1.78 - smoothLookAt.y) * lookLerp;
-        smoothLookAt.z += (mountedHorseState.z + fwdZ * 1.4 - smoothLookAt.z) * lookLerp;
+        smoothLookAt.z += (mountedHorseState.z + fwdZ * 1.45 - smoothLookAt.z) * lookLerp;
 
-        const targetHorseFov = mountedHorseState.gait === 'gallop' ? 61 : 54;
-        camera.fov += (targetHorseFov - camera.fov) * Math.min(1, 5.0 * frameDt);
+        // Subtle banking into turns + hoofbeat/rearing micro-shake + speed FOV at gallop
+        targetBank = clamp(-horseInput.steer * horseSpeedRatio * 0.028, -0.03, 0.03);
+        const pitchRate = frameDt > 1e-4 ? Math.abs(lastMountedHorsePitch - prevHorsePitch) / frameDt : 0;
+        if (pitchRate > 0.75) {
+          camShakeImpulse = Math.max(camShakeImpulse, clamp((pitchRate - 0.75) * 0.25, 0, 0.45));
+        }
+        if (mountedHorseState.gait === 'gallop') {
+          hoofStrideShake = 0.018 * horseSpeedRatio;
+          targetMotion = clamp((horseSpeedRatio - 0.55) / 0.45, 0, 1) * 0.68;
+        }
+        prevHorsePitch = lastMountedHorsePitch;
+
+        const targetHorseFov = 54 + horseSpeedRatio * 8.5;
+        camera.fov += (targetHorseFov - camera.fov) * (1 - Math.exp(-5.5 * frameDt));
       } else if (activeRidingPose) {
         // Smooth chase camera following the teammate's vehicle while riding as a passenger
         const headingDelta = Math.atan2(
           Math.sin(activeRidingPose.vehicleYaw - cameraYaw),
           Math.cos(activeRidingPose.vehicleYaw - cameraYaw),
         );
-        cameraYaw += headingDelta * Math.min(1, 6.0 * frameDt);
+        cameraYaw += headingDelta * (1 - Math.exp(-6.2 * frameDt));
         const effYaw = cameraYaw + userOrbitYaw;
         const fwdX = -Math.sin(effYaw);
         const fwdZ = -Math.cos(effYaw);
@@ -1188,16 +1214,16 @@ function bootstrap(): void {
         const camTerrainY = sampleDriveableHeight(rawCamX, rawCamZ);
         const rawCamY = Math.max(activeRidingPose.vehiclePos.y + 3.6, camTerrainY + 1.35);
 
-        const camLerp = Math.min(1, 8.5 * frameDt);
+        const camLerp = 1 - Math.exp(-8.8 * frameDt);
         smoothCamPos.x += (rawCamX - smoothCamPos.x) * camLerp;
         smoothCamPos.y += (rawCamY - smoothCamPos.y) * camLerp;
         smoothCamPos.z += (rawCamZ - smoothCamPos.z) * camLerp;
 
-        const lookLerp = Math.min(1, 10.0 * frameDt);
+        const lookLerp = 1 - Math.exp(-10.5 * frameDt);
         smoothLookAt.x += (activeRidingPose.vehiclePos.x + fwdX * 1.5 - smoothLookAt.x) * lookLerp;
         smoothLookAt.y += (activeRidingPose.vehiclePos.y + 1.15 - smoothLookAt.y) * lookLerp;
         smoothLookAt.z += (activeRidingPose.vehiclePos.z + fwdZ * 1.5 - smoothLookAt.z) * lookLerp;
-        camera.fov += (50 - camera.fov) * Math.min(1, 6.0 * frameDt);
+        camera.fov += (50 - camera.fov) * (1 - Math.exp(-6.0 * frameDt));
       } else if (onFoot.state.active) {
         const aimYaw = onFoot.state.heading;
         const sinY = Math.sin(aimYaw);
@@ -1223,6 +1249,8 @@ function bootstrap(): void {
             eyeZ + fwdZ * cosP * 28,
           );
           camera.fov = weaponSystem?.getTargetFov(58) ?? 24;
+          smoothCamBank = 0;
+          camShakeImpulse = 0;
         } else {
           // Over-the-right-shoulder chase camera locked behind the player's current mouse yaw
           const rawCamX = onFoot.state.x - fwdX * 3.9 + rightX * 0.48;
@@ -1239,7 +1267,7 @@ function bootstrap(): void {
             rawCamZ,
           );
 
-          const camLerp = Math.min(1, (footClamped.obstructed ? 18.0 : 14.0) * frameDt);
+          const camLerp = 1 - Math.exp(-(footClamped.obstructed ? 18.0 : 14.0) * frameDt);
           smoothCamPos.x += (footClamped.x - smoothCamPos.x) * camLerp;
           smoothCamPos.y += (footClamped.y - smoothCamPos.y) * camLerp;
           smoothCamPos.z += (footClamped.z - smoothCamPos.z) * camLerp;
@@ -1249,13 +1277,13 @@ function bootstrap(): void {
           const desiredLookX = onFoot.state.x + rightX * 0.34 + fwdX * cosP * 14;
           const desiredLookY = onFoot.state.y + 1.42 + sinP * 14;
           const desiredLookZ = onFoot.state.z + rightZ * 0.34 + fwdZ * cosP * 14;
-          const lookLerp = Math.min(1, 16.0 * frameDt);
+          const lookLerp = 1 - Math.exp(-16.0 * frameDt);
           smoothLookAt.x += (desiredLookX - smoothLookAt.x) * lookLerp;
           smoothLookAt.y += (desiredLookY - smoothLookAt.y) * lookLerp;
           smoothLookAt.z += (desiredLookZ - smoothLookAt.z) * lookLerp;
 
           const targetFootFov = 58;
-          camera.fov += (targetFootFov - camera.fov) * Math.min(1, 9.0 * frameDt);
+          camera.fov += (targetFootFov - camera.fov) * (1 - Math.exp(-9.0 * frameDt));
         }
       } else {
         const preset = CAMERA_PRESETS[cameraPresetIdx];
@@ -1271,7 +1299,7 @@ function bootstrap(): void {
           Math.sin(state.heading - cameraYaw),
           Math.cos(state.heading - cameraYaw),
         );
-        cameraYaw += headingDelta * Math.min(1, 5.2 * frameDt);
+        cameraYaw += headingDelta * (1 - Math.exp(-5.4 * frameDt));
 
         const effectiveYaw = cameraYaw + userOrbitYaw;
         const sinY = Math.sin(effectiveYaw);
@@ -1296,7 +1324,7 @@ function bootstrap(): void {
           rawCamZ,
         );
 
-        const camLerp = Math.min(1, (wallClamped.obstructed ? 16.5 : 7.5) * frameDt);
+        const camLerp = 1 - Math.exp(-(wallClamped.obstructed ? 16.5 : 7.8) * frameDt);
         smoothCamPos.x += (wallClamped.x - smoothCamPos.x) * camLerp;
         smoothCamPos.y += (wallClamped.y - smoothCamPos.y) * camLerp;
         smoothCamPos.z += (wallClamped.z - smoothCamPos.z) * camLerp;
@@ -1304,13 +1332,29 @@ function bootstrap(): void {
         const desiredLookX = state.position.x + fwdX * preset.lookAhead;
         const desiredLookY = state.position.y + preset.lookHeight;
         const desiredLookZ = state.position.z + fwdZ * preset.lookAhead;
-        const lookLerp = Math.min(1, 10.0 * frameDt);
+        const lookLerp = 1 - Math.exp(-10.5 * frameDt);
         smoothLookAt.x += (desiredLookX - smoothLookAt.x) * lookLerp;
         smoothLookAt.y += (desiredLookY - smoothLookAt.y) * lookLerp;
         smoothLookAt.z += (desiredLookZ - smoothLookAt.z) * lookLerp;
 
-        const targetFov = preset.baseFov + clamp(state.speedKmh / 95, 0, 1) * 5;
-        camera.fov += (targetFov - camera.fov) * Math.min(1, 4.0 * frameDt);
+        // Subtle camera banking on hard desert turns + dune landing / rock-impact micro-shake
+        const speedNorm = clamp(state.speedKmh / 95, 0, 1);
+        targetBank = clamp(-state.steerAngle * speedNorm * 0.055, -0.036, 0.036);
+
+        // Detect hard dune crest landing from sudden vertical deceleration (downward velY -> grounded)
+        const landingDrop = state.velocity.y - prevVehicleVelY;
+        if (prevVehicleVelY < -2.4 && landingDrop > 1.8) {
+          camShakeImpulse = Math.max(camShakeImpulse, clamp(Math.abs(prevVehicleVelY) * 0.12, 0.14, 0.72));
+        }
+        prevVehicleVelY = state.velocity.y;
+        if (state.collisionImpact > 0.05) {
+          camShakeImpulse = Math.max(camShakeImpulse, clamp(state.collisionImpact, 0, 1));
+        }
+
+        // Subtle speed-based FOV widening + peripheral motion-streak feedback above 36 km/h
+        targetMotion = clamp((state.speedKmh - 36) / 56, 0, 1);
+        const targetFov = preset.baseFov + speedNorm * 7.5;
+        camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-4.4 * frameDt));
       }
 
       // Guard against any non-finite camera coordinate or FOV so WebGL never blanks out
@@ -1323,18 +1367,39 @@ function bootstrap(): void {
         camera.fov = CAMERA_PRESETS[0].baseFov;
         cameraYaw = Number.isFinite(state.heading) ? state.heading : 0;
         userOrbitYaw = 0;
+        smoothCamBank = 0;
+        camShakeImpulse = 0;
         logSubsystemError('camera-nan', 'Recovered from non-finite camera transform.', null);
+      }
+
+      // Smoothly damp banking roll, micro-shake impulse, and peripheral motion streaks (zero during scope/modals)
+      const isScopedOrModal = Boolean(weaponHud?.scoped) || isAnyModalOpen();
+      const bankAlpha = 1 - Math.exp(-6.5 * frameDt);
+      smoothCamBank += ((isScopedOrModal ? 0 : targetBank) - smoothCamBank) * bankAlpha;
+      camShakeImpulse *= Math.exp(-9.5 * frameDt);
+      if (camShakeImpulse < 0.005) camShakeImpulse = 0;
+
+      const motionAlpha = 1 - Math.exp(-5.0 * frameDt);
+      smoothMotionIntensity += ((isScopedOrModal ? 0 : targetMotion) - smoothMotionIntensity) * motionAlpha;
+      if (speedMotionEl) {
+        speedMotionEl.style.setProperty(
+          '--motion-intensity',
+          smoothMotionIntensity > 0.01 ? smoothMotionIntensity.toFixed(3) : '0',
+        );
       }
 
       camera.fov = clamp(camera.fov, 12, 85);
       camera.updateProjectionMatrix();
       camera.position.copy(smoothCamPos);
-      if (!onFoot.state.active && state.collisionImpact > 0.02) {
-        const shake = state.collisionImpact * 0.14;
-        camera.position.x += Math.sin(elapsedSeconds * 55) * shake;
-        camera.position.y += Math.cos(elapsedSeconds * 68) * shake * 0.7;
+      if (!isScopedOrModal && (camShakeImpulse > 0.01 || hoofStrideShake > 0.001)) {
+        const shakeAmp = Math.min(0.11, camShakeImpulse * 0.12 + hoofStrideShake);
+        camera.position.x += Math.sin(elapsedSeconds * 54) * shakeAmp;
+        camera.position.y += Math.cos(elapsedSeconds * 66) * shakeAmp * 0.72;
       }
       camera.lookAt(smoothLookAt);
+      if (!isScopedOrModal && Math.abs(smoothCamBank) > 0.0004) {
+        camera.rotateZ(smoothCamBank);
+      }
     } catch (err) {
       logSubsystemError('tick-camera', 'Camera update failed:', err);
     }

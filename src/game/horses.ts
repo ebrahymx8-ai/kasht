@@ -240,6 +240,119 @@ const REIN_SEGMENTS = 14;
 const REIN_RADIAL_SEGMENTS = 6;
 const REIN_RADIUS_M = 0.0085;
 
+// Cached procedural PBR normal/roughness maps for pebbled saddle/bridle leather & silky Akhal-Teke horse coat
+interface ProceduralPbrPair {
+  normalMap: THREE.DataTexture;
+  roughnessMap: THREE.DataTexture;
+}
+let cachedLeatherPbr: ProceduralPbrPair | null = null;
+let cachedHorseCoatPbr: ProceduralPbrPair | null = null;
+
+function createTiledPbrPair(
+  size: number,
+  repeatX: number,
+  repeatY: number,
+  strength: number,
+  heightFn: (u: number, v: number, x: number, y: number) => { h: number; rough: number },
+): ProceduralPbrPair {
+  const heights = new Float32Array(size * size);
+  const roughs = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const sample = heightFn(u, v, x, y);
+      heights[y * size + x] = sample.h;
+      roughs[y * size + x] = sample.rough;
+    }
+  }
+  const nData = new Uint8Array(size * size * 4);
+  const rData = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const ym = (y - 1 + size) % size;
+    const yp = (y + 1) % size;
+    for (let x = 0; x < size; x++) {
+      const xm = (x - 1 + size) % size;
+      const xp = (x + 1) % size;
+      const dx = (heights[y * size + xp] - heights[y * size + xm]) * 0.5 * strength;
+      const dy = (heights[yp * size + x] - heights[ym * size + x]) * 0.5 * strength;
+      let nx = -dx;
+      let ny = -dy;
+      let nz = 1.0;
+      const inv = 1 / Math.hypot(nx, ny, nz);
+      nx *= inv;
+      ny *= inv;
+      nz *= inv;
+      const idx = (y * size + x) * 4;
+      nData[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+      nData[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      nData[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      nData[idx + 3] = 255;
+
+      const rv = Math.round(clamp(roughs[y * size + x], 0.25, 0.98) * 255);
+      rData[idx] = rv;
+      rData[idx + 1] = rv;
+      rData[idx + 2] = rv;
+      rData[idx + 3] = 255;
+    }
+  }
+
+  const configure = (tex: THREE.DataTexture): THREE.DataTexture => {
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(repeatX, repeatY);
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  return {
+    normalMap: configure(new THREE.DataTexture(nData, size, size, THREE.RGBAFormat)),
+    roughnessMap: configure(new THREE.DataTexture(rData, size, size, THREE.RGBAFormat)),
+  };
+}
+
+function getLeatherPbrMaps(): ProceduralPbrPair {
+  if (cachedLeatherPbr) return cachedLeatherPbr;
+  const hash = (x: number, y: number): number => {
+    const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+    return h - Math.floor(h);
+  };
+  cachedLeatherPbr = createTiledPbrPair(128, 3, 3, 3.0, (u, v, x, y) => {
+    const uR = u * Math.PI * 2;
+    const vR = v * Math.PI * 2;
+    // Fine pebbled Arabian saddle-leather grain + subtle crease variation
+    const pebble =
+      Math.sin(uR * 18 + Math.cos(vR * 14) * 1.1) * Math.cos(vR * 18 - Math.sin(uR * 12) * 0.9) * 0.35;
+    const pore = (hash(x, y) - 0.5) * 0.28;
+    const crease = Math.sin(uR * 4 + vR * 2) * 0.14;
+    const h = pebble + pore + crease;
+    return { h, rough: clamp(0.64 - h * 0.18, 0.44, 0.86) };
+  });
+  return cachedLeatherPbr;
+}
+
+function getHorseCoatPbrMaps(): ProceduralPbrPair {
+  if (cachedHorseCoatPbr) return cachedHorseCoatPbr;
+  const hash = (x: number, y: number): number => {
+    const h = Math.sin(x * 91.3 + y * 241.9) * 43758.5453;
+    return h - Math.floor(h);
+  };
+  cachedHorseCoatPbr = createTiledPbrPair(128, 5, 5, 2.2, (u, v, x, y) => {
+    const uR = u * Math.PI * 2;
+    const vR = v * Math.PI * 2;
+    // Fine directional silky coat hair strands (gives Akhal-Teke horses their iconic golden sheen!)
+    const strand = Math.sin(vR * 36 + Math.sin(uR * 6) * 0.6) * 0.28 + Math.cos(uR * 10 + vR * 24) * 0.14;
+    const micro = (hash(x, y) - 0.5) * 0.18;
+    const h = strand + micro;
+    return { h, rough: clamp(0.56 - h * 0.16, 0.38, 0.78) };
+  });
+  return cachedHorseCoatPbr;
+}
+
 // Scratch vectors for zero-allocation per-frame curved rein tube updates
 const reinTmpP = new THREE.Vector3();
 const reinTmpT = new THREE.Vector3();
@@ -257,15 +370,21 @@ function buildHorseBridle(): HorseBridleRig {
   const group = new THREE.Group();
   group.name = 'horse_leather_bridle';
 
+  const leatherPbr = getLeatherPbrMaps();
   const leatherMat = new THREE.MeshStandardMaterial({
     color: '#341b0e',
-    roughness: 0.56,
+    normalMap: leatherPbr.normalMap,
+    normalScale: new THREE.Vector2(0.72, 0.72),
+    roughnessMap: leatherPbr.roughnessMap,
+    roughness: 0.68,
     metalness: 0.08,
+    envMapIntensity: 0.9,
   });
   const brassMat = new THREE.MeshStandardMaterial({
     color: '#c89b44',
-    roughness: 0.34,
-    metalness: 0.76,
+    roughness: 0.28,
+    metalness: 0.84,
+    envMapIntensity: 1.4,
   });
 
   // 1. Noseband (Cavesson) wrapping cleanly around the horse's muzzle bridge (+Y runs poll -> muzzle)
@@ -379,10 +498,15 @@ function createDynamicReinTube(name: string): DynamicReinMesh {
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geo.setIndex(indices);
 
+  const leatherPbr = getLeatherPbrMaps();
   const mat = new THREE.MeshStandardMaterial({
     color: '#381e10',
-    roughness: 0.56,
+    normalMap: leatherPbr.normalMap,
+    normalScale: new THREE.Vector2(0.65, 0.65),
+    roughnessMap: leatherPbr.roughnessMap,
+    roughness: 0.66,
     metalness: 0.08,
+    envMapIntensity: 0.85,
   });
 
   const mesh = new THREE.Mesh(geo, mat);
@@ -458,22 +582,32 @@ function buildCurvedDesertSaddle(): THREE.Group {
   const saddle = new THREE.Group();
   saddle.name = 'curved_desert_leather_saddle';
 
+  const leatherPbr = getLeatherPbrMaps();
   const darkLeatherMat = new THREE.MeshStandardMaterial({
     color: '#3c2011',
-    roughness: 0.58,
+    normalMap: leatherPbr.normalMap,
+    normalScale: new THREE.Vector2(0.8, 0.8),
+    roughnessMap: leatherPbr.roughnessMap,
+    roughness: 0.66,
     metalness: 0.08,
+    envMapIntensity: 0.92,
     side: THREE.DoubleSide,
   });
   const warmLeatherMat = new THREE.MeshStandardMaterial({
     color: '#5a321a',
-    roughness: 0.64,
+    normalMap: leatherPbr.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughnessMap: leatherPbr.roughnessMap,
+    roughness: 0.72,
     metalness: 0.06,
+    envMapIntensity: 0.88,
     side: THREE.DoubleSide,
   });
   const brassMat = new THREE.MeshStandardMaterial({
     color: '#c29642',
-    roughness: 0.35,
-    metalness: 0.72,
+    roughness: 0.28,
+    metalness: 0.82,
+    envMapIntensity: 1.4,
   });
 
   // Curved saddle tree hugging the upper cylindrical arch of the horse's back (aligned along Z)
@@ -549,30 +683,40 @@ function buildArticulatedArabianHorse(spec: HorseCoatSpec): ProceduralHorseVisua
   const bodyPivot = new THREE.Group();
   group.add(bodyPivot);
 
+  const coatPbr = getHorseCoatPbrMaps();
+  const leatherPbr = getLeatherPbrMaps();
   const coatMat = new THREE.MeshStandardMaterial({
     color: spec.coatHex,
-    roughness: 0.72,
-    metalness: 0.04,
+    normalMap: coatPbr.normalMap,
+    normalScale: new THREE.Vector2(0.42, 0.42),
+    roughnessMap: coatPbr.roughnessMap,
+    roughness: 0.68,
+    metalness: 0.06,
+    envMapIntensity: 0.9,
   });
   const maneMat = new THREE.MeshStandardMaterial({
     color: spec.maneHex,
-    roughness: 0.86,
+    roughness: 0.84,
     metalness: 0.02,
   });
   const muzzleMat = new THREE.MeshStandardMaterial({
     color: spec.muzzleHex,
-    roughness: 0.78,
+    roughness: 0.76,
     metalness: 0.04,
   });
   const hoofMat = new THREE.MeshStandardMaterial({
     color: '#1b1816',
-    roughness: 0.55,
-    metalness: 0.12,
+    roughness: 0.52,
+    metalness: 0.14,
   });
   const leatherMat = new THREE.MeshStandardMaterial({
     color: '#4a2815',
-    roughness: 0.62,
+    normalMap: leatherPbr.normalMap,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: leatherPbr.roughnessMap,
+    roughness: 0.68,
     metalness: 0.08,
+    envMapIntensity: 0.88,
   });
   const whiteMat = new THREE.MeshStandardMaterial({
     color: '#f5f0e6',
@@ -922,25 +1066,36 @@ export class DesertHorseSystem {
               n.castShadow = true;
               n.receiveShadow = true;
               n.frustumCulled = false; // Prevent SkinnedMesh bounding-sphere culling glitches
-              // Apply subtle distinct coat tint to cloned main body material only
+              // Upgrade Akhal-Teke coat PBR (fine silky hair normalMap + sheen roughnessMap + distinct coat tint)
               const tintHex = h.spec.glbCoatTintHex;
-              if (tintHex && tintHex.toLowerCase() !== '#ffffff') {
-                const mats = Array.isArray(n.material) ? n.material : [n.material];
-                const nextMats = mats.map((m) => {
-                  if (
-                    m instanceof THREE.MeshStandardMaterial &&
-                    /akhal_teke|coat|body/i.test(m.name) &&
-                    !/eye|hair|tongue/i.test(m.name)
-                  ) {
-                    const copy = m.clone();
+              const coatPbr = getHorseCoatPbrMaps();
+              const mats = Array.isArray(n.material) ? n.material : [n.material];
+              const nextMats = mats.map((m) => {
+                if (
+                  m instanceof THREE.MeshStandardMaterial &&
+                  /akhal_teke|coat|body/i.test(m.name) &&
+                  !/eye|hair|tongue/i.test(m.name)
+                ) {
+                  const copy = m.clone();
+                  if (tintHex && tintHex.toLowerCase() !== '#ffffff') {
                     copy.color.set(tintHex);
-                    copy.needsUpdate = true;
-                    return copy;
                   }
-                  return m;
-                });
-                n.material = Array.isArray(n.material) ? nextMats : nextMats[0];
-              }
+                  if (!copy.normalMap) {
+                    copy.normalMap = coatPbr.normalMap;
+                    copy.normalScale = new THREE.Vector2(0.42, 0.42);
+                  }
+                  if (!copy.roughnessMap) {
+                    copy.roughnessMap = coatPbr.roughnessMap;
+                  }
+                  copy.roughness = 0.64;
+                  copy.metalness = 0.08;
+                  copy.envMapIntensity = 0.96;
+                  copy.needsUpdate = true;
+                  return copy;
+                }
+                return m;
+              });
+              n.material = Array.isArray(n.material) ? nextMats : nextMats[0];
             }
           });
 

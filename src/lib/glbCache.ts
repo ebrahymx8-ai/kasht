@@ -303,6 +303,35 @@ export interface VehicleCustomizationResult {
  * grilles/mirrors/badges (VXR/emblems), tire rubber, and custom Saudi license plates.
  * Clones every mutated material per instance so shared assets and Garage thumbnails never bleed.
  */
+let cachedPaintRoughnessMap: THREE.DataTexture | null = null;
+
+function getVehiclePaintRoughnessMap(): THREE.DataTexture {
+  if (cachedPaintRoughnessMap) return cachedPaintRoughnessMap;
+  const size = 64;
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+      const frac = h - Math.floor(h);
+      // Subtle automotive metallic flake + desert dust micro-roughness variation (0.86..1.0)
+      const rv = Math.round((0.86 + frac * 0.14) * 255);
+      const idx = (y * size + x) * 4;
+      data[idx] = rv;
+      data[idx + 1] = rv;
+      data[idx + 2] = rv;
+      data[idx + 3] = 255;
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(8, 8);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  cachedPaintRoughnessMap = tex;
+  return tex;
+}
+
 export function applyVehicleCustomization(
   root: THREE.Object3D,
   options: VehicleCustomizationOptions,
@@ -421,6 +450,7 @@ export function applyVehicleCustomization(
         cloned.color.set(rimSwatch.hex);
         cloned.metalness = rimSwatch.metalness;
         cloned.roughness = rimSwatch.roughness;
+        cloned.envMapIntensity = 1.3;
         cloned.emissive.setHex(0x000000);
         cloned.emissiveIntensity = 0;
         cloned.needsUpdate = true;
@@ -440,6 +470,7 @@ export function applyVehicleCustomization(
         cloned.color.set('#e6e9ed');
         cloned.metalness = 0.92;
         cloned.roughness = 0.14;
+        cloned.envMapIntensity = 1.55;
         cloned.emissive.setHex(0x000000);
         cloned.emissiveIntensity = 0;
         cloned.needsUpdate = true;
@@ -525,8 +556,12 @@ export function applyVehicleCustomization(
         cloned.color.copy(exteriorColor);
       }
 
-      cloned.roughness = isMatteBlack ? 0.56 : 0.46;
-      cloned.metalness = isMatteBlack ? 0.22 : 0.18;
+      cloned.roughness = isMatteBlack ? 0.44 : 0.34;
+      cloned.metalness = isMatteBlack ? 0.28 : 0.24;
+      if (!cloned.roughnessMap) {
+        cloned.roughnessMap = getVehiclePaintRoughnessMap();
+      }
+      cloned.envMapIntensity = isMatteBlack ? 0.95 : 1.25;
       cloned.emissive.setHex(0x000000);
       cloned.emissiveIntensity = 0;
       cloned.needsUpdate = true;

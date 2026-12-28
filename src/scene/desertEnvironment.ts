@@ -20,6 +20,7 @@ import {
 export interface DesertEnvironment {
   sunLight: THREE.DirectionalLight;
   sunDirection: THREE.Vector3;
+  setScopedMode(isScoped: boolean): void;
   update(time: number, focusX: number, focusZ: number): void;
   dispose(): void;
 }
@@ -48,10 +49,10 @@ export const sandGrassBlend = 0.68;
 export const grassSlopeMax = 0.085;
 /** Primary desert sand texture repeat count across the terrain */
 export const terrainRepeat = 58;
-/** Primary sand & ripple normalMap scale (`1.6–2.4` gives crisp sunlit desert ripples and micro-relief) */
-export const normalScale = 1.95;
+/** Primary sand & ripple normalMap scale (boosted for crisp golden-hour dune relief & micro-displacement) */
+export const normalScale = 2.25;
 /** Terrain bumpMap relief scale combined alongside normalMap for tactile surface grain */
-export const bumpScale = 0.72;
+export const bumpScale = 0.84;
 
 /**
  * Exposed terrain sand multipliers for easy tuning of tiling, height/slope/noise sand-to-grass
@@ -74,17 +75,17 @@ export const SAND_TERRAIN_CONFIG = {
   /** Close-up high-frequency micro-detail repeat multiplier vs. primary repeat (prevents close-up blur) */
   microDetailRepeatMultiplier: 4.6,
   /** Close-up micro-grain normal strength relative to `normalScale` */
-  microDetailNormalStrength: 0.48,
+  microDetailNormalStrength: 0.56,
   /** Master tiling repeat multiplier for primary sand albedo (`1.0` = `terrainRepeat`) */
   tilingRepeatMultiplier: 1.0,
   /** Secondary detail/grass tiling ratio vs. primary albedo (non-integer prevents checkerboard tiling) */
   detailRepeatRatio: 1.37,
   /** Subtle desaturated micro-detail grain strength on sandy dunes (0..0.35) */
-  detailBlendStrength: 0.16,
+  detailBlendStrength: 0.18,
   /** Surface bump relief scale (mirrors `bumpScale`) */
   bumpReliefScale: bumpScale,
   /** Subtle wind-blown desert ripple micro-shading strength across sandy dune slopes */
-  windRippleStrength: 0.06,
+  windRippleStrength: 0.08,
   /** FogExp2 density multiplier (`1.0` = default 0.0048 desert haze) */
   fogDensityMultiplier: 1.0,
   /** Fog & sky horizon tint harmony (`0` = neutral pale haze, `1.0` = full sand-tone harmony) */
@@ -112,10 +113,10 @@ export const SAND_THEME_PRESETS: Record<SandThemeMode, SandThemeConfig> = {
     detailTexturePath: '/textures/sand/forrest_ground_01_diff_1k.jpg',
     fallbackColorHex: '#b67b56',
     textureRepeat: 58,
-    horizonHazeHex: '#dfc4ac',
-    skirtColorHex: '#b98360',
-    hemiGroundHex: '#a87152',
-    dustColorHex: '#ba8260',
+    horizonHazeHex: '#e6c3a1',
+    skirtColorHex: '#bd8560',
+    hemiGroundHex: '#b07550',
+    dustColorHex: '#c28962',
     dustSpriteInnerRgba: 'rgba(208, 152, 114, 0.48)',
     dustSpriteMidRgba: 'rgba(186, 130, 94, 0.22)',
     dustSpriteOuterRgba: 'rgba(170, 116, 82, 0.0)',
@@ -384,22 +385,96 @@ function createNormalMapFromImage(
 }
 
 /**
+ * Generates procedural tileable stratified sandstone PBR normalMap & roughnessMap
+ * so desert boulders & cliff outcrops catch sharp golden-hour grazing sunlight.
+ */
+function createProceduralRockMaps(): {
+  normalMap: THREE.DataTexture;
+  roughnessMap: THREE.DataTexture;
+} {
+  const size = 256;
+  const heights = new Float32Array(size * size);
+  const hash2 = (x: number, y: number): number => {
+    const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+    return h - Math.floor(h);
+  };
+
+  for (let y = 0; y < size; y++) {
+    const v = (y / size) * Math.PI * 2;
+    for (let x = 0; x < size; x++) {
+      const u = (x / size) * Math.PI * 2;
+      // Layered sedimentary sandstone striations + angular fracture crevices + coarse grit
+      const strata =
+        Math.sin(v * 11 + Math.sin(u * 2) * 0.7) * 0.45 +
+        Math.cos(v * 23 + Math.sin(u * 3 + 1.2) * 0.5) * 0.25;
+      const crack = Math.sin(u * 7 + v * 3) * Math.cos(u * 4 - v * 9) * 0.22;
+      const grit = (hash2(x, y) - 0.5) * 0.26;
+      heights[y * size + x] = strata + crack + grit;
+    }
+  }
+
+  const normalData = new Uint8Array(size * size * 4);
+  const roughData = new Uint8Array(size * size * 4);
+  const strength = 3.8;
+
+  for (let y = 0; y < size; y++) {
+    const ym = (y - 1 + size) % size;
+    const yp = (y + 1) % size;
+    for (let x = 0; x < size; x++) {
+      const xm = (x - 1 + size) % size;
+      const xp = (x + 1) % size;
+      const dx = (heights[y * size + xp] - heights[y * size + xm]) * 0.5 * strength;
+      const dy = (heights[yp * size + x] - heights[ym * size + x]) * 0.5 * strength;
+      let nx = -dx;
+      let ny = -dy;
+      let nz = 1.0;
+      const invLen = 1 / Math.hypot(nx, ny, nz);
+      nx *= invLen;
+      ny *= invLen;
+      nz *= invLen;
+
+      const idx = (y * size + x) * 4;
+      normalData[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+      normalData[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      normalData[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      normalData[idx + 3] = 255;
+
+      const rv = Math.round(clamp(0.88 - heights[y * size + x] * 0.14, 0.72, 0.98) * 255);
+      roughData[idx] = rv;
+      roughData[idx + 1] = rv;
+      roughData[idx + 2] = rv;
+      roughData[idx + 3] = 255;
+    }
+  }
+
+  const normalMap = new THREE.DataTexture(normalData, size, size, THREE.RGBAFormat);
+  normalMap.generateMipmaps = true;
+  configureTiledTexture(normalMap, 2.5, false);
+
+  const roughnessMap = new THREE.DataTexture(roughData, size, size, THREE.RGBAFormat);
+  roughnessMap.generateMipmaps = true;
+  configureTiledTexture(roughnessMap, 2.5, false);
+
+  return { normalMap, roughnessMap };
+}
+
+/**
  * Builds a layered, wind-sculpted desert sandstone boulder geometry with:
- * - Horizontal sedimentary stratification bands
+ * - Sharper horizontal sedimentary stratification shelves & wind-carved cliff relief
  * - Natural asymmetrical desert rock crags
  * - Broad grounded base that sinks cleanly into the dune without floating
  * - Warm sun-baked sandstone vertex colors (dark crevice base -> ochre strata -> pale sunlit cap)
  */
 function createSculptedSandstoneGeometry(seed: number): THREE.BufferGeometry {
-  const geo = new THREE.IcosahedronGeometry(1.0, 3);
+  const geo = new THREE.IcosahedronGeometry(1.0, 4);
   const pos = geo.attributes.position as THREE.BufferAttribute;
   const count = pos.count;
   const colors = new Float32Array(count * 3);
 
-  const colBase = new THREE.Color('#6f563f');
-  const colMid = new THREE.Color('#9e7c58');
-  const colStrata = new THREE.Color('#b6926a');
-  const colCap = new THREE.Color('#cbb08b');
+  const colBase = new THREE.Color('#664d37');
+  const colMid = new THREE.Color('#9c7954');
+  const colStrata = new THREE.Color('#bc9468');
+  const colCap = new THREE.Color('#d4b68c');
   const tmp = new THREE.Color();
 
   for (let i = 0; i < count; i++) {
@@ -412,34 +487,34 @@ function createSculptedSandstoneGeometry(seed: number): THREE.BufferGeometry {
     // Broaden lower skirt and gently flatten top like wind-eroded desert sandstone outcrops
     if (y < 0) {
       y *= 0.62;
-      const skirtFlare = 1.0 + Math.abs(y) * 0.24;
+      const skirtFlare = 1.0 + Math.abs(y) * 0.26;
       x *= skirtFlare;
       z *= skirtFlare;
     } else {
-      y = Math.pow(y, 0.88) * 0.92;
+      y = Math.pow(y, 0.86) * 0.93;
     }
 
-    // Horizontal sedimentary strata shelves + organic angular crag displacement
+    // Sharper horizontal sedimentary strata shelves + organic angular cliff crag displacement
     const strata =
-      0.08 * Math.sin(y * 11.5 + seed * 1.7) +
-      0.045 * Math.cos(y * 23.0 + ang * 2.0 + seed);
+      0.105 * Math.sin(y * 12.5 + seed * 1.7) +
+      0.058 * Math.cos(y * 25.0 + ang * 2.0 + seed);
     const crag =
-      0.16 * Math.sin(x * 2.7 + seed * 2.1) * Math.cos(z * 2.4 - seed) +
-      0.09 * Math.cos(x * 5.2 - z * 4.8 + y * 3.1 + seed * 1.3);
+      0.19 * Math.sin(x * 2.8 + seed * 2.1) * Math.cos(z * 2.5 - seed) +
+      0.11 * Math.cos(x * 5.6 - z * 5.1 + y * 3.4 + seed * 1.3);
 
     const radialDisp = 1.0 + strata + crag;
     x *= radialDisp;
     z *= radialDisp;
-    y += crag * 0.22;
+    y += crag * 0.26;
 
     pos.setXYZ(i, x, y, z);
 
     // Stratified desert sandstone shading
     const heightT = clamp((y + 0.55) / 1.45, 0, 1);
-    const band = 0.5 + 0.5 * Math.sin(y * 13.0 + seed * 1.7 + x * 1.2);
+    const band = 0.5 + 0.5 * Math.sin(y * 13.5 + seed * 1.7 + x * 1.2);
     tmp.copy(colBase).lerp(colMid, smoothstep01(heightT * 1.15));
-    tmp.lerp(colStrata, band * 0.42 * heightT);
-    tmp.lerp(colCap, clamp((heightT - 0.58) * 1.4, 0, 0.65));
+    tmp.lerp(colStrata, band * 0.46 * heightT);
+    tmp.lerp(colCap, clamp((heightT - 0.56) * 1.45, 0, 0.7));
 
     colors[i * 3] = tmp.r;
     colors[i * 3 + 1] = tmp.g;
@@ -1341,9 +1416,9 @@ function createWorkshopBuilding(
 }
 
 /**
- * Natural sunlit desert sky gradient dome:
- * Clear arid blue zenith fading smoothly through pale dusty sky into warm sand-haze horizon
- * that matches scene.fog identically (no fiery orange horizon wall).
+ * Golden-hour sunset desert sky gradient dome:
+ * Deep desert cobalt zenith fading smoothly through warm champagne-apricot sky into glowing
+ * golden sand-haze horizon that matches scene.fog seamlessly.
  */
 function createDesertSky(sunDirection: THREE.Vector3, horizonHazeHex: string): THREE.Mesh {
   const skyGeo = new THREE.SphereGeometry(900, 32, 24);
@@ -1353,10 +1428,11 @@ function createDesertSky(sunDirection: THREE.Vector3, horizonHazeHex: string): T
     fog: false,
     uniforms: {
       uSunDir: { value: sunDirection.clone().normalize() },
-      uZenithColor: { value: new THREE.Color('#4a7eb0') },
-      uMidSkyColor: { value: new THREE.Color('#9ec0d8') },
+      uZenithColor: { value: new THREE.Color('#3b6796') },
+      uMidSkyColor: { value: new THREE.Color('#cfb090') },
       uHorizonColor: { value: new THREE.Color(horizonHazeHex) },
-      uSunColor: { value: new THREE.Color('#fff9eb') },
+      uSunColor: { value: new THREE.Color('#ffe5b8') },
+      uWarmGlowColor: { value: new THREE.Color('#f4a866') },
     },
     vertexShader: /* glsl */ `
       varying vec3 vWorldDir;
@@ -1372,21 +1448,23 @@ function createDesertSky(sunDirection: THREE.Vector3, horizonHazeHex: string): T
       uniform vec3 uMidSkyColor;
       uniform vec3 uHorizonColor;
       uniform vec3 uSunColor;
+      uniform vec3 uWarmGlowColor;
       varying vec3 vWorldDir;
 
       void main() {
         vec3 dir = normalize(vWorldDir);
-        // Smooth vertical gradient; everything at/below equator matches FogExp2 seamlessly
         float h = clamp(dir.y, 0.0, 1.0);
-        vec3 col = mix(uHorizonColor, uMidSkyColor, smoothstep(0.015, 0.28, h));
-        col = mix(col, uZenithColor, smoothstep(0.22, 0.85, h));
+        vec3 col = mix(uHorizonColor, uMidSkyColor, smoothstep(0.015, 0.24, h));
+        col = mix(col, uZenithColor, smoothstep(0.18, 0.82, h));
 
-        // Subtle atmospheric Mie scatter around the sun (restrained pale warmth, never fiery)
+        // Golden-hour sunset atmospheric Mie scatter & glowing horizon band toward the sun
         float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-        float aboveHorizon = smoothstep(-0.02, 0.14, dir.y);
-        col = mix(col, uSunColor, pow(sunDot, 10.0) * 0.16 * aboveHorizon);
-        col += uSunColor * pow(sunDot, 220.0) * 0.42 * aboveHorizon;
-        col += uSunColor * smoothstep(0.9991, 0.9997, sunDot) * 0.9 * aboveHorizon;
+        float aboveHorizon = smoothstep(-0.04, 0.14, dir.y);
+        float horizonBand = exp(-abs(dir.y) * 5.2);
+        col = mix(col, uWarmGlowColor, pow(sunDot, 3.0) * 0.32 * horizonBand);
+        col = mix(col, uSunColor, pow(sunDot, 12.0) * 0.24 * aboveHorizon);
+        col += uSunColor * pow(sunDot, 180.0) * 0.58 * aboveHorizon;
+        col += uSunColor * smoothstep(0.9989, 0.9997, sunDot) * 1.15 * aboveHorizon;
 
         gl_FragColor = vec4(col, 1.0);
       }
@@ -1398,7 +1476,135 @@ function createDesertSky(sunDirection: THREE.Vector3, horizonHazeHex: string): T
   return mesh;
 }
 
-export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
+/**
+ * Generates a golden-hour sunset PMREM environment map via PMREMGenerator so PBR vehicle bodies,
+ * chrome grilles/mirrors, horse coats, leather saddles, and sand catch realistic sky/sunset reflections.
+ */
+function createGoldenHourPmrem(
+  renderer: THREE.WebGLRenderer,
+  sunDirection: THREE.Vector3,
+  horizonHazeHex: string,
+): THREE.WebGLRenderTarget | null {
+  try {
+    const pmremGen = new THREE.PMREMGenerator(renderer);
+    pmremGen.compileEquirectangularShader();
+
+    const envScene = new THREE.Scene();
+    const envSky = createDesertSky(sunDirection, horizonHazeHex);
+    envSky.scale.setScalar(0.1);
+    envScene.add(envSky);
+
+    // Warm sunlit desert floor hemisphere bounce inside the environment probe
+    const bounceGeo = new THREE.SphereGeometry(60, 16, 12, 0, Math.PI * 2, Math.PI * 0.5, Math.PI * 0.5);
+    const bounceMat = new THREE.MeshBasicMaterial({
+      color: '#b87f56',
+      side: THREE.BackSide,
+    });
+    const bounceMesh = new THREE.Mesh(bounceGeo, bounceMat);
+    envScene.add(bounceMesh);
+
+    // Bright golden sun disc key light source for crisp automotive/chrome specular highlights
+    const sunOrbGeo = new THREE.SphereGeometry(6.5, 16, 12);
+    const sunOrbMat = new THREE.MeshBasicMaterial({ color: '#fff1d0' });
+    const sunOrb = new THREE.Mesh(sunOrbGeo, sunOrbMat);
+    sunOrb.position.copy(sunDirection).multiplyScalar(55);
+    envScene.add(sunOrb);
+
+    const envRT = pmremGen.fromScene(envScene, 0.035);
+
+    envSky.geometry.dispose();
+    (envSky.material as THREE.Material).dispose();
+    bounceGeo.dispose();
+    bounceMat.dispose();
+    sunOrbGeo.dispose();
+    sunOrbMat.dispose();
+    pmremGen.dispose();
+
+    return envRT;
+  } catch (err) {
+    console.warn('[desert-offroad] Procedural golden-hour PMREM unavailable; using fallback lights:', err);
+    return null;
+  }
+}
+
+/**
+ * Layer 4 Volumetric Light: Subtle sun-aligned atmospheric haze & crepuscular god-rays dome
+ * clamped strictly so terrain, vehicles, wildlife, and `منظار` scope optics stay crystal clear.
+ */
+function createVolumetricSunHaze(sunDirection: THREE.Vector3): {
+  mesh: THREE.Mesh;
+  uniforms: {
+    uSunDir: { value: THREE.Vector3 };
+    uTime: { value: number };
+    uStrength: { value: number };
+  };
+} {
+  const geo = new THREE.SphereGeometry(780, 32, 20);
+  const uniforms = {
+    uSunDir: { value: sunDirection.clone().normalize() },
+    uTime: { value: 0 },
+    uStrength: { value: 1.0 },
+  };
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    transparent: true,
+    depthWrite: false,
+    fog: false,
+    blending: THREE.AdditiveBlending,
+    uniforms,
+    vertexShader: /* glsl */ `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uSunDir;
+      uniform float uTime;
+      uniform float uStrength;
+      varying vec3 vDir;
+
+      void main() {
+        vec3 dir = normalize(vDir);
+        vec3 sDir = normalize(uSunDir);
+        float sunCos = max(dot(dir, sDir), 0.0);
+
+        // Build tangent basis around sun direction to project gentle volumetric god-ray shafts
+        vec3 upRef = vec3(0.0, 1.0, 0.0);
+        vec3 sRight = normalize(cross(upRef, sDir));
+        vec3 sUp = cross(sDir, sRight);
+        float lx = dot(dir, sRight);
+        float ly = dot(dir, sUp);
+        float rayAng = atan(ly, lx);
+
+        float shaftA = 0.5 + 0.5 * sin(rayAng * 9.0 + uTime * 0.14);
+        float shaftB = 0.5 + 0.5 * sin(rayAng * 17.0 - uTime * 0.09 + 1.4);
+        float shafts = mix(0.62, 1.0, shaftA * 0.65 + shaftB * 0.35);
+
+        float aboveGround = smoothstep(-0.04, 0.22, dir.y);
+        float lowHaze = exp(-max(dir.y, 0.0) * 4.5);
+        float rayGlow = pow(sunCos, 6.0) * shafts * 0.115 * aboveGround;
+        float coreHaze = pow(sunCos, 24.0) * 0.09 * aboveGround;
+        float dustBloom = pow(sunCos, 3.0) * lowHaze * 0.055;
+
+        float intensity = clamp((rayGlow + coreHaze + dustBloom) * uStrength, 0.0, 0.18);
+        vec3 warmCol = mix(vec3(0.96, 0.72, 0.44), vec3(1.0, 0.90, 0.70), pow(sunCos, 8.0));
+        gl_FragColor = vec4(warmCol * intensity, intensity);
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 3;
+  return { mesh, uniforms };
+}
+
+export function createDesertEnvironment(
+  scene: THREE.Scene,
+  renderer?: THREE.WebGLRenderer,
+): DesertEnvironment {
   const disposables: Array<{ dispose(): void }> = [];
   let isDisposed = false;
   const sandTheme = getActiveSandTheme();
@@ -1408,23 +1614,37 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
   const primaryRepeat = Math.max(8, baseThemeRepeat * SAND_TERRAIN_CONFIG.tilingRepeatMultiplier);
   const detailRepeat = primaryRepeat * SAND_TERRAIN_CONFIG.detailRepeatRatio;
 
-  // Natural mid-afternoon / late-afternoon desert sun (~26 deg elevation) for crisp dune relief without harsh glare
-  const sunDirection = new THREE.Vector3(-0.74, 0.46, -0.49).normalize();
+  // Cinematic Golden-Hour / Sunset desert sun (~18 deg elevation) for rich dune shadows & warm rim highlights
+  const sunDirection = new THREE.Vector3(-0.78, 0.31, -0.54).normalize();
 
-  // Matching FogExp2 & background so distant dunes dissolve organically into desert horizon haze
-  scene.fog = new THREE.FogExp2(harmonizedFogHex, 0.0048 * SAND_TERRAIN_CONFIG.fogDensityMultiplier);
+  // Matching FogExp2 & background so distant dunes dissolve organically into golden desert horizon haze
+  scene.fog = new THREE.FogExp2(harmonizedFogHex, 0.0046 * SAND_TERRAIN_CONFIG.fogDensityMultiplier);
   scene.background = new THREE.Color(harmonizedFogHex);
 
-  // Sky dome
+  // Layer 3: Golden-Hour Sunset PMREM Environment Map (with safe WebGL fallback)
+  if (renderer) {
+    const envRT = createGoldenHourPmrem(renderer, sunDirection, harmonizedFogHex);
+    if (envRT) {
+      scene.environment = envRT.texture;
+      disposables.push(envRT);
+    }
+  }
+
+  // Sky dome + Layer 4 subtle sun-aligned volumetric atmospheric haze / god-rays
   const skyMesh = createDesertSky(sunDirection, harmonizedFogHex);
   scene.add(skyMesh);
   disposables.push(skyMesh.geometry, skyMesh.material as THREE.Material);
 
-  // Balanced desert daylight: cool sky fill into dune shadow troughs + warm sand ground bounce
-  const hemiLight = new THREE.HemisphereLight('#c8dff2', sandTheme.hemiGroundHex, 0.94);
+  const volumetricHaze = createVolumetricSunHaze(sunDirection);
+  scene.add(volumetricHaze.mesh);
+  disposables.push(volumetricHaze.mesh.geometry, volumetricHaze.mesh.material as THREE.Material);
+  let targetVolumetricStrength = 1.0;
+
+  // Golden-hour balanced lighting: cool twilight-sky shadow fill + warm terracotta sand bounce
+  const hemiLight = new THREE.HemisphereLight('#a8c8e8', sandTheme.hemiGroundHex, 0.86);
   scene.add(hemiLight);
 
-  const sunLight = new THREE.DirectionalLight('#fff5e0', 1.85);
+  const sunLight = new THREE.DirectionalLight('#ffe4bd', 2.15);
   sunLight.castShadow = true;
   sunLight.shadow.mapSize.set(2048, 2048);
   sunLight.shadow.camera.near = 10;
@@ -1440,9 +1660,9 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
   scene.add(sunLight);
   scene.add(sunLight.target);
 
-  // Procedural Dune Terrain Mesh (height directly linked to src/lib/terrain.ts & vehiclePhysics.ts)
+  // Procedural Dune Terrain Mesh (higher 240x240 vertex density linked 1:1 to src/lib/terrain.ts)
   const terrainSize = WORLD_RADIUS * 2 + 40;
-  const segments = 200;
+  const segments = 240;
   const terrainGeo = new THREE.PlaneGeometry(terrainSize, terrainSize, segments, segments);
   terrainGeo.rotateX(-Math.PI / 2);
 
@@ -1490,17 +1710,17 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
   disposables.push(proceduralSandMaps.normalMap, proceduralSandMaps.roughnessMap);
 
   // Tactile desert sand PBR material: varied roughnessMap + crisp normalMap + bumpMap relief
-  // lets directional sunlight carve dune crests, wind ripples, ground grit, and tire ruts.
+  // + golden-hour HDRI fill lets directional sunlight carve dune crests, wind ripples, ground grit, and tire ruts.
   const terrainMat = new THREE.MeshPhysicalMaterial({
     color: sandTheme.primaryTexturePath ? '#ffffff' : sandTheme.fallbackColorHex,
     vertexColors: true,
     normalMap: proceduralSandMaps.normalMap,
     normalScale: new THREE.Vector2(SAND_TERRAIN_CONFIG.normalScale, SAND_TERRAIN_CONFIG.normalScale),
     roughnessMap: proceduralSandMaps.roughnessMap,
-    roughness: 0.94,
+    roughness: 0.92,
     metalness: 0.0,
-    specularIntensity: 0.26,
-    envMapIntensity: 0.2,
+    specularIntensity: 0.34,
+    envMapIntensity: 0.42,
   });
 
   // Neutral 1x1 placeholder textures so custom samplers are always valid on frame 1
@@ -1644,7 +1864,7 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
         // Keep grass/ground flats slightly more matte while sunlit dune ripple crests carve crisp highlights
-        roughnessFactor = clamp(mix(roughnessFactor, roughnessFactor + 0.06, kashtGrassWeight), 0.62, 0.96);`,
+        roughnessFactor = clamp(mix(roughnessFactor, roughnessFactor + 0.07, kashtGrassWeight), 0.58, 0.96);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
@@ -1968,13 +2188,18 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
     createSculptedSandstoneGeometry(4.7),
     createSculptedSandstoneGeometry(9.2),
   ];
+  const rockPbrMaps = createProceduralRockMaps();
+  disposables.push(rockPbrMaps.normalMap, rockPbrMaps.roughnessMap);
   const rockMat = new THREE.MeshPhysicalMaterial({
     color: '#ffffff',
     vertexColors: true,
-    roughness: 0.96,
+    normalMap: rockPbrMaps.normalMap,
+    normalScale: new THREE.Vector2(1.65, 1.65),
+    roughnessMap: rockPbrMaps.roughnessMap,
+    roughness: 0.94,
     metalness: 0.0,
-    specularIntensity: 0.05,
-    envMapIntensity: 0.12,
+    specularIntensity: 0.14,
+    envMapIntensity: 0.36,
   });
   const shadowDecalTex = createRockContactShadowTexture();
   const shadowDecalMat = new THREE.MeshBasicMaterial({
@@ -2026,6 +2251,10 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
   return {
     sunLight,
     sunDirection,
+    setScopedMode(isScoped: boolean) {
+      targetVolumetricStrength = isScoped ? 0.0 : 1.0;
+      volumetricHaze.mesh.visible = !isScoped;
+    },
     update(time: number, focusX: number, focusZ: number) {
       const safeX = Number.isFinite(focusX) ? focusX : 0;
       const safeZ = Number.isFinite(focusZ) ? focusZ : 0;
@@ -2042,6 +2271,10 @@ export function createDesertEnvironment(scene: THREE.Scene): DesertEnvironment {
       sunLight.target.updateMatrixWorld();
 
       skyMesh.position.set(safeX, 0, safeZ);
+      volumetricHaze.mesh.position.set(safeX, 0, safeZ);
+      volumetricHaze.uniforms.uTime.value = time;
+      volumetricHaze.uniforms.uStrength.value +=
+        (targetVolumetricStrength - volumetricHaze.uniforms.uStrength.value) * 0.18;
       workshop.update(time);
       if (huntingKiosk) {
         try {
