@@ -21,6 +21,10 @@ export interface ControlCallbacks {
   onHuntingInteract(): void;
   onInteractKiosk(): boolean;
   onOpenMultiplayer(): void;
+  onToggleVehicleDrawer?(): void;
+  onCycleHeadlights?(): void;
+  onToggleBlinker?(mode: 'left' | 'right' | 'hazard'): void;
+  onTogglePanel?(panel: 'hood' | 'trunk' | 'doorFL' | 'doorFR'): void;
   isOnFoot(): boolean;
   canAdjustOwnTiresOnFoot(): boolean;
   isModalOpen(): boolean;
@@ -376,6 +380,24 @@ export class InputController {
         }
       } else if (code === 'KeyC') {
         this.callbacks.onCycleCamera();
+      } else if (code === 'KeyK') {
+        this.callbacks.onToggleVehicleDrawer?.();
+      } else if (code === 'KeyN') {
+        this.callbacks.onCycleHeadlights?.();
+      } else if (code === 'BracketLeft') {
+        this.callbacks.onToggleBlinker?.('left');
+      } else if (code === 'BracketRight') {
+        this.callbacks.onToggleBlinker?.('right');
+      } else if (code === 'KeyB') {
+        this.callbacks.onToggleBlinker?.('hazard');
+      } else if (code === 'KeyO') {
+        this.callbacks.onTogglePanel?.('hood');
+      } else if (code === 'KeyP') {
+        this.callbacks.onTogglePanel?.('trunk');
+      } else if (code === 'KeyU') {
+        this.callbacks.onTogglePanel?.('doorFL');
+      } else if (code === 'KeyI') {
+        this.callbacks.onTogglePanel?.('doorFR');
       } else if (code === 'Digit1' && this.callbacks.isOnFoot()) {
         this.callbacks.onSelectWeapon('shotgun');
       } else if (code === 'Digit2' && this.callbacks.isOnFoot()) {

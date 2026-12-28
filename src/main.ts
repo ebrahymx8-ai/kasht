@@ -425,6 +425,13 @@ function bootstrap(): void {
   const resetRig = (): void => {
     // Full reset back to starting desert basin (R)
     exitCanvasPointerLock();
+    doorAnim = null;
+    rig.setAccessoryState({
+      hoodOpen: false,
+      trunkOpen: false,
+      doorFLOpen: false,
+      doorFROpen: false,
+    });
     horseSystem?.forceDismount();
     onFoot.forceEnterVehicle();
     towSystem.detach();
@@ -497,7 +504,40 @@ function bootstrap(): void {
     return false;
   };
 
+  // Vehicle lighting, blinkers & openable hood/trunk/door toggles + Enter/Exit Door Animation state
+  interface VehicleDoorAnimState {
+    kind: 'entering' | 'exiting';
+    elapsed: number;
+    startPos: THREE.Vector3;
+    doorStandPos: THREE.Vector3;
+    doorHeading: number;
+    seatedApplied: boolean;
+    exitedApplied: boolean;
+  }
+  let doorAnim: VehicleDoorAnimState | null = null;
+  const tmpDoorStand = new THREE.Vector3();
+
+  const handleCycleHeadlights = (): void => {
+    const cur = rig.getAccessoryState().headlights;
+    const next = cur === 'off' ? 'low' : cur === 'low' ? 'high' : 'off';
+    rig.setAccessoryState({ headlights: next });
+  };
+
+  const handleToggleBlinker = (mode: 'left' | 'right' | 'hazard'): void => {
+    const cur = rig.getAccessoryState().blinker;
+    rig.setAccessoryState({ blinker: cur === mode ? 'off' : mode });
+  };
+
+  const handleTogglePanel = (panel: 'hood' | 'trunk' | 'doorFL' | 'doorFR'): void => {
+    const cur = rig.getAccessoryState();
+    if (panel === 'hood') rig.setAccessoryState({ hoodOpen: !cur.hoodOpen });
+    else if (panel === 'trunk') rig.setAccessoryState({ trunkOpen: !cur.trunkOpen });
+    else if (panel === 'doorFL') rig.setAccessoryState({ doorFLOpen: !cur.doorFLOpen });
+    else if (panel === 'doorFR') rig.setAccessoryState({ doorFROpen: !cur.doorFROpen });
+  };
+
   const handleToggleOnFoot = (): void => {
+    if (doorAnim) return;
     // 0. If currently riding a horse, V cleanly dismounts onto the ground beside the horse
     if (horseSystem?.isMounted()) {
       handleToggleHorseMount();
@@ -523,28 +563,49 @@ function bootstrap(): void {
       }
     }
 
-    const toggled = onFoot.toggle(physics.state);
-    if (toggled) {
+    // 4. Cinematic Enter & Exit Door Animation for local player's vehicle
+    if (!onFoot.state.active) {
+      // Exiting vehicle: allow only when stopped/slow and upright
+      if (physics.state.speedKmh > 7.5 || physics.state.flipped) return;
       towSystem.setButtonServiceActive(false);
-      if (onFoot.state.active) {
-        footYaw = onFoot.state.heading;
-        footAimPitch = 0;
-        lastFreeCursorX = null;
-        lastFreeCursorY = null;
-        onFoot.setAimYaw(footYaw);
-        onFoot.setAimPitch(footAimPitch);
-        if (weaponSystem) {
-          onFoot.setActiveWeapon(weaponSystem.getActiveWeapon());
-        }
-      } else {
-        exitCanvasPointerLock();
-        cameraYaw = footYaw;
-        userOrbitYaw = 0;
-        lastFreeCursorX = null;
-        lastFreeCursorY = null;
-        weaponSystem?.exitScope();
-      }
+      rig.getDriverDoorWorldStandPos(tmpDoorStand);
+      const standY = sampleDriveableHeight(tmpDoorStand.x, tmpDoorStand.z);
+      doorAnim = {
+        kind: 'exiting',
+        elapsed: 0,
+        startPos: new THREE.Vector3(
+          physics.state.position.x,
+          standY,
+          physics.state.position.z,
+        ),
+        doorStandPos: new THREE.Vector3(tmpDoorStand.x, standY, tmpDoorStand.z),
+        doorHeading: physics.state.heading,
+        seatedApplied: false,
+        exitedApplied: false,
+      };
+      rig.setAccessoryState({ doorFLOpen: true });
+      return;
     }
+
+    // Entering vehicle: must be within re-enter range
+    if (!onFoot.state.canReenterVehicle) return;
+    exitCanvasPointerLock();
+    weaponSystem?.exitScope();
+    towSystem.setButtonServiceActive(false);
+    lastFreeCursorX = null;
+    lastFreeCursorY = null;
+    rig.getDriverDoorWorldStandPos(tmpDoorStand);
+    const standY = sampleDriveableHeight(tmpDoorStand.x, tmpDoorStand.z);
+    doorAnim = {
+      kind: 'entering',
+      elapsed: 0,
+      startPos: new THREE.Vector3(onFoot.state.x, onFoot.state.y, onFoot.state.z),
+      doorStandPos: new THREE.Vector3(tmpDoorStand.x, standY, tmpDoorStand.z),
+      doorHeading: physics.state.heading,
+      seatedApplied: false,
+      exitedApplied: false,
+    };
+    rig.setAccessoryState({ doorFLOpen: true });
   };
 
   const selectActiveWeapon = (id: import('./lib/progression.ts').WeaponId): void => {
@@ -784,6 +845,10 @@ function bootstrap(): void {
     },
     onInteractKiosk: handleInteractKiosk,
     onOpenMultiplayer: handleOpenMultiplayer,
+    onToggleVehicleDrawer: () => hud.toggleVehicleDrawer(),
+    onCycleHeadlights: handleCycleHeadlights,
+    onToggleBlinker: handleToggleBlinker,
+    onTogglePanel: handleTogglePanel,
     isOnFoot: () => onFoot.state.active && !horseSystem?.isMounted(),
     canAdjustOwnTiresOnFoot: () =>
       onFoot.state.active &&
@@ -814,6 +879,9 @@ function bootstrap(): void {
     onToggleHorseMount: () => {
       handleToggleHorseMount();
     },
+    onCycleHeadlights: handleCycleHeadlights,
+    onToggleBlinker: handleToggleBlinker,
+    onTogglePanel: handleTogglePanel,
   });
 
   // PWA install prompt support ("تثبيت كاشت")
@@ -977,7 +1045,64 @@ function bootstrap(): void {
         ? inputController.getHorseInput()
         : { moveZ: 0, steer: 0, sprint: false };
 
-    if (ridingPose) {
+    if (doorAnim) {
+      // Advance smooth enter/exit door animation sequence
+      doorAnim.elapsed += frameDt;
+      if (doorAnim.kind === 'entering') {
+        if (doorAnim.elapsed < 0.36) {
+          // Step smoothly toward the open driver door
+          const t = clamp(doorAnim.elapsed / 0.36, 0, 1);
+          const sx = doorAnim.startPos.x + (doorAnim.doorStandPos.x - doorAnim.startPos.x) * t;
+          const sz = doorAnim.startPos.z + (doorAnim.doorStandPos.z - doorAnim.startPos.z) * t;
+          const sy = sampleDriveableHeight(sx, sz);
+          const faceYaw = Math.atan2(
+            -(physics.state.position.x - sx),
+            -(physics.state.position.z - sz),
+          );
+          onFoot.setDoorTransitionPose(sx, sy, sz, faceYaw, 0.82, frameDt);
+        } else {
+          if (!doorAnim.seatedApplied) {
+            doorAnim.seatedApplied = true;
+            onFoot.forceEnterVehicle();
+            cameraYaw = physics.state.heading;
+            userOrbitYaw = 0;
+            rig.setAccessoryState({ doorFLOpen: false });
+          }
+          if (doorAnim.elapsed >= 0.72) {
+            doorAnim = null;
+          }
+        }
+      } else {
+        // Exiting vehicle: open door -> step out beside door -> close door
+        if (doorAnim.elapsed >= 0.3 && doorAnim.elapsed < 0.64) {
+          const t = clamp((doorAnim.elapsed - 0.3) / 0.34, 0, 1);
+          const sillX = doorAnim.startPos.x + (doorAnim.doorStandPos.x - doorAnim.startPos.x) * (0.45 + 0.55 * t);
+          const sillZ = doorAnim.startPos.z + (doorAnim.doorStandPos.z - doorAnim.startPos.z) * (0.45 + 0.55 * t);
+          const sillY = sampleDriveableHeight(sillX, sillZ);
+          onFoot.setDoorTransitionPose(sillX, sillY, sillZ, doorAnim.doorHeading, 0.72, frameDt);
+        } else if (doorAnim.elapsed >= 0.64 && !doorAnim.exitedApplied) {
+          doorAnim.exitedApplied = true;
+          const standY = sampleDriveableHeight(doorAnim.doorStandPos.x, doorAnim.doorStandPos.z);
+          onFoot.placeOnGround(
+            doorAnim.doorStandPos.x,
+            standY,
+            doorAnim.doorStandPos.z,
+            doorAnim.doorHeading,
+          );
+          footYaw = doorAnim.doorHeading;
+          footAimPitch = 0;
+          lastFreeCursorX = null;
+          lastFreeCursorY = null;
+          onFoot.setAimYaw(footYaw);
+          onFoot.setAimPitch(footAimPitch);
+          if (weaponSystem) {
+            onFoot.setActiveWeapon(weaponSystem.getActiveWeapon());
+          }
+          rig.setAccessoryState({ doorFLOpen: false });
+          doorAnim = null;
+        }
+      }
+    } else if (ridingPose) {
       onFoot.setSeatedInRemoteVehicle(
         ridingPose.seatPos,
         ridingPose.vehicleQuat,
@@ -1015,10 +1140,10 @@ function bootstrap(): void {
       physics.setExternalForce(0, 0);
     }
 
-    // Keep vehicle firmly parked with zero drift while player is outside on foot or browsing Garage/Shop
+    // Keep vehicle firmly parked with zero drift while player is outside on foot, animating door, or browsing Garage/Shop
     try {
       const vehicleInput =
-        onFoot.state.active || isAnyModalOpen()
+        onFoot.state.active || Boolean(doorAnim) || isAnyModalOpen()
           ? { throttle: 0, reverse: 0, steer: 0, brake: true, digging: false }
           : inputController.getVehicleInput();
       physics.update(frameDt, vehicleInput);
@@ -1085,7 +1210,7 @@ function bootstrap(): void {
     // 2. Update local vehicle rig BEFORE multiplayer so remote passengers riding in our car
     //    and our own local seated driver lock directly to this exact frame's world matrix
     try {
-      rig.update(state);
+      rig.update(state, frameDt, elapsedSeconds);
     } catch (err) {
       logSubsystemError('tick-rig', 'OffroadRig.update failed:', err);
     }
@@ -1120,7 +1245,9 @@ function bootstrap(): void {
     }
 
     // Keep local player visibly seated in seat 0 inside their own vehicle cabin when driving
-    if (!activeRidingPose && !horseSystem?.isMounted() && !onFoot.state.active) {
+    const isSteppingOutOfDoor =
+      doorAnim !== null && doorAnim.kind === 'exiting' && doorAnim.elapsed >= 0.3;
+    if (!activeRidingPose && !horseSystem?.isMounted() && !onFoot.state.active && !isSteppingOutOfDoor) {
       try {
         onFoot.syncSeatedInLocalVehicle(rig, state.steerAngle);
       } catch (err) {
@@ -1130,6 +1257,7 @@ function bootstrap(): void {
 
     try {
       tireTracks.update(state);
+      sandDust.setScopedMode(Boolean(weaponHud?.scoped));
       sandDust.update(frameDt, state);
     } catch (err) {
       logSubsystemError('tick-effects', 'Effects update failed:', err);
@@ -1438,6 +1566,7 @@ function bootstrap(): void {
     }
 
     try {
+      hud.syncVehicleAccessories(rig.getAccessoryState(), elapsedSeconds);
       hud.update(
         state,
         physics.config,

@@ -19,6 +19,15 @@ import {
   type VehicleCabinLayout,
 } from './cabinOccupant.ts';
 import {
+  buildVehicleLightsRig,
+  buildVehiclePanelsRig,
+  createDefaultAccessoryState,
+  splitMergedGlbWheelsIntoFourCorners,
+  type VehicleAccessoryState,
+  type VehicleLightsRig,
+  type VehiclePanelsRig,
+} from './vehicleAccessories.ts';
+import {
   DEFAULT_INTERIOR_COLOR_ID,
   DEFAULT_PAINT_COLOR_ID,
   DEFAULT_RIM_COLOR_ID,
@@ -74,6 +83,9 @@ export interface OffroadRigVisual {
   setInteriorColor(interiorHex: string): void;
   setRimColor(rim: RimSwatch): void;
   setLicensePlate(plate: SaudiPlateConfig): void;
+  setAccessoryState(partial: Partial<VehicleAccessoryState>): void;
+  getAccessoryState(): VehicleAccessoryState;
+  getDriverDoorWorldStandPos(outPos: THREE.Vector3): THREE.Vector3;
   /** Returns active normalized vehicle bounding radius (meters) for consistent chase camera framing */
   getBoundingRadius(): number;
   /** Computes world-space cabin seat anchor (hip position & vehicle orientation) from vehicle bounds */
@@ -84,7 +96,7 @@ export interface OffroadRigVisual {
   ): { scale: number; isDriver: boolean };
   /** Returns local Y of the active vehicle's outer roof top for nameplate height */
   getRoofTopLocalY(): number;
-  update(state: VehicleState): void;
+  update(state: VehicleState, dt?: number, elapsedSeconds?: number): void;
   dispose(): void;
 }
 
@@ -682,12 +694,18 @@ function hideMergedWheelMeshes(model: THREE.Object3D): THREE.Box3 | null {
   return foundAny ? mergedBounds : null;
 }
 
-export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
+export function createOffroadRig(
+  config: VehicleConfig,
+  rigOptions?: { enableSpotlights?: boolean },
+): OffroadRigVisual {
+  const enableSpotlights = rigOptions?.enableSpotlights ?? true;
   const root = new THREE.Group();
   root.rotation.order = 'YXZ';
 
   let isDisposed = false;
   let activeLoadToken = 0;
+  let accessoryState: VehicleAccessoryState = createDefaultAccessoryState();
+  let internalClockS = 0;
 
   const computeNeutralHubY = (): number => {
     const staticComp = (config.mass * config.gravity) / (4 * config.springStiffness);
@@ -811,6 +829,19 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
     DEFAULT_SAUDI_PLATE,
     getPaintSwatch(DEFAULT_PAINT_COLOR_ID).hex,
   );
+  const fallbackLights = buildVehicleLightsRig(
+    fallbackGroup,
+    fallbackBounds,
+    null,
+    enableSpotlights,
+  );
+  const fallbackPanels = buildVehiclePanelsRig(
+    fallbackGroup,
+    null,
+    fallbackBounds,
+    getPaintSwatch(DEFAULT_PAINT_COLOR_ID).hex,
+    false,
+  );
 
   const proceduralWheels: ProceduralWheelVisual[] = [];
   const wheelLocal = getWheelLocalPositions(config);
@@ -873,6 +904,8 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
   let glbMountedGroup: THREE.Group | null = null;
   let glbPlates: MountedSaudiPlates | null = null;
   let glbCabinInsert: DetailedCabinVisual | null = null;
+  let glbLights: VehicleLightsRig | null = null;
+  let glbPanels: VehiclePanelsRig | null = null;
   let activeCabinLayout: VehicleCabinLayout = fallbackCabinLayout;
   let activeBoundingRadius = 2.65;
   let mountedNeutralHubY = computeNeutralHubY();
@@ -894,7 +927,9 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
     bodyMat.roughness = paintHex === '#1a1a1a' ? 0.56 : 0.48;
     bodyMat.needsUpdate = true;
     fallbackPlates.updatePatchColor(paintHex);
+    fallbackPanels.setPaintColor(paintHex);
     glbPlates?.updatePatchColor(paintHex);
+    glbPanels?.setPaintColor(paintHex);
     if (glbMountedGroup) {
       applyVehicleCustomization(glbMountedGroup, {
         exteriorHex: currentPaintHex,
@@ -936,6 +971,14 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
   };
 
   const clearCurrentGlb = (): void => {
+    if (glbLights) {
+      glbLights.dispose();
+      glbLights = null;
+    }
+    if (glbPanels) {
+      glbPanels.dispose();
+      glbPanels = null;
+    }
     if (glbPlates) {
       glbPlates.dispose();
       glbPlates = null;
@@ -1146,52 +1189,106 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
 
         glbWheels = boundWheels;
       } else {
-        // Fallback 4-corner wheel pivots so merged-wheel GLBs (e.g. Defender 130, 2021 RAM 1500 TRX)
-        // strip baked-in duplicate wheel meshes and render ONE clean unified tire+rim assembly per corner!
-        const mergedWheelBox = hideMergedWheelMeshes(model);
-        const halfTrack = mergedWheelBox
-          ? Math.max(0.76, Math.min(1.12, (mergedWheelBox.max.x - mergedWheelBox.min.x) * 0.5 - 0.17))
-          : config.halfTrack;
-        const wheelRadius = mergedWheelBox
-          ? Math.max(0.38, Math.min(0.47, (mergedWheelBox.max.y - mergedWheelBox.min.y) * 0.5))
-          : config.wheelRadius;
-        const frontZ = mergedWheelBox ? mergedWheelBox.min.z + wheelRadius : config.frontAxleZ;
-        const rearZ = mergedWheelBox ? mergedWheelBox.max.z - wheelRadius : config.rearAxleZ;
-        const hubY = groundContactY + wheelRadius;
+        // Keep ORIGINAL GLB rims & tires on merged-wheel models (e.g. 2021 RAM 1500 TRX & Defender 130)
+        // by splitting the merged wheel meshes into 4 quadrant corners instead of replacing them with flat discs!
+        const splitCorners = splitMergedGlbWheelsIntoFourCorners(
+          stagedGroup,
+          alignGroup,
+          finalBounds,
+        );
 
-        const cornerPositions: Array<[number, number]> = [
-          [-halfTrack, frontZ],
-          [halfTrack, frontZ],
-          [-halfTrack, rearZ],
-          [halfTrack, rearZ],
-        ];
-        const fallbackBound: (GlbWheelVisual | null)[] = [null, null, null, null];
-        for (let i = 0; i < 4; i++) {
-          const [wx, wz] = cornerPositions[i];
-          const hubGroup = new THREE.Group();
-          hubGroup.position.set(wx, hubY, wz);
-          stagedGroup.add(hubGroup);
+        if (splitCorners && splitCorners.length === 4) {
+          const boundSplit: (GlbWheelVisual | null)[] = [null, null, null, null];
+          for (let i = 0; i < 4; i++) {
+            const sc = splitCorners[i];
+            const size = sc.box.getSize(new THREE.Vector3());
+            const radius = Math.max(0.34, size.y * 0.5);
 
-          const steerPivot = new THREE.Group();
-          hubGroup.add(steerPivot);
+            const hubGroup = new THREE.Group();
+            hubGroup.position.copy(sc.center);
+            stagedGroup.add(hubGroup);
 
-          const spinPivot = new THREE.Group();
-          steerPivot.add(spinPivot);
+            const steerPivot = new THREE.Group();
+            hubGroup.add(steerPivot);
 
-          const wheelMesh = buildOffroadWheel(wheelRadius, 0.34, wheelMats);
-          spinPivot.add(wheelMesh);
+            const spinPivot = new THREE.Group();
+            steerPivot.add(spinPivot);
 
-          fallbackBound[i] = {
-            hubGroup,
-            steerPivot,
-            spinPivot,
-            baseHubY: hubY,
-            wheelRadius,
-            isFront: i < 2,
-          };
+            for (const slicedMesh of sc.meshes) {
+              // Offset sliced geometry from stagedGroup space into spinPivot local center
+              slicedMesh.geometry.translate(-sc.center.x, -sc.center.y, -sc.center.z);
+              spinPivot.add(slicedMesh);
+            }
+
+            boundSplit[i] = {
+              hubGroup,
+              steerPivot,
+              spinPivot,
+              baseHubY: sc.center.y,
+              wheelRadius: radius,
+              isFront: i < 2,
+            };
+          }
+          glbWheels = boundSplit;
+        } else {
+          // Last-resort fallback only if a GLB genuinely has zero wheel meshes at all
+          const mergedWheelBox = hideMergedWheelMeshes(model);
+          const halfTrack = mergedWheelBox
+            ? Math.max(0.76, Math.min(1.12, (mergedWheelBox.max.x - mergedWheelBox.min.x) * 0.5 - 0.17))
+            : config.halfTrack;
+          const wheelRadius = mergedWheelBox
+            ? Math.max(0.38, Math.min(0.47, (mergedWheelBox.max.y - mergedWheelBox.min.y) * 0.5))
+            : config.wheelRadius;
+          const frontZ = mergedWheelBox ? mergedWheelBox.min.z + wheelRadius : config.frontAxleZ;
+          const rearZ = mergedWheelBox ? mergedWheelBox.max.z - wheelRadius : config.rearAxleZ;
+          const hubY = groundContactY + wheelRadius;
+
+          const cornerPositions: Array<[number, number]> = [
+            [-halfTrack, frontZ],
+            [halfTrack, frontZ],
+            [-halfTrack, rearZ],
+            [halfTrack, rearZ],
+          ];
+          const fallbackBound: (GlbWheelVisual | null)[] = [null, null, null, null];
+          for (let i = 0; i < 4; i++) {
+            const [wx, wz] = cornerPositions[i];
+            const hubGroup = new THREE.Group();
+            hubGroup.position.set(wx, hubY, wz);
+            stagedGroup.add(hubGroup);
+
+            const steerPivot = new THREE.Group();
+            hubGroup.add(steerPivot);
+
+            const spinPivot = new THREE.Group();
+            steerPivot.add(spinPivot);
+
+            const wheelMesh = buildOffroadWheel(wheelRadius, 0.34, wheelMats);
+            spinPivot.add(wheelMesh);
+
+            fallbackBound[i] = {
+              hubGroup,
+              steerPivot,
+              spinPivot,
+              baseHubY: hubY,
+              wheelRadius,
+              isFront: i < 2,
+            };
+          }
+          glbWheels = fallbackBound;
         }
-        glbWheels = fallbackBound;
       }
+
+      // Mount functional lights/blinkers & openable hood/trunk/doors rig onto the normalized GLB
+      const isPickupModel =
+        resolvedSpec.id === 'ford_f150_raptor' || resolvedSpec.id === 'ram_1500_trx';
+      glbLights = buildVehicleLightsRig(stagedGroup, finalBounds, alignGroup, enableSpotlights);
+      glbPanels = buildVehiclePanelsRig(
+        stagedGroup,
+        alignGroup,
+        finalBounds,
+        currentPaintHex,
+        isPickupModel,
+      );
 
       // Re-apply saved exterior paint, chrome protection, interior upholstery & rim colors after
       // normalization & wheel reparenting so two-tone artifacts never return.
@@ -1219,6 +1316,21 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
     setInteriorColor,
     setRimColor,
     setLicensePlate,
+    setAccessoryState(partial: Partial<VehicleAccessoryState>) {
+      accessoryState = { ...accessoryState, ...partial };
+    },
+    getAccessoryState() {
+      return { ...accessoryState };
+    },
+    getDriverDoorWorldStandPos(outPos: THREE.Vector3) {
+      root.updateMatrixWorld(true);
+      const panels = glbPanels ?? fallbackPanels;
+      panels.getDriverDoorStandLocalPos(outPos);
+      if (glbMountedGroup) {
+        outPos.y += glbMountedGroup.position.y;
+      }
+      return outPos.applyMatrix4(root.matrixWorld);
+    },
     getBoundingRadius() {
       return activeBoundingRadius;
     },
@@ -1243,7 +1355,11 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
       const layout = glbMountedGroup ? activeCabinLayout : fallbackCabinLayout;
       return layout.roofTopY + (glbMountedGroup ? glbMountedGroup.position.y : 0);
     },
-    update(state: VehicleState) {
+    update(state: VehicleState, dt = 1 / 60, elapsedSeconds?: number) {
+      const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 1 / 60;
+      internalClockS = typeof elapsedSeconds === 'number' ? elapsedSeconds : internalClockS + safeDt;
+      const reversing = state.gear === 'R' || state.forwardSpeed < -0.35;
+
       root.position.set(state.position.x, state.position.y, state.position.z);
       root.rotation.y = state.heading;
       root.rotation.x = state.pitch;
@@ -1286,12 +1402,17 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
             0.25;
           glbMountedGroup.position.y = neutralShiftY + Math.max(-0.12, Math.min(0.12, avgOff * 0.55));
         }
+
+        glbLights?.update(accessoryState, state.braking, reversing, internalClockS);
+        glbPanels?.update(accessoryState, safeDt);
         return;
       }
 
       // Fallback procedural rig animation
       const neutralHubY = computeNeutralHubY();
       brakeLightMat.emissiveIntensity = state.braking ? 1.5 : 0.14;
+      fallbackLights.update(accessoryState, state.braking, reversing, internalClockS);
+      fallbackPanels.update(accessoryState, safeDt);
 
       for (let i = 0; i < 4; i++) {
         const wv = proceduralWheels[i];
@@ -1321,6 +1442,8 @@ export function createOffroadRig(config: VehicleConfig): OffroadRigVisual {
     dispose() {
       isDisposed = true;
       clearCurrentGlb();
+      fallbackLights.dispose();
+      fallbackPanels.dispose();
       fallbackPlates.dispose();
       fallbackCabin.dispose();
       fallbackGroup.traverse((obj) => {

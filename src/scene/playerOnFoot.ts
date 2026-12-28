@@ -587,6 +587,7 @@ export class PlayerOnFootController {
 
   /** Places the on-foot player cleanly on the ground at a specific world position (e.g. exiting a friend's car) */
   public placeOnGround(x: number, y: number, z: number, heading: number): void {
+    this.ensurePlayerGlbLoaded();
     this.state.active = true;
     this.state.x = x;
     this.state.y = y;
@@ -599,11 +600,60 @@ export class PlayerOnFootController {
     this.root.position.set(x, y, z);
     this.root.rotation.set(0, heading, 0);
     this.root.visible = true;
+    this.bodyGroup.visible = true;
+    if (this.glbAvatarWrap) {
+      this.glbAvatarWrap.visible = true;
+      this.fallbackMeshGroup.visible = false;
+    }
     configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, false, 1);
     if (this.rigBones && !this.mixer) {
       this.applyNaturalArmAndStridePose(0, 0, true);
     }
     this.weaponRig.setActiveWeapon(this.activeWeaponId, false);
+  }
+
+  /**
+   * Drives a smooth scripted stepping pose beside the open vehicle door during enter/exit animations,
+   * keeping the player mesh strictly visible (`visible = true`, `frustumCulled = false`) and grounded.
+   */
+  public setDoorTransitionPose(
+    x: number,
+    y: number,
+    z: number,
+    heading: number,
+    strideRatio: number,
+    dt: number,
+  ): void {
+    this.ensurePlayerGlbLoaded();
+    this.state.x = x;
+    this.state.y = y;
+    this.state.z = z;
+    this.state.heading = heading;
+    this.isSeatedInCabin = false;
+    this.isMountedOnHorse = false;
+    this.shadowRing.visible = true;
+    this.weaponRig.mountGroup.visible = false;
+    this.root.visible = true;
+    this.bodyGroup.visible = true;
+    if (this.glbAvatarWrap) {
+      this.glbAvatarWrap.visible = true;
+      this.fallbackMeshGroup.visible = false;
+    }
+    this.root.quaternion.identity();
+    this.root.position.set(x, y, z);
+    this.root.rotation.set(0, heading, 0);
+    configureHumanoidBodyForSeat(this.bodyGroup, this.rigBones, false, 1);
+    this.idlePhase += dt;
+    if (strideRatio > 0.05) {
+      this.walkPhase += dt * (7.5 + strideRatio * 3.5);
+    } else {
+      this.walkPhase *= Math.exp(-8 * dt);
+    }
+    if (this.rigBones) {
+      this.applyNaturalArmAndStridePose(strideRatio, this.walkPhase, true);
+    }
+    this.bodyGroup.position.y =
+      strideRatio > 0.05 ? Math.abs(Math.sin(this.walkPhase)) * 0.04 * strideRatio : 0;
   }
 
   /**

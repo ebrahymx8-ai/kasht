@@ -1720,6 +1720,96 @@ kbd {
   box-shadow: 0 0 8px rgba(74, 222, 128, 0.9);
 }
 
+/* Vehicle Headlights, Blinker Indicators & Compact Actions Drawer */
+.hud-signal-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(244, 198, 128, 0.16);
+}
+
+.hud-ind-icon {
+  font-size: 10px;
+  line-height: 1;
+  color: rgba(220, 210, 195, 0.28);
+  transition: color 0.12s ease, text-shadow 0.12s ease;
+}
+
+.hud-ind-icon.is-blink-on {
+  color: #fbbf24;
+  text-shadow: 0 0 8px rgba(251, 191, 36, 0.95);
+}
+
+.hud-ind-light.is-low {
+  color: #fde68a;
+  text-shadow: 0 0 6px rgba(253, 230, 138, 0.8);
+}
+
+.hud-ind-light.is-high {
+  color: #60a5fa;
+  text-shadow: 0 0 9px rgba(96, 165, 250, 0.95);
+}
+
+.veh-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: rgba(14, 12, 10, 0.72);
+  border: 1px solid rgba(244, 198, 128, 0.24);
+}
+
+.veh-drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.veh-drawer-label {
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--accent-gold);
+}
+
+.veh-drawer-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+}
+
+.veh-act-btn {
+  appearance: none;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(244, 198, 128, 0.24);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  font-family: var(--font-arabic);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.veh-act-btn:hover {
+  background: rgba(244, 198, 128, 0.16);
+  border-color: rgba(244, 198, 128, 0.52);
+}
+
+.veh-act-btn.is-active {
+  background: rgba(240, 180, 84, 0.26);
+  border-color: rgba(240, 180, 84, 0.88);
+  color: #fef3c7;
+}
+
 .ride-offer-banner {
   position: fixed;
   bottom: 72px;
@@ -2038,6 +2128,7 @@ html.is-touch-device #hunting-bar {
   #hud .hud-psi-controls .hud-btn,
   #hud #hud-difflock-hint,
   #hud .hud-action-row,
+  #hud .veh-drawer,
   #hud #hud-tow-progress-wrap {
     display: none !important;
   }

@@ -46,6 +46,7 @@ import {
   type VehicleId,
 } from '../lib/vehicles.ts';
 import { createOffroadRig, type OffroadRigVisual } from '../scene/offroadRig.ts';
+import type { VehicleAccessoryState } from '../scene/vehicleAccessories.ts';
 import {
   applyHorseRiderPose,
   applyRelaxedStandingPose,
@@ -143,6 +144,8 @@ export interface MultiplayerPlayerState {
   weaponId: WeaponId;
   isScoped: boolean;
   customization: RemoteCustomization;
+  /** Synced headlights, blinkers/hazards, and openable hood/trunk/doors */
+  accessories?: VehicleAccessoryState;
   vehiclePos: [number, number, number];
   vehicleRot: [number, number, number];
   horseId?: string | null;
@@ -910,7 +913,7 @@ export class MultiplayerManager {
     nameSprite.visible = false;
     this.scene.add(nameSprite);
 
-    const vehicleRig = createOffroadRig(DEFAULT_VEHICLE_CONFIG);
+    const vehicleRig = createOffroadRig(DEFAULT_VEHICLE_CONFIG, { enableSpotlights: false });
     vehicleRig.root.visible = false;
     this.scene.add(vehicleRig.root);
 
@@ -1267,8 +1270,12 @@ export class MultiplayerManager {
       peer.wheelSpin += movedDist / 0.44;
 
       peer.vehicleRig.root.visible = true;
+      if (snap.accessories) {
+        peer.vehicleRig.setAccessoryState(snap.accessories);
+      }
       peer.vehicleRig.update(
         makeSyntheticVehicleState(peer.vehiclePos, peer.vehicleRot, peer.vehicleSteer, peer.wheelSpin),
+        safeDt,
       );
 
       if (snap.mode === 'foot') {
@@ -1496,7 +1503,11 @@ export class MultiplayerManager {
         Math.hypot(vehicleState.velocity.x, vehicleState.velocity.z) > 0.25 ||
         Math.hypot(curX - this.lastSentPos.x, curZ - this.lastSentPos.z) > 0.04;
 
-      const sig = `${localMode}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${horseSync?.horseId ?? ''}|${horseSync?.gait ?? ''}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}`;
+      const acc = this.localVehicleRig?.getAccessoryState();
+      const accSig = acc
+        ? `${acc.headlights}|${acc.blinker}|${acc.hoodOpen ? 1 : 0}${acc.trunkOpen ? 1 : 0}${acc.doorFLOpen ? 1 : 0}${acc.doorFROpen ? 1 : 0}`
+        : '';
+      const sig = `${localMode}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${horseSync?.horseId ?? ''}|${horseSync?.gait ?? ''}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}|${accSig}`;
       const movedEnough =
         Math.hypot(curX - this.lastSentPos.x, curY - this.lastSentPos.y, curZ - this.lastSentPos.z) > 0.035 ||
         Math.abs(Math.atan2(Math.sin(curYaw - this.lastSentYaw), Math.cos(curYaw - this.lastSentYaw))) > 0.025 ||
@@ -1548,6 +1559,7 @@ export class MultiplayerManager {
             rimId,
             plate,
           },
+          ...(acc ? { accessories: acc } : {}),
           vehiclePos: [
             round3(vehicleState.position.x),
             round3(vehicleState.position.y),

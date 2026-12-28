@@ -6,6 +6,7 @@ import type { WeaponId } from '../lib/progression.ts';
 import { clamp } from '../lib/terrain.ts';
 import type { VehicleConfig, VehicleState } from '../lib/vehiclePhysics.ts';
 import type { TowHudState } from '../scene/towSystem.ts';
+import type { VehicleAccessoryState } from '../scene/vehicleAccessories.ts';
 
 export interface WorkshopHudState {
   inWorkshopBay: boolean;
@@ -37,6 +38,9 @@ export interface HudActions {
   onOpenMultiplayer(): void;
   onTogglePassengerRide(): void;
   onToggleHorseMount(): void;
+  onCycleHeadlights(): void;
+  onToggleBlinker(mode: 'left' | 'right' | 'hazard'): void;
+  onTogglePanel(panel: 'hood' | 'trunk' | 'doorFL' | 'doorFR'): void;
 }
 
 export class HudController {
@@ -119,6 +123,21 @@ export class HudController {
   private readonly touchMpBtnEl: HTMLButtonElement | null;
   private readonly touchWeaponsRowEl: HTMLElement | null;
   private readonly touchWpnBtns: Record<WeaponId, HTMLButtonElement | null>;
+  // Vehicle lights, blinkers & openable panels drawer elements
+  private readonly vehDrawerBtnEl: HTMLButtonElement | null;
+  private readonly vehDrawerEl: HTMLElement | null;
+  private readonly indLeftEl: HTMLElement | null;
+  private readonly indRightEl: HTMLElement | null;
+  private readonly indLightsEl: HTMLElement | null;
+  private readonly vehLightsBtnEl: HTMLButtonElement | null;
+  private readonly vehLightsLblEl: HTMLElement | null;
+  private readonly vehHazardBtnEl: HTMLButtonElement | null;
+  private readonly vehBlinkLBtnEl: HTMLButtonElement | null;
+  private readonly vehBlinkRBtnEl: HTMLButtonElement | null;
+  private readonly vehHoodBtnEl: HTMLButtonElement | null;
+  private readonly vehTrunkBtnEl: HTMLButtonElement | null;
+  private readonly vehDoorFLBtnEl: HTMLButtonElement | null;
+  private readonly vehDoorFRBtnEl: HTMLButtonElement | null;
 
   private readonly onAirDownClick: () => void;
   private readonly onAirUpClick: () => void;
@@ -214,6 +233,57 @@ export class HudController {
       air_rifle: document.getElementById('touch-wpn-2') as HTMLButtonElement | null,
       pistol: document.getElementById('touch-wpn-3') as HTMLButtonElement | null,
     };
+    this.vehDrawerBtnEl = document.getElementById('btn-vehicle-drawer') as HTMLButtonElement | null;
+    this.vehDrawerEl = document.getElementById('vehicle-actions-drawer');
+    this.indLeftEl = document.getElementById('hud-ind-left');
+    this.indRightEl = document.getElementById('hud-ind-right');
+    this.indLightsEl = document.getElementById('hud-ind-lights');
+    this.vehLightsBtnEl = document.getElementById('btn-veh-lights') as HTMLButtonElement | null;
+    this.vehLightsLblEl = document.getElementById('lbl-veh-lights');
+    this.vehHazardBtnEl = document.getElementById('btn-veh-hazard') as HTMLButtonElement | null;
+    this.vehBlinkLBtnEl = document.getElementById('btn-veh-blink-l') as HTMLButtonElement | null;
+    this.vehBlinkRBtnEl = document.getElementById('btn-veh-blink-r') as HTMLButtonElement | null;
+    this.vehHoodBtnEl = document.getElementById('btn-veh-hood') as HTMLButtonElement | null;
+    this.vehTrunkBtnEl = document.getElementById('btn-veh-trunk') as HTMLButtonElement | null;
+    this.vehDoorFLBtnEl = document.getElementById('btn-veh-door-fl') as HTMLButtonElement | null;
+    this.vehDoorFRBtnEl = document.getElementById('btn-veh-door-fr') as HTMLButtonElement | null;
+
+    this.vehDrawerBtnEl?.addEventListener('click', () => {
+      this.toggleVehicleDrawer();
+      this.vehDrawerBtnEl?.blur();
+    });
+    this.vehLightsBtnEl?.addEventListener('click', () => {
+      actions.onCycleHeadlights();
+      this.vehLightsBtnEl?.blur();
+    });
+    this.vehHazardBtnEl?.addEventListener('click', () => {
+      actions.onToggleBlinker('hazard');
+      this.vehHazardBtnEl?.blur();
+    });
+    this.vehBlinkLBtnEl?.addEventListener('click', () => {
+      actions.onToggleBlinker('left');
+      this.vehBlinkLBtnEl?.blur();
+    });
+    this.vehBlinkRBtnEl?.addEventListener('click', () => {
+      actions.onToggleBlinker('right');
+      this.vehBlinkRBtnEl?.blur();
+    });
+    this.vehHoodBtnEl?.addEventListener('click', () => {
+      actions.onTogglePanel('hood');
+      this.vehHoodBtnEl?.blur();
+    });
+    this.vehTrunkBtnEl?.addEventListener('click', () => {
+      actions.onTogglePanel('trunk');
+      this.vehTrunkBtnEl?.blur();
+    });
+    this.vehDoorFLBtnEl?.addEventListener('click', () => {
+      actions.onTogglePanel('doorFL');
+      this.vehDoorFLBtnEl?.blur();
+    });
+    this.vehDoorFRBtnEl?.addEventListener('click', () => {
+      actions.onTogglePanel('doorFR');
+      this.vehDoorFRBtnEl?.blur();
+    });
 
     this.mpBtnEl?.addEventListener('click', () => {
       actions.onOpenMultiplayer();
@@ -312,6 +382,41 @@ export class HudController {
 
   public setInstallAvailable(available: boolean): void {
     this.installAppBtn.classList.toggle('hidden', !available);
+  }
+
+  public toggleVehicleDrawer(): void {
+    if (!this.vehDrawerEl) return;
+    const willOpen = this.vehDrawerEl.classList.contains('hidden');
+    this.vehDrawerEl.classList.toggle('hidden', !willOpen);
+    this.vehDrawerBtnEl?.classList.toggle('is-active', willOpen);
+  }
+
+  public syncVehicleAccessories(acc: VehicleAccessoryState, elapsedSeconds: number): void {
+    const blinkOn = Math.floor(elapsedSeconds * 3.0) % 2 === 0;
+    const leftBlink = (acc.blinker === 'left' || acc.blinker === 'hazard') && blinkOn;
+    const rightBlink = (acc.blinker === 'right' || acc.blinker === 'hazard') && blinkOn;
+
+    this.indLeftEl?.classList.toggle('is-blink-on', leftBlink);
+    this.indRightEl?.classList.toggle('is-blink-on', rightBlink);
+    this.indLightsEl?.classList.toggle('is-low', acc.headlights === 'low');
+    this.indLightsEl?.classList.toggle('is-high', acc.headlights === 'high');
+
+    if (this.vehLightsLblEl) {
+      this.vehLightsLblEl.textContent =
+        acc.headlights === 'high'
+          ? 'الأنوار: عالي'
+          : acc.headlights === 'low'
+            ? 'الأنوار: واطي'
+            : 'الأنوار: مطفي';
+    }
+    this.vehLightsBtnEl?.classList.toggle('is-active', acc.headlights !== 'off');
+    this.vehHazardBtnEl?.classList.toggle('is-active', acc.blinker === 'hazard');
+    this.vehBlinkLBtnEl?.classList.toggle('is-active', acc.blinker === 'left');
+    this.vehBlinkRBtnEl?.classList.toggle('is-active', acc.blinker === 'right');
+    this.vehHoodBtnEl?.classList.toggle('is-active', acc.hoodOpen);
+    this.vehTrunkBtnEl?.classList.toggle('is-active', acc.trunkOpen);
+    this.vehDoorFLBtnEl?.classList.toggle('is-active', acc.doorFLOpen);
+    this.vehDoorFRBtnEl?.classList.toggle('is-active', acc.doorFROpen);
   }
 
   public update(

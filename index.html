@@ -254,6 +254,11 @@
       <aside id="hud" dir="rtl" aria-label="كاشت — بيانات المركبة">
         <div class="hud-header">
           <span class="hud-title">كاشت</span>
+          <div class="hud-signal-strip" dir="ltr" aria-label="الأنوار والإشارات">
+            <span id="hud-ind-left" class="hud-ind-icon" title="إشارة يسار">◀</span>
+            <span id="hud-ind-lights" class="hud-ind-icon hud-ind-light" title="الأنوار">☀</span>
+            <span id="hud-ind-right" class="hud-ind-icon" title="إشارة يمين">▶</span>
+          </div>
           <span class="hud-gear-wrap">
             <span class="hud-gear-label">الترس</span>
             <span id="hud-gear" class="hud-badge" dir="ltr">N</span>
@@ -370,12 +375,62 @@
           </button>
         </div>
 
-        <!-- Online Co-op (4 Players) Row -->
+        <!-- Online Co-op (4 Players) & Vehicle Controls Drawer Row -->
         <div class="hud-action-row">
           <button id="btn-multiplayer" class="hud-mp-btn" type="button" title="غرفة أونلاين جماعية حتى 4 لاعبين">
             <span id="hud-mp-label">أونلاين (4 لاعبين)</span>
             <span id="hud-mp-badge" class="mp-dot" aria-hidden="true"></span>
           </button>
+          <button id="btn-vehicle-drawer" class="hud-util-btn" type="button" title="الأنوار، الفلشر، الكبوت، الشنطة والأبواب (K)">
+            <span>تحكم السيارة</span>
+            <kbd dir="ltr">K</kbd>
+          </button>
+        </div>
+
+        <!-- Compact Collapsible Vehicle Actions Drawer (Lights / Blinkers / Hood / Trunk / Doors) -->
+        <div id="vehicle-actions-drawer" class="veh-drawer hidden" dir="rtl" aria-label="تحكم الأنوار والأبواب">
+          <div class="veh-drawer-section">
+            <span class="veh-drawer-label">الأنوار والفلشر</span>
+            <div class="veh-drawer-grid">
+              <button id="btn-veh-lights" class="veh-act-btn" type="button" title="تبديل الأنوار: مطفي / واطي / عالي (N)">
+                <span id="lbl-veh-lights">الأنوار: مطفي</span>
+                <kbd dir="ltr">N</kbd>
+              </button>
+              <button id="btn-veh-hazard" class="veh-act-btn" type="button" title="فلشر الطوارئ (B)">
+                <span>فلشر</span>
+                <kbd dir="ltr">B</kbd>
+              </button>
+              <button id="btn-veh-blink-l" class="veh-act-btn" type="button" title="إشارة يسار ([)">
+                <span>إشارة يسار</span>
+                <kbd dir="ltr">[</kbd>
+              </button>
+              <button id="btn-veh-blink-r" class="veh-act-btn" type="button" title="إشارة يمين (])">
+                <span>إشارة يمين</span>
+                <kbd dir="ltr">]</kbd>
+              </button>
+            </div>
+          </div>
+          <div class="veh-drawer-section">
+            <span class="veh-drawer-label">الأبواب والكبوت والشنطة</span>
+            <div class="veh-drawer-grid">
+              <button id="btn-veh-hood" class="veh-act-btn" type="button" title="فتح / إغلاق الكبوت (O)">
+                <span>الكبوت</span>
+                <kbd dir="ltr">O</kbd>
+              </button>
+              <button id="btn-veh-trunk" class="veh-act-btn" type="button" title="فتح / إغلاق الشنطة (P)">
+                <span>الشنطة</span>
+                <kbd dir="ltr">P</kbd>
+              </button>
+              <button id="btn-veh-door-fl" class="veh-act-btn" type="button" title="فتح / إغلاق باب السائق (U)">
+                <span>باب السائق</span>
+                <kbd dir="ltr">U</kbd>
+              </button>
+              <button id="btn-veh-door-fr" class="veh-act-btn" type="button" title="فتح / إغلاق باب الراكب (I)">
+                <span>باب الراكب</span>
+                <kbd dir="ltr">I</kbd>
+              </button>
+            </div>
+          </div>
         </div>
 
         <!-- Fullscreen & PWA Install Row -->
@@ -438,6 +493,7 @@
         <span><kbd dir="ltr">V</kbd> نزول/ركوب</span>
         <span><kbd dir="ltr">1-3</kbd> أسلحة · <kbd dir="ltr">Z</kbd> منظار · <kbd dir="ltr">H</kbd> التقاط/شنطة</span>
         <span><kbd dir="ltr">G</kbd> الورشة / بيع الصيد</span>
+        <span><kbd dir="ltr">K</kbd> الأنوار والأبواب</span>
         <span><kbd dir="ltr">F</kbd> تعديل</span>
         <span><kbd dir="ltr">F11</kbd> ملء الشاشة</span>
         <span><kbd dir="ltr">R</kbd> إعادة/تعبئة</span>

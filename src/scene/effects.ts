@@ -397,8 +397,27 @@ function createDustSpriteTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+interface SandChunkParticle {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  rx: number;
+  ry: number;
+  vrx: number;
+  vry: number;
+  baseScale: number;
+  age: number;
+  maxAge: number;
+  active: boolean;
+}
+
 /**
- * Pooled GPU Points particle emitter for subtle low-lying desert dust plumes (never obscures car or dunes).
+ * Combined dynamic wheel sand spray (`InstancedMesh` chunk pool with gravity & terrain clamping)
+ * + soft fading rear-tire dust puffs (`Points`). Scales with wheel spin, lateral drift, bogging,
+ * and diff-lock engagement, and hides cleanly during `منظار` scope mode.
  */
 export class SandDustSystem {
   private readonly maxParticles = 160;
@@ -410,6 +429,16 @@ export class SandDustSystem {
   private readonly points: THREE.Points;
   private readonly dustColor = new THREE.Color(getHarmonizedDustColorHex());
   private spawnAccum = 0;
+
+  // InstancedMesh sand chunk spray pool (capped at 200 instances for smooth 60 FPS)
+  private readonly maxChunks = 200;
+  private readonly chunks: SandChunkParticle[] = [];
+  private chunkCursor = 0;
+  private chunkSpawnAccum = 0;
+  private readonly chunkGeo: THREE.DodecahedronGeometry;
+  private readonly chunkMat: THREE.MeshLambertMaterial;
+  private readonly chunkMesh: THREE.InstancedMesh;
+  private readonly tmpDummy = new THREE.Object3D();
 
   constructor(scene: THREE.Scene) {
     const positions = new Float32Array(this.maxParticles * 3);
@@ -449,6 +478,49 @@ export class SandDustSystem {
     this.points.frustumCulled = false;
     this.points.renderOrder = 3;
     scene.add(this.points);
+
+    // Initialize InstancedMesh desert sand chunk pool
+    this.chunkGeo = new THREE.DodecahedronGeometry(0.052, 0);
+    const sandChunkColor = new THREE.Color(getHarmonizedDustColorHex()).multiplyScalar(0.84);
+    this.chunkMat = new THREE.MeshLambertMaterial({
+      color: sandChunkColor,
+    });
+    this.chunkMesh = new THREE.InstancedMesh(this.chunkGeo, this.chunkMat, this.maxChunks);
+    this.chunkMesh.frustumCulled = false;
+    this.chunkMesh.castShadow = false;
+    this.chunkMesh.receiveShadow = true;
+    this.chunkMesh.renderOrder = 3;
+
+    this.tmpDummy.position.set(0, -999, 0);
+    this.tmpDummy.scale.setScalar(0.0001);
+    this.tmpDummy.updateMatrix();
+    for (let i = 0; i < this.maxChunks; i++) {
+      this.chunks.push({
+        x: 0,
+        y: -999,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        rx: 0,
+        ry: 0,
+        vrx: 0,
+        vry: 0,
+        baseScale: 1,
+        age: 0,
+        maxAge: 1,
+        active: false,
+      });
+      this.chunkMesh.setMatrixAt(i, this.tmpDummy.matrix);
+    }
+    this.chunkMesh.instanceMatrix.needsUpdate = true;
+    scene.add(this.chunkMesh);
+  }
+
+  /** Hides all sand spray chunks & dust puffs during `منظار` scope mode so optics stay crystal clear */
+  public setScopedMode(isScoped: boolean): void {
+    this.points.visible = !isScoped;
+    this.chunkMesh.visible = !isScoped;
   }
 
   public clear(): void {
@@ -459,16 +531,36 @@ export class SandDustSystem {
       posArr[i * 3 + 1] = -999;
     }
     posAttr.needsUpdate = true;
+
+    this.tmpDummy.position.set(0, -999, 0);
+    this.tmpDummy.scale.setScalar(0.0001);
+    this.tmpDummy.updateMatrix();
+    for (let i = 0; i < this.maxChunks; i++) {
+      this.chunks[i].active = false;
+      this.chunkMesh.setMatrixAt(i, this.tmpDummy.matrix);
+    }
+    this.chunkMesh.instanceMatrix.needsUpdate = true;
   }
 
   public update(dt: number, state: VehicleState): void {
+    const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.08) : 1 / 60;
     const sinH = Math.sin(state.heading);
     const cosH = Math.cos(state.heading);
     const backX = sinH;
     const backZ = cosH;
+    const rightX = cosH;
+    const rightZ = -sinH;
 
-    const emitRate = state.digging ? 42 : 24;
-    this.spawnAccum += dt * emitRate;
+    // Lateral drift intensity (perpendicular sliding speed across dunes)
+    const latVel = state.velocity.x * rightX + state.velocity.z * rightZ;
+    const driftFactor = clamp(Math.abs(latVel) / 6.5, 0, 1);
+    const driftSign = Math.sign(latVel);
+    // Stronger roost spray when diffLock is engaged in soft/deep sand
+    const diffLockSandBoost = state.diffLock ? 1.0 + clamp(state.bogging * 0.85, 0.2, 0.75) : 1.0;
+
+    // 1. Spawn soft fading dust puffs (heavier behind rear tires & during digging/drifting)
+    const emitRate = (state.digging ? 42 : 24 + driftFactor * 16) * (state.diffLock ? 1.15 : 1.0);
+    this.spawnAccum += safeDt * emitRate;
     const emitBudget = Math.floor(this.spawnAccum);
     this.spawnAccum -= emitBudget;
 
@@ -476,40 +568,114 @@ export class SandDustSystem {
       for (let w = 0; w < 4; w++) {
         const contact = state.wheelContacts[w];
         if (!contact.grounded) continue;
+        const isRear = w >= 2;
 
         const slip = state.wheelSlip[w];
-        const speedDrive = clamp(state.speedKmh / 75, 0, 1) * 0.25;
+        const speedDrive = clamp(state.speedKmh / 70, 0, 1) * (isRear ? 0.34 : 0.2);
         const intensity = state.digging
           ? clamp(0.68 + state.bogging * 0.32, 0.65, 1.0)
-          : clamp(slip * 0.72 + state.bogging * 0.55 + speedDrive, 0, 0.9);
+          : clamp(
+              (slip * 0.72 + state.bogging * 0.55 + driftFactor * 0.45 + speedDrive) *
+                diffLockSandBoost,
+              0,
+              0.96,
+            );
 
         if (intensity < 0.16) continue;
+        if (Math.random() > intensity * (state.digging ? 0.85 : isRear ? 0.72 : 0.5)) continue;
 
-        if (Math.random() > intensity * (state.digging ? 0.85 : 0.65)) continue;
         const p = this.particles[this.cursor];
         this.cursor = (this.cursor + 1) % this.maxParticles;
 
-        const spread = 0.22;
+        const spread = 0.24 + driftFactor * 0.16;
         p.active = true;
         p.age = 0;
         p.maxAge = state.digging
-          ? 0.42 + Math.random() * 0.28
-          : 0.38 + Math.random() * 0.35 + intensity * 0.2;
+          ? 0.44 + Math.random() * 0.28
+          : 0.4 + Math.random() * 0.36 + intensity * 0.2;
         p.x = contact.x + (Math.random() - 0.5) * spread;
         p.y = contact.y + 0.08 + Math.random() * 0.1;
         p.z = contact.z + (Math.random() - 0.5) * spread;
 
         const kickBack = state.digging
           ? 3.2 + state.bogging * 2.2
-          : (1.2 + slip * 3.4 + state.bogging * 2.5) * Math.sign(state.wheelAngularVel[w] || 1);
-        p.vx = state.velocity.x * 0.28 + backX * kickBack + (Math.random() - 0.5) * 1.1;
+          : (1.2 + slip * 3.4 + state.bogging * 2.5) *
+            Math.sign(state.wheelAngularVel[w] || 1) *
+            diffLockSandBoost;
+        p.vx =
+          state.velocity.x * 0.28 +
+          backX * kickBack -
+          rightX * driftSign * driftFactor * 1.4 +
+          (Math.random() - 0.5) * 1.1;
         p.vy = state.digging
           ? 0.85 + Math.random() * 0.7
           : 0.55 + intensity * 1.25 + Math.random() * 0.55;
-        p.vz = state.velocity.z * 0.28 + backZ * kickBack + (Math.random() - 0.5) * 1.1;
+        p.vz =
+          state.velocity.z * 0.28 +
+          backZ * kickBack -
+          rightZ * driftSign * driftFactor * 1.4 +
+          (Math.random() - 0.5) * 1.1;
       }
     }
 
+    // 2. Spawn dynamic InstancedMesh sand chunks at each grounded wheel
+    const chunkBaseRate = (state.digging ? 95 : 44 + driftFactor * 38 + state.bogging * 42) * diffLockSandBoost;
+    this.chunkSpawnAccum += safeDt * chunkBaseRate;
+    const chunkBudget = Math.min(12, Math.floor(this.chunkSpawnAccum));
+    this.chunkSpawnAccum -= Math.floor(this.chunkSpawnAccum);
+
+    if (chunkBudget > 0) {
+      for (let b = 0; b < chunkBudget; b++) {
+        const w = (this.chunkCursor + b) & 3;
+        const contact = state.wheelContacts[w];
+        if (!contact.grounded) continue;
+
+        const spinAbs = Math.abs(state.wheelAngularVel[w]);
+        const spinNorm = clamp(spinAbs / 24, 0, 1);
+        const slip = state.wheelSlip[w];
+        const sprayEnergy = state.digging
+          ? clamp(0.75 + state.bogging * 0.25, 0.7, 1.0)
+          : clamp(
+              (spinNorm * 0.45 + slip * 0.75 + driftFactor * 0.65 + state.bogging * 0.6) *
+                diffLockSandBoost,
+              0,
+              1.15,
+            );
+
+        if (sprayEnergy < 0.14) continue;
+        if (Math.random() > Math.min(0.95, sprayEnergy * 0.85)) continue;
+
+        const c = this.chunks[this.chunkCursor];
+        this.chunkCursor = (this.chunkCursor + 1) % this.maxChunks;
+
+        const sideSpread = 0.24 + driftFactor * 0.22;
+        const spinDir = state.digging ? 1 : Math.sign(state.wheelAngularVel[w] || 1);
+        const kickSpeed =
+          (2.2 + spinNorm * 3.8 + slip * 3.6 + state.bogging * 2.8) *
+          diffLockSandBoost *
+          (0.75 + Math.random() * 0.55);
+
+        c.active = true;
+        c.age = 0;
+        c.maxAge = 0.48 + Math.random() * 0.42 + sprayEnergy * 0.15;
+        c.x = contact.x + (Math.random() - 0.5) * sideSpread;
+        c.y = contact.y + 0.06 + Math.random() * 0.08;
+        c.z = contact.z + (Math.random() - 0.5) * sideSpread;
+
+        const latKick = -driftSign * driftFactor * (1.8 + Math.random() * 1.4) + (Math.random() - 0.5) * (1.4 + sprayEnergy);
+        c.vx = state.velocity.x * 0.25 + backX * kickSpeed * spinDir + rightX * latKick;
+        c.vz = state.velocity.z * 0.25 + backZ * kickSpeed * spinDir + rightZ * latKick;
+        c.vy = 1.35 + sprayEnergy * 2.35 + Math.random() * 1.15;
+
+        c.rx = Math.random() * Math.PI * 2;
+        c.ry = Math.random() * Math.PI * 2;
+        c.vrx = (Math.random() - 0.5) * 14;
+        c.vry = (Math.random() - 0.5) * 14;
+        c.baseScale = (0.55 + Math.random() * 0.85) * (0.85 + state.bogging * 0.45);
+      }
+    }
+
+    // 3. Integrate soft dust puffs with terrain heightmap floor clamp
     const posAttr = this.geometry.attributes.position as THREE.BufferAttribute;
     const colAttr = this.geometry.attributes.color as THREE.BufferAttribute;
     const posArr = posAttr.array as Float32Array;
@@ -522,21 +688,27 @@ export class SandDustSystem {
         continue;
       }
 
-      p.age += dt;
+      p.age += safeDt;
       if (p.age >= p.maxAge) {
         p.active = false;
         posArr[i * 3 + 1] = -999;
         continue;
       }
 
-      p.vx *= Math.exp(-2.1 * dt);
-      p.vz *= Math.exp(-2.1 * dt);
-      p.vy += (-3.3 + 0.75 * (p.age / p.maxAge)) * dt;
-      p.vx += 0.55 * dt;
+      p.vx *= Math.exp(-2.1 * safeDt);
+      p.vz *= Math.exp(-2.1 * safeDt);
+      p.vy += (-3.3 + 0.75 * (p.age / p.maxAge)) * safeDt;
+      p.vx += 0.55 * safeDt;
 
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.z += p.vz * dt;
+      p.x += p.vx * safeDt;
+      p.y += p.vy * safeDt;
+      p.z += p.vz * safeDt;
+
+      const floorY = sampleDuneHeight(p.x, p.z) + 0.06;
+      if (p.y < floorY) {
+        p.y = floorY;
+        p.vy = Math.max(0, p.vy * -0.15);
+      }
 
       const lifeT = p.age / p.maxAge;
       const fade = (1 - lifeT) * (1 - lifeT);
@@ -552,11 +724,75 @@ export class SandDustSystem {
 
     posAttr.needsUpdate = true;
     colAttr.needsUpdate = true;
+
+    // 4. Integrate InstancedMesh sand chunks with gravity & heightmap bounce/settling
+    for (let i = 0; i < this.maxChunks; i++) {
+      const c = this.chunks[i];
+      if (!c.active) {
+        this.tmpDummy.position.set(0, -999, 0);
+        this.tmpDummy.scale.setScalar(0.0001);
+        this.tmpDummy.updateMatrix();
+        this.chunkMesh.setMatrixAt(i, this.tmpDummy.matrix);
+        continue;
+      }
+
+      c.age += safeDt;
+      if (c.age >= c.maxAge) {
+        c.active = false;
+        this.tmpDummy.position.set(0, -999, 0);
+        this.tmpDummy.scale.setScalar(0.0001);
+        this.tmpDummy.updateMatrix();
+        this.chunkMesh.setMatrixAt(i, this.tmpDummy.matrix);
+        continue;
+      }
+
+      // Gravity + subtle aerodynamic drag
+      c.vx *= Math.exp(-0.9 * safeDt);
+      c.vz *= Math.exp(-0.9 * safeDt);
+      c.vy -= 12.6 * safeDt;
+
+      c.x += c.vx * safeDt;
+      c.y += c.vy * safeDt;
+      c.z += c.vz * safeDt;
+      c.rx += c.vrx * safeDt;
+      c.ry += c.vry * safeDt;
+
+      // Clamp to dune heightmap with soft bounce & sand friction settle (never clips under dunes!)
+      const chunkFloor = sampleDuneHeight(c.x, c.z) + 0.03 * c.baseScale;
+      if (c.y < chunkFloor) {
+        c.y = chunkFloor;
+        if (c.vy < -0.7) {
+          c.vy = -c.vy * 0.22;
+          c.vx *= 0.45;
+          c.vz *= 0.45;
+        } else {
+          c.vy = 0;
+          c.vx *= 0.2;
+          c.vz *= 0.2;
+          c.vrx *= 0.3;
+          c.vry *= 0.3;
+        }
+      }
+
+      const lifeT = c.age / c.maxAge;
+      // Smooth shrink-out over final 30% of lifetime so settled grains dissolve cleanly into sand
+      const shrink = lifeT > 0.7 ? clamp((1 - lifeT) / 0.3, 0, 1) : 1;
+      const sc = Math.max(0.001, c.baseScale * shrink);
+
+      this.tmpDummy.position.set(c.x, c.y, c.z);
+      this.tmpDummy.rotation.set(c.rx, c.ry, 0);
+      this.tmpDummy.scale.set(sc * 1.15, sc * 0.85, sc);
+      this.tmpDummy.updateMatrix();
+      this.chunkMesh.setMatrixAt(i, this.tmpDummy.matrix);
+    }
+    this.chunkMesh.instanceMatrix.needsUpdate = true;
   }
 
   public dispose(): void {
     this.geometry.dispose();
     this.material.dispose();
     this.texture.dispose();
+    this.chunkGeo.dispose();
+    this.chunkMat.dispose();
   }
 }

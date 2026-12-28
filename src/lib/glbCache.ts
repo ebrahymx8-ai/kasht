@@ -436,7 +436,8 @@ export function applyVehicleCustomization(
       const origHasMap =
         typeof mat.userData.origHasMap === 'boolean' ? mat.userData.origHasMap : Boolean(mat.map);
 
-      // 1. Rim finish customization (فضي / كروم, أسود, رمادي غامق, برونزي) while keeping rubber tires black
+      // 1. Rim finish customization: ALWAYS preserve original GLB rim geometry & textures!
+      // Default silver/chrome leaves original GLB rim textures intact; custom finishes layer a subtle tint.
       const isRimMat =
         !isExplicitBodyMat &&
         !isSharedAtlasPaint &&
@@ -445,14 +446,27 @@ export function applyVehicleCustomization(
       if (isRimMat) {
         if (!rimSwatch) return mat;
         const cloned = getInstanceClonedMat(mat, 'rim') as THREE.MeshStandardMaterial;
-        cloned.map = null;
-        cloned.vertexColors = false;
-        cloned.color.set(rimSwatch.hex);
-        cloned.metalness = rimSwatch.metalness;
-        cloned.roughness = rimSwatch.roughness;
-        cloned.envMapIntensity = 1.3;
         cloned.emissive.setHex(0x000000);
         cloned.emissiveIntensity = 0;
+        cloned.envMapIntensity = 1.3;
+        if (rimSwatch.id === 'silver') {
+          // Keep original embedded GLB rim color/texture/finish completely authentic
+          if (typeof mat.userData.origColorHex === 'number') {
+            cloned.color.setHex(mat.userData.origColorHex);
+          }
+          cloned.metalness = Math.max(origMetalness, 0.72);
+          cloned.roughness = Math.min(origRoughness, 0.34);
+        } else if (cloned.map) {
+          // Layer subtle tint on top of original rim texture instead of wiping the texture
+          cloned.color.set(rimSwatch.hex).lerp(new THREE.Color('#ffffff'), 0.22);
+          cloned.metalness = rimSwatch.metalness;
+          cloned.roughness = rimSwatch.roughness;
+        } else {
+          cloned.vertexColors = false;
+          cloned.color.set(rimSwatch.hex);
+          cloned.metalness = rimSwatch.metalness;
+          cloned.roughness = rimSwatch.roughness;
+        }
         cloned.needsUpdate = true;
         changed = true;
         return cloned;
