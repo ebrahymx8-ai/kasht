@@ -205,9 +205,10 @@ export class RtLiteReflectionPipeline {
       .lerp(this.tmpWetBounce, clamp(groundWetness * 0.65, 0, 0.65))
       .lerp(this.tmpNightBounce, clamp(weather.nightFactor * 0.82, 0, 0.82));
     this.giBounceLight.color.copy(this.tmpBounceCol);
-    this.giBounceLight.position.set(vehiclePos.x, vehiclePos.y + 0.65, vehiclePos.z);
+    // Keep indirect sand bounce light underneath the undercarriage so it never washes out cabin glass from inside
+    this.giBounceLight.position.set(vehiclePos.x, vehiclePos.y - 0.55, vehiclePos.z);
     this.giBounceLight.intensity =
-      profile.bounceIntensity * (0.35 + dayFactor * 0.95) * stormAtten * (1 + groundWetness * 0.25);
+      profile.bounceIntensity * 0.62 * (0.28 + dayFactor * 0.85) * stormAtten * (1 + groundWetness * 0.2);
 
     // 2. Throttled local cubemap reflection probe (RT-Lite only; skipped during binoculars zoom)
     if (

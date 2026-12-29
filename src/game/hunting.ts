@@ -641,6 +641,7 @@ export class DesertHuntingSystem implements FalconPreyProvider {
         });
         const markerMesh = new THREE.Mesh(markerGeo, markerMat);
         markerMesh.position.y = 1.45;
+        markerMesh.visible = false; // Ambient wildlife stays natural with zero floating sky markers
         root.add(markerMesh);
 
         root.position.set(home.x, startY, home.z);
@@ -1389,16 +1390,8 @@ export class DesertHuntingSystem implements FalconPreyProvider {
       a.root.position.set(a.x, a.y, a.z);
       a.root.rotation.y = a.heading;
 
-      // Readable marker within 72m
-      const showMarker = distToFocus < 72;
-      a.markerMesh.visible = showMarker;
-      if (showMarker) {
-        a.markerMat.color.set(
-          a === closestLivePigeon ? '#38bdf8' : spec.markerHex,
-        );
-        a.markerMesh.position.y = 1.35 + Math.sin(elapsedTime * 3.5 + a.id) * 0.16;
-        a.markerMesh.rotation.y = elapsedTime * 2.0;
-      }
+      // Ambient desert wildlife: keep floating sky/dune markers permanently hidden
+      a.markerMesh.visible = false;
     }
 
     // Update hare escape dust puffs

@@ -284,18 +284,19 @@ export class AiBotManager {
         depthWrite: false,
       });
       const beaconDiamond = new THREE.Mesh(beaconDiamondGeo, beaconMat);
-      beaconDiamond.position.y = 4.25;
+      beaconDiamond.position.y = 2.6;
+      beaconDiamond.visible = false; // Avoid stray floating amber diamond squares in the night sky
       const beaconRing = new THREE.Mesh(beaconRingGeo, beaconRingMat);
-      beaconRing.position.y = 0.26;
+      beaconRing.position.y = 0.24;
 
       const spriteMat = new THREE.SpriteMaterial({
         map: this.badgeTextures.stuck_sand,
         transparent: true,
-        depthTest: false,
+        depthTest: true,
       });
       const beaconSprite = new THREE.Sprite(spriteMat);
-      beaconSprite.position.y = 5.65;
-      beaconSprite.scale.set(2.9, 1.45, 1);
+      beaconSprite.position.y = 2.95;
+      beaconSprite.scale.set(2.3, 1.15, 1);
 
       beaconGroup.add(beaconDiamond, beaconRing, beaconSprite);
       root.add(beaconGroup);
@@ -783,10 +784,9 @@ export class AiBotManager {
       if (isStranded) {
         bot.beaconGroup.rotation.x = -bot.pitch;
         bot.beaconGroup.rotation.z = -bot.roll;
-        const bob = Math.sin(elapsedTime * 3.8 + bot.id) * 0.35;
-        bot.beaconDiamond.position.y = 4.2 + bob;
-        bot.beaconDiamond.rotation.y = elapsedTime * 2.2;
-        bot.beaconSprite.position.y = 5.55 + bob;
+        const bob = Math.sin(elapsedTime * 3.8 + bot.id) * 0.16;
+        bot.beaconDiamond.visible = false;
+        bot.beaconSprite.position.y = 2.95 + bob;
 
         const ringPulse = (elapsedTime * 1.1 + bot.id * 0.4) % 1.0;
         const ringScale = 1.0 + ringPulse * 2.6;

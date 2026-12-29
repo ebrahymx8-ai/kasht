@@ -230,18 +230,18 @@ export function buildCockpitAndRainRig(
         float wRight = wiperWetMask(vUv, vec2(0.72, 0.01), 0.76, uWiperAngle);
         float wipeFactor = min(wLeft, wRight);
 
-        // Inside cockpit: crisp droplets & subtle water film outside cleared arc, super readable center!
-        float rainDensity = beads * mix(0.22, 1.0, wipeFactor);
-        float waterFilm = (0.045 + 0.08 * wipeFactor) * wet;
-        float alpha = (rainDensity * (0.46 + uIsInterior * 0.14) + waterFilm) * wet * borderMask;
-        if (alpha < 0.005) discard;
+        // Crisp droplets & streaks with ZERO milky white sheet wash (center wiper arc stays razor-clear!)
+        float rainDensity = beads * mix(0.1, 1.0, wipeFactor);
+        float waterFilm = (0.006 + 0.018 * wipeFactor) * wet * (1.0 - uIsInterior * 0.55);
+        float alpha = (rainDensity * (0.38 + uIsInterior * 0.06) + waterFilm) * wet * borderMask;
+        if (alpha < 0.008) discard;
 
-        // Sparkling droplet refraction highlight (bright cool-sky glint by day, warm headlight glint at night)
-        vec3 dayGlint = mix(vec3(0.72, 0.81, 0.9), vec3(0.96, 0.98, 1.0), beads);
-        vec3 nightGlint = mix(vec3(0.28, 0.36, 0.48), vec3(0.86, 0.88, 0.94), beads * (0.45 + uHeadlightsOn * 0.55));
-        vec3 col = mix(dayGlint, nightGlint, clamp(uNightFactor * 0.82, 0.0, 0.82));
+        // Subtle crisp droplet refraction highlight (no blown-out white wash at night or in cockpit)
+        vec3 dayGlint = mix(vec3(0.48, 0.58, 0.68), vec3(0.86, 0.91, 0.96), beads);
+        vec3 nightGlint = mix(vec3(0.18, 0.24, 0.34), vec3(0.68, 0.74, 0.82), beads * (0.35 + uHeadlightsOn * 0.45));
+        vec3 col = mix(dayGlint, nightGlint, clamp(uNightFactor * 0.85, 0.0, 0.85));
 
-        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.68));
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.46));
       }
     `,
   });

@@ -1190,11 +1190,14 @@ export function createOffroadRig(
             !/light|lamp|orange|red|ind_|mr_glass|mirror|defogger/i.test(m.name)
           ) {
             hasCabinGlassMat = true;
-            // Ensure windshield & cabin windows are clean & visible from BOTH exterior and cockpit interior
+            // Ensure windshield & cabin windows stay crystal clear with low specular glare from BOTH outside & inside
             if (m instanceof THREE.MeshStandardMaterial) {
               m.side = THREE.DoubleSide;
               m.transparent = true;
-              m.opacity = Math.min(m.opacity, 0.34);
+              m.opacity = Math.min(m.opacity, 0.24);
+              m.metalness = Math.min(m.metalness, 0.14);
+              m.roughness = Math.max(0.14, Math.min(m.roughness, 0.24));
+              m.envMapIntensity = 0.42;
               m.depthWrite = false;
               m.needsUpdate = true;
             }
@@ -1428,8 +1431,9 @@ export function createOffroadRig(
       bodyMat.envMapIntensity = (isBlack ? 0.95 : 1.25) * envIntensityScale + clamped * 0.35;
       bodyMat.needsUpdate = true;
 
-      glassMat.roughness = 0.12 * (1 - clamped * 0.55);
-      glassMat.envMapIntensity = (1.25 + clamped * 0.45) * envIntensityScale;
+      glassMat.opacity = isCockpitViewActive ? 0.1 : 0.24;
+      glassMat.roughness = Math.max(0.14, 0.22 - clamped * 0.06);
+      glassMat.envMapIntensity = isCockpitViewActive ? 0.16 : 0.38 * envIntensityScale;
       glassMat.needsUpdate = true;
 
       if (glbMountedGroup) {
@@ -1443,9 +1447,13 @@ export function createOffroadRig(
               m.roughness = Math.max(0.12, wetRough);
               m.envMapIntensity = ((isBlack ? 0.95 : 1.25) + clamped * 0.38) * envIntensityScale;
             } else if (m.transparent) {
-              // Crisp wet clearcoat & sky reflection sheen on windshield/side glass from both outside & inside
-              m.roughness = Math.max(0.05, 0.14 - clamped * 0.08);
-              m.envMapIntensity = (1.35 + clamped * 0.45) * envIntensityScale;
+              // Restrained specular reflection on cabin glass so windows NEVER wash out milky white in cockpit or night
+              m.opacity = isCockpitViewActive ? Math.min(m.opacity, 0.1) : Math.min(m.opacity, 0.24);
+              m.metalness = Math.min(m.metalness, 0.14);
+              m.roughness = Math.max(0.14, 0.22 - clamped * 0.06);
+              m.envMapIntensity = isCockpitViewActive
+                ? 0.16
+                : Math.min(0.56, (0.36 + clamped * 0.12) * envIntensityScale);
             } else if (m.metalness >= 0.72) {
               // Keep chrome grilles & alloy rims reflecting the live environment probe crisply
               m.envMapIntensity = (1.45 + clamped * 0.25) * envIntensityScale;
@@ -1461,7 +1469,11 @@ export function createOffroadRig(
       this.setRainWetness(latestRainWetness);
     },
     setCockpitView(active: boolean) {
+      if (isCockpitViewActive === active) return;
       isCockpitViewActive = active;
+      const prevWet = lastAppliedRainWetness;
+      lastAppliedRainWetness = -1;
+      this.setRainWetness(Math.max(0, prevWet));
     },
     getCockpitCameraTransform(
       outEyePos: THREE.Vector3,
