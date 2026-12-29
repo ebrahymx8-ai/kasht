@@ -1815,9 +1815,33 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   font-size: 10px;
   font-weight: 700;
+  flex-wrap: wrap;
+}
+
+.hud-tornado-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(217, 119, 6, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-tornado-pill.is-warning {
+  background: rgba(234, 88, 12, 0.32);
+  border-color: rgba(251, 146, 60, 0.88);
+  color: #ffedd5;
+  animation: pulseWarn 0.9s ease-in-out infinite;
+}
+
+.hud-tornado-pill.is-active {
+  background: rgba(180, 83, 9, 0.45);
+  border-color: rgba(251, 191, 36, 0.95);
+  color: #fef3c7;
 }
 
 .hud-time-pill {
@@ -1848,8 +1872,15 @@ kbd {
 
 .weather-preset-row {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 3px;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.tornado-config-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+  margin-top: 3px;
 }
 
 .character-preset-row {
@@ -1894,6 +1925,19 @@ kbd {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
   pointer-events: none;
   z-index: 26;
+}
+
+.sandstorm-banner.is-warning {
+  background: rgba(154, 52, 18, 0.9);
+  border-color: rgba(251, 146, 60, 0.92);
+  color: #ffedd5;
+  animation: pulseWarn 0.95s ease-in-out infinite;
+}
+
+.sandstorm-banner.is-tornado {
+  background: rgba(124, 45, 18, 0.94);
+  border-color: rgba(251, 191, 36, 0.96);
+  color: #fef3c7;
 }
 
 .ride-offer-banner {

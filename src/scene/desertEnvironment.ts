@@ -3,7 +3,6 @@ import {
   clamp,
   DESERT_ROCKS,
   DUNE_WAYPOINTS,
-  HUNTING_SHOP_ZONE,
   sampleDuneHeight,
   sampleDuneNormal,
   sampleSandSoftness,
@@ -667,176 +666,6 @@ function createArabicSignTexture(
  */
 function createWorkshopSignTexture(): THREE.CanvasTexture {
   return createArabicSignTexture('ورشة الكراج', '#e6a642', '#1f1c18');
-}
-
-/**
- * Builds the 3D desert market stall / kiosk named "بيع الصيد" near the starting basin,
- * where players unload game from the vehicle trunk for cash and buy weapons, ammo & vehicle perks.
- */
-function createHuntingKiosk(
-  scene: THREE.Scene,
-  disposables: Array<{ dispose(): void }>,
-): { update(time: number): void } {
-  const kx = HUNTING_SHOP_ZONE.x;
-  const kz = HUNTING_SHOP_ZONE.z;
-  const ky = sampleDuneHeight(kx, kz);
-
-  const group = new THREE.Group();
-  group.position.set(kx, ky, kz);
-  group.rotation.y = HUNTING_SHOP_ZONE.yaw;
-  scene.add(group);
-
-  const woodMat = new THREE.MeshStandardMaterial({ color: '#7a5230', roughness: 0.88, metalness: 0.04 });
-  const counterMat = new THREE.MeshStandardMaterial({ color: '#5c3c22', roughness: 0.84, metalness: 0.06 });
-  const canopyMat = new THREE.MeshStandardMaterial({ color: '#8f3524', roughness: 0.82, metalness: 0.05 });
-  const crateMat = new THREE.MeshStandardMaterial({ color: '#6b5335', roughness: 0.9 });
-  const coolerMat = new THREE.MeshStandardMaterial({ color: '#d8e3eb', roughness: 0.45, metalness: 0.1 });
-  const steelMat = new THREE.MeshStandardMaterial({ color: '#2b2f33', roughness: 0.65, metalness: 0.4 });
-  const lanternMat = new THREE.MeshStandardMaterial({
-    color: '#fff2c2',
-    emissive: '#f5b041',
-    emissiveIntensity: 1.1,
-    roughness: 0.2,
-  });
-  const signTex = createArabicSignTexture('بيع الصيد', '#4ade80', '#18241b');
-  const signMat = new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.48, metalness: 0.12 });
-
-  const deckGeo = new THREE.BoxGeometry(6.8, 0.34, 4.8);
-  const deck = new THREE.Mesh(deckGeo, counterMat);
-  deck.position.y = -0.11;
-  deck.receiveShadow = true;
-  group.add(deck);
-
-  const postGeo = new THREE.BoxGeometry(0.22, 3.2, 0.22);
-  for (const [px, pz] of [
-    [-2.9, -1.9],
-    [2.9, -1.9],
-    [-2.9, 1.9],
-    [2.9, 1.9],
-  ]) {
-    const post = new THREE.Mesh(postGeo, woodMat);
-    post.position.set(px, 1.6, pz);
-    post.castShadow = true;
-    post.receiveShadow = true;
-    group.add(post);
-  }
-
-  const backGeo = new THREE.BoxGeometry(6.0, 2.8, 0.18);
-  const backWall = new THREE.Mesh(backGeo, woodMat);
-  backWall.position.set(0, 1.45, -1.95);
-  backWall.castShadow = true;
-  backWall.receiveShadow = true;
-  group.add(backWall);
-
-  const counterGeo = new THREE.BoxGeometry(5.6, 1.05, 0.85);
-  const counter = new THREE.Mesh(counterGeo, counterMat);
-  counter.position.set(0, 0.58, 1.1);
-  counter.castShadow = true;
-  counter.receiveShadow = true;
-  group.add(counter);
-
-  const roofGeo = new THREE.BoxGeometry(7.2, 0.18, 5.2);
-  const roof = new THREE.Mesh(roofGeo, canopyMat);
-  roof.position.set(0, 3.28, 0.1);
-  roof.rotation.x = 0.08;
-  roof.castShadow = true;
-  roof.receiveShadow = true;
-  group.add(roof);
-
-  const signGeo = new THREE.PlaneGeometry(3.8, 1.15);
-  const signFront = new THREE.Mesh(signGeo, signMat);
-  signFront.position.set(0, 3.55, 2.75);
-  const signBack = new THREE.Mesh(signGeo, signMat);
-  signBack.position.set(0, 3.55, -2.55);
-  signBack.rotation.y = Math.PI;
-  group.add(signFront, signBack);
-
-  const coolerGeo = new THREE.BoxGeometry(0.95, 0.56, 0.58);
-  const cooler = new THREE.Mesh(coolerGeo, coolerMat);
-  cooler.position.set(-1.9, 0.34, 0.15);
-  cooler.castShadow = true;
-  group.add(cooler);
-
-  const crateGeo = new THREE.BoxGeometry(0.7, 0.52, 0.7);
-  const crate1 = new THREE.Mesh(crateGeo, crateMat);
-  crate1.position.set(2.1, 0.32, -0.4);
-  crate1.rotation.y = 0.25;
-  crate1.castShadow = true;
-  const crate2 = new THREE.Mesh(crateGeo, crateMat);
-  crate2.position.set(2.2, 0.84, -0.45);
-  crate2.rotation.y = -0.15;
-  crate2.castShadow = true;
-  group.add(crate1, crate2);
-
-  const lanternGeo = new THREE.SphereGeometry(0.16, 10, 10);
-  const lantern = new THREE.Mesh(lanternGeo, lanternMat);
-  lantern.position.set(0, 2.75, 1.35);
-  group.add(lantern);
-
-  const mastGeo = new THREE.CylinderGeometry(0.055, 0.09, 10.5, 8);
-  const mast = new THREE.Mesh(mastGeo, steelMat);
-  mast.position.set(-3.3, 5.25, -2.1);
-  mast.castShadow = true;
-  group.add(mast);
-
-  const bannerGeo = new THREE.PlaneGeometry(2.1, 0.9, 6, 1);
-  bannerGeo.translate(1.05, 0, 0);
-  const bannerMat = new THREE.MeshStandardMaterial({
-    color: '#22c55e',
-    roughness: 0.6,
-    side: THREE.DoubleSide,
-  });
-  const banner = new THREE.Mesh(bannerGeo, bannerMat);
-  banner.position.set(-3.3, 9.75, -2.1);
-  group.add(banner);
-
-  const ringGeo = new THREE.RingGeometry(HUNTING_SHOP_ZONE.radius - 0.28, HUNTING_SHOP_ZONE.radius, 48);
-  ringGeo.rotateX(-Math.PI / 2);
-  const ringMat = new THREE.MeshBasicMaterial({
-    color: '#4ade80',
-    transparent: true,
-    opacity: 0.4,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-    polygonOffset: true,
-    polygonOffsetFactor: -2,
-  });
-  const ring = new THREE.Mesh(ringGeo, ringMat);
-  ring.position.y = 0.06;
-  group.add(ring);
-
-  disposables.push(
-    woodMat,
-    counterMat,
-    canopyMat,
-    crateMat,
-    coolerMat,
-    steelMat,
-    lanternMat,
-    signTex,
-    signMat,
-    deckGeo,
-    postGeo,
-    backGeo,
-    counterGeo,
-    roofGeo,
-    signGeo,
-    coolerGeo,
-    crateGeo,
-    lanternGeo,
-    mastGeo,
-    bannerGeo,
-    bannerMat,
-    ringGeo,
-    ringMat,
-  );
-
-  return {
-    update(time: number) {
-      ringMat.opacity = 0.28 + 0.16 * (0.5 + 0.5 * Math.sin(time * 2.5 + 1.1));
-      banner.rotation.y = Math.sin(time * 3.0 + 0.8) * 0.24;
-    },
-  };
 }
 
 /**
@@ -2336,15 +2165,8 @@ export function createDesertEnvironment(
   scene.add(terrainMesh);
   disposables.push(terrainGeo, terrainMat);
 
-  // Physical 3D Desert Workshop ("ورشة الكراج"), "بيع الصيد" Hunting Kiosk, & "إسطبل الخيول" Stable
+  // Physical 3D Desert Workshop ("ورشة الكراج") & "إسطبل الخيول" Stable (sell-catch booth removed)
   const workshop = createWorkshopBuilding(scene, disposables);
-  let huntingKiosk: { update(time: number): void } | null = null;
-  try {
-    huntingKiosk = createHuntingKiosk(scene, disposables);
-  } catch (err) {
-    console.error('[desert-offroad] Failed to initialize "بيع الصيد" kiosk; continuing without kiosk mesh.', err);
-    huntingKiosk = null;
-  }
   let desertStable: { update(time: number): void } | null = null;
   try {
     desertStable = createDesertStable(scene, disposables);
@@ -2580,7 +2402,8 @@ export function createDesertEnvironment(
       const sunY = weather.sunDir.y;
       const night = weather.nightFactor;
       const rain = weather.rainIntensity;
-      const storm = weather.sandstormIntensity;
+      const tornado = clamp(weather.tornadoIntensity, 0, 1.4);
+      const storm = clamp(Math.max(weather.sandstormIntensity, tornado * 0.95), 0, 1.25);
 
       // Golden/sunset band peaks when sun sits near the horizon (-0.06..+0.35)
       const goldenBand = clamp(1 - Math.abs(sunY - 0.14) / 0.28, 0, 1) * (1 - night * 0.75);
@@ -2598,7 +2421,7 @@ export function createDesertEnvironment(
       tmpHoriz.copy(colHorizNight).lerp(colHorizNoon, dayFactor);
       tmpHoriz.lerp(colHorizSunset, goldenBand * 0.62);
 
-      // Layer Rain overcast & Sandstorm (عجاج) warm ochre atmospheric tints
+      // Layer Rain overcast & Sandstorm / dust_tornado warm sand-ochre atmospheric tints
       if (rain > 0.005) {
         const rainT = clamp(rain * 0.86, 0, 0.88);
         tmpZenith.lerp(colZenithRain, rainT * (1 - night * 0.65));
@@ -2606,10 +2429,10 @@ export function createDesertEnvironment(
         tmpHoriz.lerp(colHorizRain, rainT * (1 - night * 0.55));
       }
       if (storm > 0.005) {
-        const stormT = clamp(storm * 0.92, 0, 0.94);
-        tmpZenith.lerp(colZenithStorm, stormT * (1 - night * 0.65));
-        tmpMid.lerp(colMidStorm, stormT * (1 - night * 0.6));
-        tmpHoriz.lerp(colHorizStorm, stormT * (1 - night * 0.55));
+        const stormT = clamp(storm * 0.92 + tornado * 0.08, 0, 0.96);
+        tmpZenith.lerp(colZenithStorm, stormT * (1 - night * 0.6));
+        tmpMid.lerp(colMidStorm, stormT * (1 - night * 0.55));
+        tmpHoriz.lerp(colHorizStorm, stormT * (1 - night * 0.5));
       }
 
       skyUniforms.uSunDir.value.copy(weather.sunDir);
@@ -2623,23 +2446,24 @@ export function createDesertEnvironment(
       );
       skyUniforms.uRayleighStrength.value = 0.24 + goldenBand * 0.32;
 
-      // 2. Sync Sun / Moon Directional Light, Shadow Angle, and Hemisphere Fill
+      // 2. Sync Sun / Moon Directional Light, Soft Shadow Diffusion, and Hemisphere Fill
       const useMoon = sunY <= 0.03;
+      const stormShadowSoften = clamp(storm * 0.52 + tornado * 0.14, 0, 0.66);
       if (useMoon) {
         activeLightDir.copy(weather.moonDir);
         if (activeLightDir.y < 0.22) activeLightDir.y = 0.22;
         activeLightDir.normalize();
         sunLight.color.copy(colMoonLight);
-        const moonPower = clamp(0.62 * (1 - rain * 0.45) * (1 - storm * 0.55), 0.22, 0.65);
+        const moonPower = clamp(0.62 * (1 - rain * 0.45) * (1 - stormShadowSoften), 0.2, 0.65);
         sunLight.intensity = moonPower;
       } else {
         activeLightDir.copy(weather.sunDir);
         if (activeLightDir.y < 0.14) activeLightDir.y = 0.14;
         activeLightDir.normalize();
-        tmpSunCol.copy(colSunNoon).lerp(colSunSunset, goldenBand * 0.78);
+        tmpSunCol.copy(colSunNoon).lerp(colSunSunset, clamp(goldenBand * 0.78 + tornado * 0.32, 0, 1));
         sunLight.color.copy(tmpSunCol);
         const baseSunPower = 1.15 + clamp(sunY, 0, 1) * 1.25;
-        sunLight.intensity = baseSunPower * (1 - rain * 0.52) * (1 - storm * 0.48);
+        sunLight.intensity = baseSunPower * (1 - rain * 0.52) * (1 - stormShadowSoften);
       }
       sunDirection.copy(activeLightDir);
       detailUniforms.uSunDir.value.copy(activeLightDir);
@@ -2649,16 +2473,17 @@ export function createDesertEnvironment(
       hemiLight.groundColor
         .set(sandTheme.hemiGroundHex)
         .multiplyScalar(0.32 + dayFactor * 0.68);
-      hemiLight.intensity = (0.34 + dayFactor * 0.56) * (1 - rain * 0.16);
+      // Slight hemisphere fill boost during dusty storms softens harsh shadows smoothly
+      hemiLight.intensity = (0.34 + dayFactor * 0.56 + tornado * 0.12) * (1 - rain * 0.16);
 
-      // 3. Harmonized FogExp2 & Background (clamped gently inside منظار so scope optics remain usable!)
+      // 3. Harmonized Volumetric FogExp2 & Background (clamped gently inside منظار so scope optics remain usable!)
       if (scene.fog instanceof THREE.FogExp2) {
         scene.fog.color.copy(tmpHoriz);
         let targetDensity =
-          (0.0046 + night * 0.0008 + rain * 0.0034 + storm * 0.0132) *
+          (0.0046 + night * 0.0008 + rain * 0.0034 + storm * 0.0128 + tornado * 0.0052) *
           SAND_TERRAIN_CONFIG.fogDensityMultiplier;
         if (isScoped) {
-          targetDensity = Math.min(targetDensity, 0.0068);
+          targetDensity = Math.min(targetDensity, 0.0072);
         }
         scene.fog.density = targetDensity;
       }
@@ -2667,18 +2492,22 @@ export function createDesertEnvironment(
       }
       skirtMat.color.copy(tmpHoriz);
 
-      // 4. Volumetric sun haze dims cleanly at night, in rain, or inside منظار
+      // 4. Volumetric sun haze dims cleanly at night, in rain, or inside منظار, and warms during tornado dust
       volumetricHaze.uniforms.uSunDir.value.copy(weather.sunDir);
       targetVolumetricStrength = isScoped
         ? 0.0
-        : clamp((1 - night * 0.92) * (1 - rain * 0.85) * (1 + storm * 0.35), 0, 1.15);
+        : clamp(
+            (1 - night * 0.92) * (1 - rain * 0.85) * (1 + storm * 0.35 + tornado * 0.25),
+            0,
+            1.35,
+          );
       volumetricHaze.mesh.visible = !isScoped && targetVolumetricStrength > 0.02;
 
-      // 5. Balanced ACESFilmicToneMapping exposure across bright noon, sunset, rain & moonlit night
+      // 5. Balanced ACESFilmicToneMapping exposure across bright noon, sunset, rain, dust_tornado & moonlit night
       if (activeRenderer) {
         const targetExp = clamp(
-          0.88 + dayFactor * 0.16 - rain * 0.06 - storm * 0.05,
-          0.82,
+          0.88 + dayFactor * 0.16 - rain * 0.06 - storm * 0.05 - tornado * 0.03,
+          0.8,
           1.08,
         );
         activeRenderer.toneMappingExposure = targetExp;
@@ -2770,14 +2599,6 @@ export function createDesertEnvironment(
       volumetricHaze.uniforms.uStrength.value +=
         (targetVolumetricStrength - volumetricHaze.uniforms.uStrength.value) * 0.18;
       workshop.update(time);
-      if (huntingKiosk) {
-        try {
-          huntingKiosk.update(time);
-        } catch (err) {
-          console.error('[desert-offroad] Hunting kiosk update failed; disabling kiosk animation.', err);
-          huntingKiosk = null;
-        }
-      }
       if (desertStable) {
         try {
           desertStable.update(time);

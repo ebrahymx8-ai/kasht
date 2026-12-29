@@ -44,9 +44,9 @@
         <span>انقلبت المركبة! اضغط <kbd dir="ltr">F</kbd> لإعادة الوضع الطبيعي أو <kbd dir="ltr">R</kbd> للإعادة</span>
       </div>
 
-      <!-- Scheduled 2-Day Sandstorm (غبار / عجاج) Alert Banner -->
+      <!-- Scheduled Sandstorm / 6-Minute Dust Tornado (إعصار رملي / عجاج) Alert Banner -->
       <div id="sandstorm-banner" class="sandstorm-banner hidden" role="status" aria-live="polite" dir="rtl">
-        <span>عاصفة غبارية (عجاج) — شغّل الأنوار والفلشر</span>
+        <span id="sandstorm-banner-text">عاصفة غبارية (عجاج) — شغّل الأنوار والفلشر</span>
       </div>
 
       <!-- Diff-Lock Trap / Steering-Saw Breakout Alert (>= 85% bogging) -->
@@ -192,7 +192,7 @@
           </button>
         </div>
 
-        <div class="hunting-cargo-row">
+        <div class="hunting-cargo-row hidden" hidden>
           <span id="hud-carry-status">معك: 0/4</span>
           <span id="hud-trunk-status">الشنطة: 0/2</span>
         </div>
@@ -272,6 +272,7 @@
 
         <div class="hud-time-row" dir="rtl" aria-label="الوقت والطقس">
           <span id="hud-day-phase" class="hud-time-pill">اليوم 1 · العصر</span>
+          <span id="hud-tornado-countdown" class="hud-tornado-pill" title="العد التنازلي للإعصار الرملي (كل 6 دقائق)">إعصار: 06:00</span>
           <span id="hud-weather-badge" class="hud-weather-pill">صافي</span>
         </div>
 
@@ -449,6 +450,13 @@
               <button type="button" id="btn-weather-rain" class="weather-pill-btn" data-weather-preset="rain">مطر</button>
               <button type="button" id="btn-weather-night" class="weather-pill-btn" data-weather-preset="night">ليل</button>
               <button type="button" id="btn-weather-sandstorm" class="weather-pill-btn" data-weather-preset="sandstorm">عجاج</button>
+              <button type="button" id="btn-weather-tornado" class="weather-pill-btn" data-weather-preset="dust_tornado">إعصار</button>
+            </div>
+            <div class="tornado-config-row">
+              <button type="button" id="btn-tornado-freq" class="weather-pill-btn" title="تغيير تكرار الإعصار الرملي">التكرار: 6د</button>
+              <button type="button" id="btn-tornado-intensity" class="weather-pill-btn" title="تغيير شدة الإعصار والرياح">الشدة: قياسي</button>
+              <button type="button" id="btn-tornado-audio" class="weather-pill-btn is-active" title="تشغيل أو كتم صوت العاصفة">الصوت: يعمل</button>
+              <button type="button" id="btn-tornado-now" class="weather-pill-btn" title="تشغيل إعصار رملي الآن للتجربة">تشغيل الآن</button>
             </div>
           </div>
           <div class="veh-drawer-section">
@@ -519,8 +527,8 @@
         <span><kbd dir="ltr">L</kbd> قفل الدفرنس</span>
         <span><kbd dir="ltr">T</kbd> الواير</span>
         <span><kbd dir="ltr">V</kbd> نزول/ركوب</span>
-        <span><kbd dir="ltr">1-3</kbd> أسلحة · <kbd dir="ltr">Z</kbd> منظار · <kbd dir="ltr">H</kbd> التقاط/شنطة</span>
-        <span><kbd dir="ltr">G</kbd> الورشة / بيع الصيد</span>
+        <span><kbd dir="ltr">1-3</kbd> أسلحة · <kbd dir="ltr">Z</kbd> منظار</span>
+        <span><kbd dir="ltr">G</kbd> الورشة</span>
         <span><kbd dir="ltr">K</kbd> الأنوار والأبواب</span>
         <span><kbd dir="ltr">F</kbd> تعديل</span>
         <span><kbd dir="ltr">F11</kbd> ملء الشاشة</span>

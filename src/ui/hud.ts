@@ -44,6 +44,10 @@ export interface HudActions {
   onToggleBlinker(mode: 'left' | 'right' | 'hazard'): void;
   onTogglePanel(panel: 'hood' | 'trunk' | 'doorFL' | 'doorFR'): void;
   onSelectWeather(preset: WeatherPreset): void;
+  onCycleTornadoFrequency(): void;
+  onCycleTornadoIntensity(): void;
+  onToggleTornadoAudio(): void;
+  onTriggerTornadoNow(): void;
   onSelectCharacter(id: CharacterId): void;
 }
 
@@ -144,10 +148,17 @@ export class HudController {
   private readonly vehDoorFRBtnEl: HTMLButtonElement | null;
   // Day/Night cycle & Weather HUD elements
   private readonly dayPhaseEl: HTMLElement | null;
+  private readonly tornadoCountdownEl: HTMLElement | null;
   private readonly weatherBadgeEl: HTMLElement | null;
   private readonly sandstormBannerEl: HTMLElement | null;
+  private readonly sandstormBannerTextEl: HTMLElement | null;
   private readonly weatherBtns: Record<WeatherPreset, HTMLButtonElement | null>;
+  private readonly tornadoFreqBtnEl: HTMLButtonElement | null;
+  private readonly tornadoIntensityBtnEl: HTMLButtonElement | null;
+  private readonly tornadoAudioBtnEl: HTMLButtonElement | null;
+  private readonly tornadoNowBtnEl: HTMLButtonElement | null;
   private readonly characterBtns: Record<CharacterId, HTMLButtonElement | null>;
+  private weatherToastMessage: string | null = null;
 
   private readonly onAirDownClick: () => void;
   private readonly onAirUpClick: () => void;
@@ -258,20 +269,43 @@ export class HudController {
     this.vehDoorFLBtnEl = document.getElementById('btn-veh-door-fl') as HTMLButtonElement | null;
     this.vehDoorFRBtnEl = document.getElementById('btn-veh-door-fr') as HTMLButtonElement | null;
     this.dayPhaseEl = document.getElementById('hud-day-phase');
+    this.tornadoCountdownEl = document.getElementById('hud-tornado-countdown');
     this.weatherBadgeEl = document.getElementById('hud-weather-badge');
     this.sandstormBannerEl = document.getElementById('sandstorm-banner');
+    this.sandstormBannerTextEl = document.getElementById('sandstorm-banner-text');
     this.weatherBtns = {
       auto: document.getElementById('btn-weather-auto') as HTMLButtonElement | null,
       sun: document.getElementById('btn-weather-sun') as HTMLButtonElement | null,
       rain: document.getElementById('btn-weather-rain') as HTMLButtonElement | null,
       night: document.getElementById('btn-weather-night') as HTMLButtonElement | null,
       sandstorm: document.getElementById('btn-weather-sandstorm') as HTMLButtonElement | null,
+      dust_tornado: document.getElementById('btn-weather-tornado') as HTMLButtonElement | null,
     };
-    (['auto', 'sun', 'rain', 'night', 'sandstorm'] as const).forEach((presetKey) => {
+    (['auto', 'sun', 'rain', 'night', 'sandstorm', 'dust_tornado'] as const).forEach((presetKey) => {
       this.weatherBtns[presetKey]?.addEventListener('click', () => {
         actions.onSelectWeather(presetKey);
         this.weatherBtns[presetKey]?.blur();
       });
+    });
+    this.tornadoFreqBtnEl = document.getElementById('btn-tornado-freq') as HTMLButtonElement | null;
+    this.tornadoIntensityBtnEl = document.getElementById('btn-tornado-intensity') as HTMLButtonElement | null;
+    this.tornadoAudioBtnEl = document.getElementById('btn-tornado-audio') as HTMLButtonElement | null;
+    this.tornadoNowBtnEl = document.getElementById('btn-tornado-now') as HTMLButtonElement | null;
+    this.tornadoFreqBtnEl?.addEventListener('click', () => {
+      actions.onCycleTornadoFrequency();
+      this.tornadoFreqBtnEl?.blur();
+    });
+    this.tornadoIntensityBtnEl?.addEventListener('click', () => {
+      actions.onCycleTornadoIntensity();
+      this.tornadoIntensityBtnEl?.blur();
+    });
+    this.tornadoAudioBtnEl?.addEventListener('click', () => {
+      actions.onToggleTornadoAudio();
+      this.tornadoAudioBtnEl?.blur();
+    });
+    this.tornadoNowBtnEl?.addEventListener('click', () => {
+      actions.onTriggerTornadoNow();
+      this.tornadoNowBtnEl?.blur();
     });
     this.characterBtns = {
       char_adventurer: document.getElementById('btn-char-adventurer') as HTMLButtonElement | null,
@@ -456,19 +490,93 @@ export class HudController {
     this.vehDoorFRBtnEl?.classList.toggle('is-active', acc.doorFROpen);
   }
 
+  public setWeatherToast(msg: string | null): void {
+    this.weatherToastMessage = msg;
+  }
+
   public syncWeather(weather: WeatherSnapshot): void {
     if (this.dayPhaseEl) {
       this.dayPhaseEl.textContent = `اليوم ${weather.dayCount} · ${weather.phaseLabelAr}`;
     }
+    if (this.tornadoCountdownEl) {
+      const tPhase = weather.tornadoPhase;
+      const isTornadoLive = tPhase === 'ramp_up' || tPhase === 'active' || tPhase === 'fade_out';
+      const isTornadoWarning = tPhase === 'warning';
+      this.tornadoCountdownEl.classList.toggle('is-warning', isTornadoWarning);
+      this.tornadoCountdownEl.classList.toggle('is-active', isTornadoLive);
+
+      if (isTornadoLive) {
+        const rem = Math.max(1, Math.ceil(weather.tornadoSecondsRemaining));
+        this.tornadoCountdownEl.textContent = `إعصار · ${rem}ث`;
+      } else if (!weather.tornadoConfig.enabled) {
+        this.tornadoCountdownEl.textContent = 'إعصار: متوقف';
+      } else if (isTornadoWarning) {
+        const sec = Math.max(1, Math.ceil(weather.tornadoSecondsUntilImpact));
+        this.tornadoCountdownEl.textContent = `إعصار خلال ${sec}ث`;
+      } else {
+        const totalSec = Math.max(0, Math.ceil(weather.tornadoSecondsUntilImpact));
+        const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+        const ss = String(totalSec % 60).padStart(2, '0');
+        this.tornadoCountdownEl.textContent = `إعصار: ${mm}:${ss}`;
+      }
+    }
     if (this.weatherBadgeEl) {
       this.weatherBadgeEl.textContent = weather.weatherLabelAr;
-      this.weatherBadgeEl.classList.toggle('is-storm', weather.sandstormIntensity > 0.22);
+      this.weatherBadgeEl.classList.toggle(
+        'is-storm',
+        weather.sandstormIntensity > 0.22 || weather.tornadoIntensity > 0.16,
+      );
       this.weatherBadgeEl.classList.toggle('is-rain', weather.rainIntensity > 0.22);
     }
-    this.sandstormBannerEl?.classList.toggle('hidden', weather.sandstormIntensity < 0.28);
-    (['auto', 'sun', 'rain', 'night', 'sandstorm'] as const).forEach((presetKey) => {
+
+    const isTornadoWarning = weather.tornadoPhase === 'warning';
+    const isTornadoActive =
+      weather.tornadoPhase === 'ramp_up' ||
+      weather.tornadoPhase === 'active' ||
+      weather.tornadoPhase === 'fade_out' ||
+      weather.tornadoIntensity > 0.2;
+    const showBanner = isTornadoWarning || isTornadoActive || weather.sandstormIntensity >= 0.28;
+    this.sandstormBannerEl?.classList.toggle('hidden', !showBanner);
+    this.sandstormBannerEl?.classList.toggle('is-warning', isTornadoWarning && !isTornadoActive);
+    this.sandstormBannerEl?.classList.toggle('is-tornado', isTornadoActive);
+
+    if (this.sandstormBannerTextEl && showBanner) {
+      if (isTornadoActive) {
+        const rem = Math.max(1, Math.ceil(weather.tornadoSecondsRemaining));
+        this.sandstormBannerTextEl.textContent =
+          weather.preset === 'dust_tornado'
+            ? '🌪️ إعصار رملي نشط — رياح جانبية قوية! (الدفرنس والتنسيم يثبّتان المركبة)'
+            : `🌪️ إعصار رملي نشط (${rem}ث) — رياح جانبية قوية! شغّل الدفرنس والأنوار`;
+      } else if (isTornadoWarning) {
+        const sec = Math.max(1, Math.ceil(weather.tornadoSecondsUntilImpact));
+        this.sandstormBannerTextEl.textContent = `⚠️ تحذير: إعصار رملي قادم خلال ${sec} ثانية!`;
+      } else {
+        this.sandstormBannerTextEl.textContent = 'عاصفة غبارية (عجاج) — شغّل الأنوار والفلشر';
+      }
+    }
+
+    (['auto', 'sun', 'rain', 'night', 'sandstorm', 'dust_tornado'] as const).forEach((presetKey) => {
       this.weatherBtns[presetKey]?.classList.toggle('is-active', weather.preset === presetKey);
     });
+
+    if (this.tornadoFreqBtnEl) {
+      const cfg = weather.tornadoConfig;
+      this.tornadoFreqBtnEl.textContent = !cfg.enabled
+        ? 'التكرار: متوقف'
+        : `التكرار: ${Math.round(cfg.intervalSeconds / 60)}د`;
+      this.tornadoFreqBtnEl.classList.toggle('is-active', cfg.enabled);
+    }
+    if (this.tornadoIntensityBtnEl) {
+      const s = weather.tornadoConfig.intensityScale;
+      const lbl = s < 0.8 ? 'خفيف' : s > 1.2 ? 'قوي' : 'قياسي';
+      this.tornadoIntensityBtnEl.textContent = `الشدة: ${lbl}`;
+    }
+    if (this.tornadoAudioBtnEl) {
+      this.tornadoAudioBtnEl.textContent = weather.tornadoConfig.audioEnabled
+        ? 'الصوت: يعمل'
+        : 'الصوت: صامت';
+      this.tornadoAudioBtnEl.classList.toggle('is-active', weather.tornadoConfig.audioEnabled);
+    }
   }
 
   public syncCharacter(id: CharacterId): void {
@@ -566,7 +674,11 @@ export class HudController {
       this.rescueCountEl.textContent = String(tow.rescueCount);
 
       const combinedToast =
-        multiplayer?.toastMessage ?? tow.toastMessage ?? hunting?.toastMessage ?? null;
+        this.weatherToastMessage ??
+        multiplayer?.toastMessage ??
+        tow.toastMessage ??
+        hunting?.toastMessage ??
+        null;
       const hasToast = combinedToast !== null;
       this.rescueToastEl.classList.toggle('hidden', !hasToast);
       if (combinedToast) {

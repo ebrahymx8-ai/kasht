@@ -1,8 +1,58 @@
 import * as THREE from 'three';
-import { clamp, sampleDuneHeight } from '../lib/terrain.ts';
+import { clamp, sampleDuneHeight, WORKSHOP_ZONE } from '../lib/terrain.ts';
 
-export type WeatherPreset = 'auto' | 'sun' | 'rain' | 'night' | 'sandstorm';
+export type WeatherPreset = 'auto' | 'sun' | 'rain' | 'night' | 'sandstorm' | 'dust_tornado';
 export type DayPhaseId = 'dawn' | 'noon' | 'afternoon' | 'sunset' | 'dusk' | 'night';
+export type TornadoPhase = 'idle' | 'warning' | 'ramp_up' | 'active' | 'fade_out';
+
+export interface DustTornadoConfig {
+  /** Enables recurring scheduled dust_tornado cycles (default true) */
+  enabled: boolean;
+  /** Interval between scheduled dust_tornado events in seconds (default 360s = 6 minutes) */
+  intervalSeconds: number;
+  /** Ramp-up duration in seconds (default 10s) */
+  rampUpSeconds: number;
+  /** Minimum active hold duration in seconds (default 35s) */
+  minHoldSeconds: number;
+  /** Maximum active hold duration in seconds (default 60s) */
+  maxHoldSeconds: number;
+  /** Fade-out duration in seconds (default 12s) */
+  fadeOutSeconds: number;
+  /** Pre-impact warning lead window in seconds (default 20s) */
+  warningLeadSeconds: number;
+  /** Storm visual & crosswind intensity multiplier (0.6 = light, 1.0 = normal, 1.4 = intense) */
+  intensityScale: number;
+  /** Optional procedural WebAudio desert wind/vortex rumble cue */
+  audioEnabled: boolean;
+}
+
+export const DEFAULT_DUST_TORNADO_CONFIG: DustTornadoConfig = {
+  enabled: true,
+  intervalSeconds: 360,
+  rampUpSeconds: 10,
+  minHoldSeconds: 35,
+  maxHoldSeconds: 60,
+  fadeOutSeconds: 12,
+  warningLeadSeconds: 20,
+  intensityScale: 1.0,
+  audioEnabled: true,
+};
+
+export interface RoomWeatherSyncState {
+  preset: WeatherPreset;
+  dayCount: number;
+  timeOfDay: number;
+  tornadoPhase: TornadoPhase;
+  tornadoCycleTimer: number;
+  tornadoPhaseTimer: number;
+  tornadoHoldDuration: number;
+  tornadoSeed: number;
+  tornadoOriginX: number;
+  tornadoOriginZ: number;
+  tornadoDirX: number;
+  tornadoDirZ: number;
+  updatedAt: number;
+}
 
 export interface WeatherSnapshot {
   preset: WeatherPreset;
@@ -13,20 +63,39 @@ export interface WeatherSnapshot {
   phaseLabelAr: string;
   /** 0..1 active rain intensity */
   rainIntensity: number;
-  /** 0..1 active sandstorm (غبار / عجاج) intensity */
+  /** 0..1 active sandstorm (غبار / عجاج) intensity (includes dust_tornado storm haze) */
   sandstormIntensity: number;
+  /** 0..1.4 active dust_tornado vortex & gust intensity */
+  tornadoIntensity: number;
+  /** Current dust_tornado state machine phase */
+  tornadoPhase: TornadoPhase;
+  /** Seconds until next scheduled dust_tornado ramp-up (0 while active) */
+  tornadoSecondsUntilImpact: number;
+  /** Seconds remaining in active/ramp/fade dust_tornado event (0 while idle/warning) */
+  tornadoSecondsRemaining: number;
+  /** One-shot warning / impact toast string when entering warning or impact */
+  tornadoWarningToast: string | null;
+  /** Normalized world XZ wind direction vector for physics crosswind & particle streaks */
+  windDirX: number;
+  windDirZ: number;
+  /** 0..1.4 gusting directional crosswind strength */
+  windStrength: number;
+  /** Current world position of the swirling vortex column (null if inactive) */
+  vortexWorldPos: { x: number; z: number } | null;
   /** 0..1 night darkness factor (0 = daytime, 1 = deep night) */
   nightFactor: number;
   /** Sun normalized direction vector (world space) */
   sunDir: THREE.Vector3;
   /** Moon normalized direction vector (world space) */
   moonDir: THREE.Vector3;
-  /** True during المغرب / العشا / الليل / الفجر, rain, or low-visibility عجاج */
+  /** True during المغرب / العشا / الليل / الفجر, rain, عجاج, or dust_tornado */
   autoHeadlightsRecommended: boolean;
-  /** 0..1 subtle wind camera buffeting during عجاج */
+  /** 0..1 subtle wind camera buffeting during عجاج / dust_tornado */
   windBuffet: number;
   /** Arabic label of current active weather condition */
   weatherLabelAr: string;
+  /** Active tornado frequency/intensity/audio configuration */
+  tornadoConfig: DustTornadoConfig;
 }
 
 /** Full 3-minute (180 second) real-time Arabian desert day/night cycle */
@@ -44,6 +113,11 @@ const PHASE_LABELS_AR: Record<DayPhaseId, string> = {
 function smoothstep01(t: number): number {
   const c = clamp(t, 0, 1);
   return c * c * (3 - 2 * c);
+}
+
+function seededUnit(seed: number): number {
+  const x = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+  return x - Math.floor(x);
 }
 
 export function getDayPhaseFromTime(t: number): DayPhaseId {
@@ -120,16 +194,169 @@ function createSandStreakTexture(): THREE.CanvasTexture {
   canvas.height = h;
   const ctx = canvas.getContext('2d');
   if (ctx) {
-    const grad = ctx.createRadialGradient(w / 2, h / 2, 2, w / 2, h / 2, w / 2);
-    grad.addColorStop(0, 'rgba(228, 178, 122, 0.56)');
-    grad.addColorStop(0.55, 'rgba(204, 148, 92, 0.24)');
+    // Soft elliptical radial gradient (zero boxy edges)
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.scale(1, h / w);
+    const grad = ctx.createRadialGradient(0, 0, 2, 0, 0, w / 2);
+    grad.addColorStop(0, 'rgba(232, 182, 126, 0.58)');
+    grad.addColorStop(0.5, 'rgba(206, 150, 94, 0.24)');
     grad.addColorStop(1, 'rgba(184, 128, 76, 0.0)');
     ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, w, h);
+    ctx.fillRect(-w / 2, -w / 2, w, w);
+    ctx.restore();
   }
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
+}
+
+function createSoftDustPuffTexture(): THREE.CanvasTexture {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const half = size / 2;
+    const grad = ctx.createRadialGradient(half, half, 2, half, half, half);
+    grad.addColorStop(0, 'rgba(235, 190, 134, 0.92)');
+    grad.addColorStop(0.45, 'rgba(212, 158, 98, 0.45)');
+    grad.addColorStop(1, 'rgba(184, 128, 74, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Lightweight procedural WebAudio desert wind & dust-vortex cue (zero external audio files).
+ * Safely unlocks on first user pointer/keyboard gesture and disposes cleanly on unmount.
+ */
+class TornadoAudioCue {
+  private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private windFilter: BiquadFilterNode | null = null;
+  private rumbleOsc: OscillatorNode | null = null;
+  private rumbleGain: GainNode | null = null;
+  private unlocked = false;
+  private disposed = false;
+
+  private readonly onUserGesture = (): void => {
+    this.unlocked = true;
+    if (this.ctx && this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+  };
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerdown', this.onUserGesture, { passive: true });
+      window.addEventListener('keydown', this.onUserGesture, { passive: true });
+    }
+  }
+
+  private ensureGraph(): void {
+    if (this.ctx || this.disposed || !this.unlocked || typeof window === 'undefined') return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    try {
+      const ctx = new AudioCtx();
+      // Looping 2-second brown/pink desert wind noise buffer
+      const bufLen = ctx.sampleRate * 2;
+      const noiseBuf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      let lastOut = 0;
+      for (let i = 0; i < bufLen; i++) {
+        const white = Math.random() * 2 - 1;
+        lastOut = (lastOut + 0.03 * white) / 1.03;
+        data[i] = clamp(lastOut * 3.1, -1, 1);
+      }
+
+      const noiseSrc = ctx.createBufferSource();
+      noiseSrc.buffer = noiseBuf;
+      noiseSrc.loop = true;
+
+      const windFilter = ctx.createBiquadFilter();
+      windFilter.type = 'bandpass';
+      windFilter.frequency.value = 340;
+      windFilter.Q.value = 0.85;
+
+      const masterGain = ctx.createGain();
+      masterGain.gain.value = 0;
+
+      // Subtle sub-bass swirling vortex rumble
+      const rumbleOsc = ctx.createOscillator();
+      rumbleOsc.type = 'triangle';
+      rumbleOsc.frequency.value = 56;
+
+      const rumbleGain = ctx.createGain();
+      rumbleGain.gain.value = 0;
+
+      noiseSrc.connect(windFilter);
+      windFilter.connect(masterGain);
+      rumbleOsc.connect(rumbleGain);
+      rumbleGain.connect(masterGain);
+      masterGain.connect(ctx.destination);
+
+      noiseSrc.start();
+      rumbleOsc.start();
+
+      this.ctx = ctx;
+      this.masterGain = masterGain;
+      this.windFilter = windFilter;
+      this.rumbleOsc = rumbleOsc;
+      this.rumbleGain = rumbleGain;
+    } catch {
+      // Ignore WebAudio restrictions cleanly
+    }
+  }
+
+  public update(intensity: number, gustWave: number, enabled: boolean): void {
+    if (this.disposed) return;
+    if (!enabled || intensity <= 0.015) {
+      if (this.masterGain && this.ctx) {
+        this.masterGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.2);
+      }
+      return;
+    }
+
+    this.ensureGraph();
+    if (!this.ctx || !this.masterGain || !this.windFilter || !this.rumbleOsc || !this.rumbleGain) {
+      return;
+    }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+
+    const now = this.ctx.currentTime;
+    const clampedInt = clamp(intensity, 0, 1.4);
+    this.masterGain.gain.setTargetAtTime(clampedInt * 0.14, now, 0.18);
+    this.windFilter.frequency.setTargetAtTime(240 + clampedInt * 320 + gustWave * 140, now, 0.15);
+    this.rumbleOsc.frequency.setTargetAtTime(48 + clampedInt * 20 + gustWave * 8, now, 0.2);
+    this.rumbleGain.gain.setTargetAtTime(clampedInt * 0.22, now, 0.2);
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', this.onUserGesture);
+      window.removeEventListener('keydown', this.onUserGesture);
+    }
+    if (this.ctx) {
+      void this.ctx.close().catch(() => {});
+      this.ctx = null;
+      this.masterGain = null;
+      this.windFilter = null;
+      this.rumbleOsc = null;
+      this.rumbleGain = null;
+    }
+  }
 }
 
 interface RainDropSlot {
@@ -150,10 +377,198 @@ interface SandStreakSlot {
   phase: number;
 }
 
+interface AirborneSandGrain {
+  x: number;
+  y: number;
+  z: number;
+  speed: number;
+  phase: number;
+}
+
+interface VortexDebrisSlot {
+  angle: number;
+  heightNorm: number;
+  radiusOffset: number;
+  angularSpeed: number;
+  riseSpeed: number;
+}
+
+interface VortexShellLayer {
+  mesh: THREE.Mesh;
+  uniforms: {
+    uTime: { value: number };
+    uOpacity: { value: number };
+    uColorCore: { value: THREE.Color };
+    uColorEdge: { value: THREE.Color };
+    uSwirlSpeed: { value: number };
+    uNoiseScale: { value: number };
+    uBendAmp: { value: number };
+  };
+}
+
+/**
+ * Creates a soft-edged, noise-distorted swirling dust funnel shell (zero boxy/sharp cylinder edges).
+ */
+function createVortexFunnelLayer(
+  topRadius: number,
+  bottomRadius: number,
+  height: number,
+  radialSegments: number,
+  heightSegments: number,
+  swirlSpeed: number,
+  noiseScale: number,
+  bendAmp: number,
+  colorCoreHex: string,
+  colorEdgeHex: string,
+): { layer: VortexShellLayer; geo: THREE.BufferGeometry; mat: THREE.ShaderMaterial } {
+  const geo = new THREE.CylinderGeometry(
+    topRadius,
+    bottomRadius,
+    height,
+    radialSegments,
+    heightSegments,
+    true,
+  );
+  // Shift geometry so y = 0 sits at the ground base and y = height at the cloud top
+  geo.translate(0, height * 0.5, 0);
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uOpacity: { value: 0 },
+    uColorCore: { value: new THREE.Color(colorCoreHex) },
+    uColorEdge: { value: new THREE.Color(colorEdgeHex) },
+    uSwirlSpeed: { value: swirlSpeed },
+    uNoiseScale: { value: noiseScale },
+    uBendAmp: { value: bendAmp },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    uniforms,
+    vertexShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uSwirlSpeed;
+      uniform float uBendAmp;
+      varying vec2 vUv;
+      varying vec3 vWorldNormal;
+      varying vec3 vWorldPos;
+      varying float vHeightT;
+
+      void main() {
+        vUv = uv;
+        float h = clamp(uv.y, 0.0, 1.0);
+        vHeightT = h;
+
+        // Graceful trumpet flare (narrow agile base -> sweeping wide dusty crown)
+        float flare = 0.72 + 0.52 * pow(h, 1.45);
+        vec3 p = position;
+        p.x *= flare;
+        p.z *= flare;
+
+        // Organic helical S-curve sway along the column height
+        float swayPhase = h * 3.6 - uTime * (1.35 * uSwirlSpeed);
+        p.x += sin(swayPhase) * uBendAmp * (0.2 + 0.8 * h);
+        p.z += cos(swayPhase * 0.85 + 1.1) * uBendAmp * (0.2 + 0.8 * h);
+
+        // Subtle radial breathing turbulence
+        float ripple = sin(atan(p.z, p.x) * 4.0 + h * 9.0 - uTime * 3.8 * uSwirlSpeed);
+        p.xz += normalize(p.xz + vec2(1e-4)) * ripple * (0.45 + h * 1.4);
+
+        vec4 worldPos = modelMatrix * vec4(p, 1.0);
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uOpacity;
+      uniform vec3 uColorCore;
+      uniform vec3 uColorEdge;
+      uniform float uSwirlSpeed;
+      uniform float uNoiseScale;
+      varying vec2 vUv;
+      varying vec3 vWorldNormal;
+      varying vec3 vWorldPos;
+      varying float vHeightT;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      float valueNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+      }
+
+      float fbm(vec2 p) {
+        float val = 0.0;
+        float amp = 0.55;
+        for (int i = 0; i < 4; i++) {
+          val += amp * valueNoise(p);
+          p = p * 2.03 + vec2(7.1, 3.7);
+          amp *= 0.5;
+        }
+        return val;
+      }
+
+      void main() {
+        // Helical scrolling UV noise (seamless around circumference via polar-wrapped streaks)
+        float angle = vUv.x * 6.2831853;
+        float spin = uTime * uSwirlSpeed;
+        vec2 swirlUv = vec2(
+          sin(angle + vHeightT * 5.2 - spin * 1.9) * uNoiseScale,
+          vHeightT * (uNoiseScale * 2.1) - spin * 0.65
+        );
+        vec2 swirlUv2 = vec2(
+          cos(angle - vHeightT * 3.8 + spin * 1.2) * (uNoiseScale * 1.35),
+          vHeightT * (uNoiseScale * 3.2) - spin * 1.15
+        );
+
+        float n1 = fbm(swirlUv);
+        float n2 = fbm(swirlUv2);
+        float dustDensity = smoothstep(0.24, 0.84, n1 * 0.62 + n2 * 0.48);
+
+        // Soft silhouette Fresnel fade so cylinder sides NEVER look sharp or boxy
+        vec3 viewDir = normalize(cameraPosition - vWorldPos);
+        float ndv = abs(dot(normalize(vWorldNormal), viewDir));
+        float edgeFeather = smoothstep(0.06, 0.58, ndv);
+
+        // Smooth top & bottom vertical feathering into dunes and desert sky
+        float bottomFade = smoothstep(0.0, 0.14, vHeightT);
+        float topFade = 1.0 - smoothstep(0.58, 1.0, vHeightT);
+
+        float alpha = dustDensity * edgeFeather * bottomFade * topFade * uOpacity;
+        if (alpha < 0.004) discard;
+
+        vec3 col = mix(uColorCore, uColorEdge, clamp(vHeightT * 0.72 + n2 * 0.35, 0.0, 1.0));
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 3;
+  return { layer: { mesh, uniforms }, geo, mat };
+}
+
 /**
  * Manages the 3-minute Arabian desert day/night cycle (`dayCount`, 6 phases), crisp twinkling
- * starfield dome, moon disc & halo, rain droplet streaks (`مطر`), and scheduled 2-day desert
- * sandstorms (`غبار` / `عجاج` every `dayCount % 2 === 0` during `الظهر`/`العصر`).
+ * starfield dome, moon disc & halo, rain droplet streaks (`مطر`), scheduled 2-day sandstorms,
+ * AND the recurring 6-minute (360s) host-authoritative `dust_tornado` sandstorm vortex event
+ * with multi-layered swirling funnel shaders, airborne sand particles, camera-tied wind streaks,
+ * crosswind physics vectors, HUD countdown/warnings, and optional procedural WebAudio cue.
  */
 export class DesertWeatherSystem {
   private readonly scene: THREE.Scene;
@@ -164,6 +579,25 @@ export class DesertWeatherSystem {
   private rainIntensity = 0;
   private sandstormIntensity = 0;
   private isScoped = false;
+
+  // Recurring 6-minute (360s) dust_tornado state machine
+  private tornadoConfig: DustTornadoConfig = { ...DEFAULT_DUST_TORNADO_CONFIG };
+  private tornadoPhase: TornadoPhase = 'idle';
+  private tornadoCycleTimer = 0;
+  private tornadoPhaseTimer = 0;
+  private tornadoHoldDuration = 46;
+  private tornadoSeed = 17;
+  private tornadoIntensity = 0;
+  private tornadoOriginX = 64;
+  private tornadoOriginZ = -58;
+  private tornadoDirX = -0.86;
+  private tornadoDirZ = 0.51;
+  private warningToastDispatched = false;
+  private impactToastDispatched = false;
+  private pendingToast: string | null = null;
+
+  // Optional procedural WebAudio wind/vortex rumble cue
+  private readonly audioCue = new TornadoAudioCue();
 
   // Celestial objects (starfield dome + moon disc & atmospheric halo)
   private readonly starPoints: THREE.Points;
@@ -182,14 +616,34 @@ export class DesertWeatherSystem {
   private readonly rainMat: THREE.LineBasicMaterial;
   private readonly rainLines: THREE.LineSegments;
 
-  // Wind-driven عجاج blowing sand streak pool (220 InstancedMesh ribbons)
-  private readonly sandCount = 220;
+  // Wind-driven blowing sand streak pool (260 soft radial InstancedMesh streaks tied to focus/camera)
+  private readonly sandCount = 260;
   private readonly sandSlots: SandStreakSlot[] = [];
   private readonly sandGeo: THREE.PlaneGeometry;
   private readonly sandMat: THREE.MeshBasicMaterial;
   private readonly sandMesh: THREE.InstancedMesh;
-  private readonly tmpDummy = new THREE.Object3D();
 
+  // Dense camera-tied airborne sand particle cloud (420 soft radial grains, single draw call)
+  private readonly airborneCount = 420;
+  private readonly airborneGrains: AirborneSandGrain[] = [];
+  private readonly airborneGeo: THREE.BufferGeometry;
+  private readonly airborneMat: THREE.PointsMaterial;
+  private readonly airbornePoints: THREE.Points;
+
+  // Multi-layered swirling dust_tornado vortex assembly (3 concentric funnel layers + ground collar + debris spiral)
+  private readonly vortexGroup: THREE.Group;
+  private readonly vortexLayers: VortexShellLayer[] = [];
+  private readonly vortexCollarUniforms: {
+    uTime: { value: number };
+    uOpacity: { value: number };
+  };
+  private readonly vortexDebrisCount = 280;
+  private readonly vortexDebris: VortexDebrisSlot[] = [];
+  private readonly vortexDebrisGeo: THREE.BufferGeometry;
+  private readonly vortexDebrisMat: THREE.PointsMaterial;
+  private readonly vortexDebrisPoints: THREE.Points;
+
+  private readonly tmpDummy = new THREE.Object3D();
   private readonly sunDir = new THREE.Vector3(-0.78, 0.31, -0.54).normalize();
   private readonly moonDir = new THREE.Vector3(0.78, -0.31, 0.54).normalize();
   private readonly disposables: Array<{ dispose(): void }> = [];
@@ -206,11 +660,10 @@ export class DesertWeatherSystem {
     const cTmp = new THREE.Color();
 
     for (let i = 0; i < starCount; i++) {
-      // Uniform upper hemisphere distribution above horizon
       const u = Math.random();
       const v = Math.random();
       const theta = u * Math.PI * 2;
-      const sinPhi = 0.08 + v * 0.92; // Stay cleanly above desert horizon
+      const sinPhi = 0.08 + v * 0.92;
       const cosPhi = Math.sqrt(Math.max(0, 1 - sinPhi * sinPhi));
       const r = 840;
 
@@ -221,7 +674,6 @@ export class DesertWeatherSystem {
       starSizes[i] = 1.6 + Math.pow(Math.random(), 2.2) * 3.4;
       starPhases[i] = Math.random() * Math.PI * 2;
 
-      // Natural warm-white / pale blue-white star spectral tints
       const tint = Math.random();
       if (tint < 0.25) cTmp.set('#d4e4ff');
       else if (tint < 0.5) cTmp.set('#fff3db');
@@ -343,9 +795,9 @@ export class DesertWeatherSystem {
     scene.add(this.rainLines);
     this.disposables.push(this.rainGeo, this.rainMat);
 
-    // 4. Directional Blowing Sand Streaks for عجاج (InstancedMesh billboard ribbons)
+    // 4. Directional Blowing Sand Streaks (InstancedMesh soft radial ribbons tied to camera/focus)
     const streakTex = createSandStreakTexture();
-    this.sandGeo = new THREE.PlaneGeometry(4.4, 0.95);
+    this.sandGeo = new THREE.PlaneGeometry(4.6, 0.92);
     this.sandMat = new THREE.MeshBasicMaterial({
       map: streakTex,
       color: '#d8a368',
@@ -362,30 +814,268 @@ export class DesertWeatherSystem {
     for (let i = 0; i < this.sandCount; i++) {
       this.sandSlots.push({
         x: (Math.random() - 0.5) * 58,
-        y: 0.6 + Math.random() * 11.5,
+        y: 0.5 + Math.random() * 11.5,
         z: (Math.random() - 0.5) * 58,
-        speed: 19 + Math.random() * 12,
-        scaleX: 0.7 + Math.random() * 1.15,
-        scaleY: 0.6 + Math.random() * 0.85,
+        speed: 20 + Math.random() * 14,
+        scaleX: 0.7 + Math.random() * 1.25,
+        scaleY: 0.55 + Math.random() * 0.85,
         phase: Math.random() * Math.PI * 2,
       });
     }
     scene.add(this.sandMesh);
     this.disposables.push(streakTex, this.sandGeo, this.sandMat);
+
+    // 5. Dense Airborne Sand Grain Particle Cloud (camera-tied mobile-friendly Points)
+    const puffTex = createSoftDustPuffTexture();
+    const airbornePos = new Float32Array(this.airborneCount * 3);
+    for (let i = 0; i < this.airborneCount; i++) {
+      this.airborneGrains.push({
+        x: (Math.random() - 0.5) * 46,
+        y: 0.3 + Math.random() * 14,
+        z: (Math.random() - 0.5) * 46,
+        speed: 14 + Math.random() * 16,
+        phase: Math.random() * Math.PI * 2,
+      });
+    }
+    this.airborneGeo = new THREE.BufferGeometry();
+    this.airborneGeo.setAttribute('position', new THREE.BufferAttribute(airbornePos, 3));
+    this.airborneMat = new THREE.PointsMaterial({
+      map: puffTex,
+      color: '#dfb076',
+      size: 0.65,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      sizeAttenuation: true,
+    });
+    this.airbornePoints = new THREE.Points(this.airborneGeo, this.airborneMat);
+    this.airbornePoints.frustumCulled = false;
+    this.airbornePoints.renderOrder = 4;
+    this.airbornePoints.visible = false;
+    scene.add(this.airbornePoints);
+    this.disposables.push(puffTex, this.airborneGeo, this.airborneMat);
+
+    // 6. Multi-Layered Swirling Dust Tornado Vortex Assembly
+    this.vortexGroup = new THREE.Group();
+    this.vortexGroup.name = 'desert_dust_tornado_vortex';
+    this.vortexGroup.visible = false;
+
+    const layerConfigs: Array<[number, number, number, number, number, number, number, number, string, string]> = [
+      // Inner dense funnel core
+      [14, 3.8, 76, 32, 24, 1.45, 2.4, 3.2, '#b97b42', '#d7a268'],
+      // Mid swirling dust sheath (counter-phased noise & wider flare)
+      [25, 7.6, 86, 32, 22, 1.05, 1.9, 4.4, '#c78a4e', '#e2b27c'],
+      // Outer atmospheric sand veil (ultra-soft feathered envelope)
+      [38, 13.5, 96, 28, 18, 0.72, 1.5, 5.6, '#d39a60', '#e8c092'],
+    ];
+
+    for (const cfg of layerConfigs) {
+      const built = createVortexFunnelLayer(...cfg);
+      this.vortexLayers.push(built.layer);
+      this.vortexGroup.add(built.layer.mesh);
+      this.disposables.push(built.geo, built.mat);
+    }
+
+    // Soft radial swirling ground-dust collar hugging the dunes beneath the funnel
+    this.vortexCollarUniforms = {
+      uTime: { value: 0 },
+      uOpacity: { value: 0 },
+    };
+    const collarGeo = new THREE.CircleGeometry(34, 40);
+    collarGeo.rotateX(-Math.PI / 2);
+    const collarMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: this.vortexCollarUniforms,
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uOpacity;
+        varying vec2 vUv;
+        void main() {
+          vec2 p = vUv * 2.0 - 1.0;
+          float r = length(p);
+          if (r > 1.0) discard;
+          float ang = atan(p.y, p.x);
+          float swirl = 0.5 + 0.5 * sin(ang * 4.0 - r * 11.0 + uTime * 3.2);
+          float swirl2 = 0.5 + 0.5 * cos(ang * 7.0 + r * 8.0 - uTime * 4.1);
+          float ring = smoothstep(1.0, 0.16, r) * (0.55 + 0.45 * smoothstep(0.0, 0.25, r));
+          float alpha = ring * (0.55 + 0.45 * (swirl * 0.6 + swirl2 * 0.4)) * uOpacity;
+          vec3 col = mix(vec3(0.76, 0.53, 0.31), vec3(0.88, 0.69, 0.47), r);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+    });
+    const collarMesh = new THREE.Mesh(collarGeo, collarMat);
+    collarMesh.position.y = 0.45;
+    collarMesh.frustumCulled = false;
+    collarMesh.renderOrder = 3;
+    this.vortexGroup.add(collarMesh);
+    this.disposables.push(collarGeo, collarMat);
+
+    // Swirling vortex sand/debris particle spiral
+    const debrisPos = new Float32Array(this.vortexDebrisCount * 3);
+    for (let i = 0; i < this.vortexDebrisCount; i++) {
+      this.vortexDebris.push({
+        angle: Math.random() * Math.PI * 2,
+        heightNorm: Math.random(),
+        radiusOffset: 0.8 + Math.random() * 1.15,
+        angularSpeed: 2.2 + Math.random() * 2.8,
+        riseSpeed: 0.08 + Math.random() * 0.14,
+      });
+    }
+    this.vortexDebrisGeo = new THREE.BufferGeometry();
+    this.vortexDebrisGeo.setAttribute('position', new THREE.BufferAttribute(debrisPos, 3));
+    this.vortexDebrisMat = new THREE.PointsMaterial({
+      map: puffTex,
+      color: '#e0af74',
+      size: 2.6,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      sizeAttenuation: true,
+    });
+    this.vortexDebrisPoints = new THREE.Points(this.vortexDebrisGeo, this.vortexDebrisMat);
+    this.vortexDebrisPoints.frustumCulled = false;
+    this.vortexDebrisPoints.renderOrder = 4;
+    this.vortexGroup.add(this.vortexDebrisPoints);
+    this.disposables.push(this.vortexDebrisGeo, this.vortexDebrisMat);
+
+    scene.add(this.vortexGroup);
   }
 
   public setPreset(preset: WeatherPreset): void {
+    const prev = this.preset;
     this.preset = preset;
     if (preset === 'night') {
-      // Jump straight into crisp moonlit night so the player sees stars & moon immediately
       this.timeOfDay = 0.86;
     } else if (preset === 'sun' && getDayPhaseFromTime(this.timeOfDay) === 'night') {
       this.timeOfDay = 0.42;
+    } else if (preset === 'dust_tornado' && prev !== 'dust_tornado') {
+      if (this.tornadoPhase === 'idle' || this.tornadoPhase === 'warning') {
+        this.startTornadoEvent(0, 0);
+      }
+    } else if (prev === 'dust_tornado' && preset !== 'dust_tornado' && preset !== 'auto') {
+      // Switching explicitly to sun/rain/night cleanly fades out an active forced tornado
+      if (this.tornadoPhase === 'ramp_up' || this.tornadoPhase === 'active') {
+        this.tornadoPhase = 'fade_out';
+        this.tornadoPhaseTimer = 0;
+      }
     }
   }
 
   public getPreset(): WeatherPreset {
     return this.preset;
+  }
+
+  public getTornadoConfig(): DustTornadoConfig {
+    return { ...this.tornadoConfig };
+  }
+
+  public updateTornadoConfig(partial: Partial<DustTornadoConfig>): DustTornadoConfig {
+    if (typeof partial.enabled === 'boolean') this.tornadoConfig.enabled = partial.enabled;
+    if (typeof partial.intervalSeconds === 'number' && Number.isFinite(partial.intervalSeconds)) {
+      this.tornadoConfig.intervalSeconds = clamp(partial.intervalSeconds, 30, 1800);
+      if (this.tornadoCycleTimer >= this.tornadoConfig.intervalSeconds) {
+        this.tornadoCycleTimer = Math.max(0, this.tornadoConfig.intervalSeconds - 15);
+      }
+    }
+    if (typeof partial.intensityScale === 'number' && Number.isFinite(partial.intensityScale)) {
+      this.tornadoConfig.intensityScale = clamp(partial.intensityScale, 0.35, 1.6);
+    }
+    if (typeof partial.audioEnabled === 'boolean') {
+      this.tornadoConfig.audioEnabled = partial.audioEnabled;
+    }
+    return this.getTornadoConfig();
+  }
+
+  /** Immediately triggers a full dust_tornado lifecycle (ramp-up -> 35..60s active -> fade-out) */
+  public triggerDustTornadoNow(focusX = 0, focusZ = 0): void {
+    this.startTornadoEvent(focusX, focusZ);
+  }
+
+  private startTornadoEvent(focusX: number, focusZ: number): void {
+    this.tornadoSeed += 1;
+    const u1 = seededUnit(this.tornadoSeed * 1.7 + 3);
+    const u2 = seededUnit(this.tornadoSeed * 2.9 + 11);
+    const u3 = seededUnit(this.tornadoSeed * 4.3 + 23);
+
+    this.tornadoHoldDuration = Math.round(
+      this.tornadoConfig.minHoldSeconds +
+        u1 * (this.tornadoConfig.maxHoldSeconds - this.tornadoConfig.minHoldSeconds),
+    );
+    this.tornadoPhase = 'ramp_up';
+    this.tornadoPhaseTimer = 0;
+    this.tornadoCycleTimer = this.tornadoConfig.intervalSeconds;
+    this.warningToastDispatched = true;
+    this.impactToastDispatched = false;
+
+    // Pick a sweeping desert path offset ~48..70m away so the vortex moves across the dunes visibly
+    // without parking directly over the player or blocking the enclosed workshop bay
+    const sweepAngle = u2 * Math.PI * 2;
+    this.tornadoDirX = Math.cos(sweepAngle);
+    this.tornadoDirZ = Math.sin(sweepAngle);
+    const perpX = -this.tornadoDirZ;
+    const perpZ = this.tornadoDirX;
+    const lateralSide = u3 > 0.5 ? 1 : -1;
+    const lateralDist = 42 + u1 * 22;
+
+    this.tornadoOriginX = focusX - this.tornadoDirX * 72 + perpX * lateralSide * lateralDist;
+    this.tornadoOriginZ = focusZ - this.tornadoDirZ * 72 + perpZ * lateralSide * lateralDist;
+    this.pendingToast = '🌪️ بدأ إعصار رملي (عجاج دوّار) — تمسّك بالقيادة وشغّل الدفرنس!';
+    this.impactToastDispatched = true;
+  }
+
+  public exportSyncState(): RoomWeatherSyncState {
+    return {
+      preset: this.preset,
+      dayCount: this.dayCount,
+      timeOfDay: this.timeOfDay,
+      tornadoPhase: this.tornadoPhase,
+      tornadoCycleTimer: this.tornadoCycleTimer,
+      tornadoPhaseTimer: this.tornadoPhaseTimer,
+      tornadoHoldDuration: this.tornadoHoldDuration,
+      tornadoSeed: this.tornadoSeed,
+      tornadoOriginX: this.tornadoOriginX,
+      tornadoOriginZ: this.tornadoOriginZ,
+      tornadoDirX: this.tornadoDirX,
+      tornadoDirZ: this.tornadoDirZ,
+      updatedAt: Date.now(),
+    };
+  }
+
+  /** Applies host-authoritative weather & dust_tornado cycle state on non-host co-op clients */
+  public applyRemoteSyncState(sync: RoomWeatherSyncState): void {
+    if (!sync || typeof sync.timeOfDay !== 'number') return;
+    this.preset = sync.preset;
+    this.dayCount = Math.max(1, Math.round(sync.dayCount || 1));
+    this.timeOfDay = ((sync.timeOfDay % 1) + 1) % 1;
+    const prevPhase = this.tornadoPhase;
+    this.tornadoPhase = sync.tornadoPhase;
+    this.tornadoCycleTimer = Math.max(0, sync.tornadoCycleTimer || 0);
+    this.tornadoPhaseTimer = Math.max(0, sync.tornadoPhaseTimer || 0);
+    this.tornadoHoldDuration = clamp(
+      sync.tornadoHoldDuration || 45,
+      this.tornadoConfig.minHoldSeconds,
+      this.tornadoConfig.maxHoldSeconds,
+    );
+    this.tornadoSeed = sync.tornadoSeed || this.tornadoSeed;
+    this.tornadoOriginX = Number.isFinite(sync.tornadoOriginX) ? sync.tornadoOriginX : 64;
+    this.tornadoOriginZ = Number.isFinite(sync.tornadoOriginZ) ? sync.tornadoOriginZ : -58;
+    this.tornadoDirX = Number.isFinite(sync.tornadoDirX) ? sync.tornadoDirX : -0.86;
+    this.tornadoDirZ = Number.isFinite(sync.tornadoDirZ) ? sync.tornadoDirZ : 0.51;
+
+    if (prevPhase !== 'warning' && sync.tornadoPhase === 'warning') {
+      this.pendingToast = '⚠️ تحذير: إعصار رملي يقترب من الصحراء خلال ثوانٍ!';
+    } else if (prevPhase !== 'ramp_up' && prevPhase !== 'active' && sync.tornadoPhase === 'ramp_up') {
+      this.pendingToast = '🌪️ بدأ إعصار رملي (عجاج دوّار) — رياح جانبية قوية!';
+    }
   }
 
   public setScopedMode(scoped: boolean): void {
@@ -398,21 +1088,20 @@ export class DesertWeatherSystem {
     focusX: number,
     focusY: number,
     focusZ: number,
+    isAuthoritative = true,
   ): WeatherSnapshot {
     const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 1 / 60;
+    this.pendingToast = null;
 
     // 1. Advance 3-minute full day/night clock (held at selected sky only when preset forces night/sun)
     if (this.preset === 'night') {
-      // Gently drift across starry night sky
       this.timeOfDay = 0.84 + 0.08 * Math.sin(elapsedSeconds * 0.04);
     } else if (this.preset === 'sun') {
-      // Keep sunny golden/midday cycle progressing smoothly between 0.22 (الظهر) and 0.52 (العصر)
       this.timeOfDay += safeDt / (DAY_CYCLE_SECONDS * 1.8);
       if (this.timeOfDay > 0.54 || this.timeOfDay < 0.2) {
         this.timeOfDay = 0.24;
       }
     } else {
-      // Continuous 180-second (3 minute) full cycle across all 6 Arabian phases
       this.timeOfDay += safeDt / DAY_CYCLE_SECONDS;
       if (this.timeOfDay >= 1.0) {
         this.timeOfDay -= 1.0;
@@ -422,20 +1111,116 @@ export class DesertWeatherSystem {
 
     const phaseId = getDayPhaseFromTime(this.timeOfDay);
 
-    // 2. Compute smooth Sun & Moon celestial arc:
-    // t = 0.04 sunrise (horizon), t = 0.31 zenith noon, t = 0.62 sunset (horizon), t = 0.86 midnight nadir
+    // 2. Compute smooth Sun & Moon celestial arc
     const solarAngle = (this.timeOfDay - 0.04) * Math.PI * 2;
-    const sunElev = Math.sin(solarAngle); // +1 at noon, -1 at midnight
+    const sunElev = Math.sin(solarAngle);
     const sunAzim = Math.cos(solarAngle);
     this.sunDir.set(-sunAzim * 0.84, sunElev * 0.92, -0.44 - sunAzim * 0.14).normalize();
-
-    // Moon rises opposite the sun with slight seasonal declination tilt so it shines high across night sky
     this.moonDir.set(sunAzim * 0.78, -sunElev * 0.88 + 0.08, 0.42 + sunAzim * 0.12).normalize();
 
     const nightFactor = clamp(smoothstep01((-this.sunDir.y + 0.12) / 0.34), 0, 1);
 
-    // 3. Scheduled 2-Day Sandstorm (غبار / عجاج): triggers automatically every even day (dayCount % 2 === 0)
-    // during الظهر / العصر (timeOfDay 0.28..0.52 -> ~6s ramp-in, ~32s peak, ~6s fade-out)
+    // 3. Recurring 6-Minute (360s) dust_tornado State Machine (10s ramp-up -> 35..60s hold -> 12s fade-out)
+    const cfg = this.tornadoConfig;
+    const autoTornadoAllowed = cfg.enabled && (this.preset === 'auto' || this.preset === 'dust_tornado');
+    let rawTornadoIntensity = 0;
+    let secondsUntilImpact = Math.max(0, cfg.intervalSeconds - this.tornadoCycleTimer);
+    let secondsRemaining = 0;
+
+    if (this.tornadoPhase === 'idle' || this.tornadoPhase === 'warning') {
+      if (autoTornadoAllowed) {
+        if (this.preset === 'dust_tornado' && isAuthoritative) {
+          this.startTornadoEvent(focusX, focusZ);
+        } else {
+          this.tornadoCycleTimer += safeDt;
+          secondsUntilImpact = Math.max(0, cfg.intervalSeconds - this.tornadoCycleTimer);
+
+          if (secondsUntilImpact <= 0) {
+            if (isAuthoritative) {
+              this.startTornadoEvent(focusX, focusZ);
+            } else {
+              // Non-host waits gracefully at 0s until host snapshot advances phase (with 3s fallback)
+              if (this.tornadoCycleTimer >= cfg.intervalSeconds + 3.0) {
+                this.startTornadoEvent(focusX, focusZ);
+              } else {
+                this.tornadoPhase = 'warning';
+              }
+            }
+          } else if (secondsUntilImpact <= cfg.warningLeadSeconds) {
+            this.tornadoPhase = 'warning';
+            if (!this.warningToastDispatched) {
+              this.warningToastDispatched = true;
+              this.pendingToast = `⚠️ تحذير: إعصار رملي قادم خلال ${Math.ceil(secondsUntilImpact)} ثانية!`;
+            }
+          } else {
+            this.tornadoPhase = 'idle';
+            this.warningToastDispatched = false;
+          }
+        }
+      } else {
+        this.tornadoPhase = 'idle';
+        this.warningToastDispatched = false;
+      }
+    }
+
+    if (this.tornadoPhase === 'ramp_up') {
+      this.tornadoPhaseTimer += safeDt;
+      const t = clamp(this.tornadoPhaseTimer / Math.max(1, cfg.rampUpSeconds), 0, 1);
+      rawTornadoIntensity = smoothstep01(t);
+      secondsUntilImpact = 0;
+      secondsRemaining =
+        Math.max(0, cfg.rampUpSeconds - this.tornadoPhaseTimer) +
+        this.tornadoHoldDuration +
+        cfg.fadeOutSeconds;
+
+      if (this.tornadoPhaseTimer >= cfg.rampUpSeconds) {
+        this.tornadoPhase = 'active';
+        this.tornadoPhaseTimer = 0;
+        if (!this.impactToastDispatched) {
+          this.impactToastDispatched = true;
+          this.pendingToast = '🌪️ الإعصار الرملي في ذروته — انتبه للرياح الجانبية!';
+        }
+      }
+    } else if (this.tornadoPhase === 'active') {
+      this.tornadoPhaseTimer += safeDt;
+      // Hold indefinitely if user explicitly selected the dust_tornado preset, otherwise hold 35..60s
+      const holdLimit = this.preset === 'dust_tornado' ? Number.POSITIVE_INFINITY : this.tornadoHoldDuration;
+      const gustPulse = 0.92 + 0.08 * Math.sin(elapsedSeconds * 1.9) + 0.05 * Math.cos(elapsedSeconds * 3.4);
+      rawTornadoIntensity = clamp(gustPulse, 0.84, 1.06);
+      secondsUntilImpact = 0;
+      secondsRemaining =
+        this.preset === 'dust_tornado'
+          ? 60
+          : Math.max(0, this.tornadoHoldDuration - this.tornadoPhaseTimer) + cfg.fadeOutSeconds;
+
+      if (this.tornadoPhaseTimer >= holdLimit) {
+        this.tornadoPhase = 'fade_out';
+        this.tornadoPhaseTimer = 0;
+      }
+    } else if (this.tornadoPhase === 'fade_out') {
+      this.tornadoPhaseTimer += safeDt;
+      const t = clamp(this.tornadoPhaseTimer / Math.max(1, cfg.fadeOutSeconds), 0, 1);
+      rawTornadoIntensity = 1 - smoothstep01(t);
+      secondsUntilImpact = 0;
+      secondsRemaining = Math.max(0, cfg.fadeOutSeconds - this.tornadoPhaseTimer);
+
+      if (this.tornadoPhaseTimer >= cfg.fadeOutSeconds) {
+        this.tornadoPhase = 'idle';
+        this.tornadoPhaseTimer = 0;
+        this.tornadoCycleTimer = 0;
+        this.warningToastDispatched = false;
+        this.impactToastDispatched = false;
+        rawTornadoIntensity = 0;
+        secondsUntilImpact = cfg.intervalSeconds;
+        secondsRemaining = 0;
+      }
+    }
+
+    const targetTornado = clamp(rawTornadoIntensity * cfg.intensityScale, 0, 1.45);
+    this.tornadoIntensity += (targetTornado - this.tornadoIntensity) * (1 - Math.exp(-3.5 * safeDt));
+    if (this.tornadoIntensity < 0.004 && targetTornado === 0) this.tornadoIntensity = 0;
+
+    // 4. Rain & Baseline Scheduled 2-Day Sandstorm (blended cleanly with dust_tornado)
     let targetSandstorm = 0;
     let targetRain = 0;
 
@@ -443,26 +1228,133 @@ export class DesertWeatherSystem {
       targetRain = 1.0;
     } else if (this.preset === 'sandstorm') {
       targetSandstorm = 1.0;
+    } else if (this.preset === 'dust_tornado') {
+      targetSandstorm = clamp(this.tornadoIntensity * 0.92, 0, 1);
     } else if (this.preset === 'auto') {
       if (this.dayCount % 2 === 0 && this.timeOfDay >= 0.28 && this.timeOfDay <= 0.52) {
         const rampIn = smoothstep01((this.timeOfDay - 0.28) / 0.036);
         const fadeOut = 1 - smoothstep01((this.timeOfDay - 0.484) / 0.036);
         targetSandstorm = clamp(Math.min(rampIn, fadeOut), 0, 1);
       }
+      targetSandstorm = Math.max(targetSandstorm, clamp(this.tornadoIntensity * 0.95, 0, 1));
     }
 
-    const weatherAlpha = 1 - Math.exp(-1.2 * safeDt);
+    const weatherAlpha = 1 - Math.exp(-1.4 * safeDt);
     this.rainIntensity += (targetRain - this.rainIntensity) * weatherAlpha;
     this.sandstormIntensity += (targetSandstorm - this.sandstormIntensity) * weatherAlpha;
     if (this.rainIntensity < 0.004 && targetRain === 0) this.rainIntensity = 0;
     if (this.sandstormIntensity < 0.004 && targetSandstorm === 0) this.sandstormIntensity = 0;
 
-    // 4. Update Starfield Dome & Moon Disc/Halo (occluded by rain, sandstorm & dimmed inside منظار)
-    const skyClarity = clamp(
-      (1 - this.rainIntensity * 0.88) * (1 - this.sandstormIntensity * 0.94),
-      0,
-      1,
-    );
+    // 5. Update Multi-Layered Swirling Dust Tornado Vortex Mesh
+    const vortexActive = this.tornadoIntensity > 0.015;
+    this.vortexGroup.visible = vortexActive;
+    let vortexWorldPos: { x: number; z: number } | null = null;
+
+    // Base directional desert wind vector (twists smoothly when vortex sweeps past)
+    let windDirX = 0.89;
+    let windDirZ = 0.45;
+
+    if (vortexActive) {
+      // Total elapsed seconds inside current tornado event drives smooth desert travel across dunes
+      const eventElapsed =
+        this.tornadoPhase === 'ramp_up'
+          ? this.tornadoPhaseTimer
+          : this.tornadoPhase === 'active'
+            ? cfg.rampUpSeconds + this.tornadoPhaseTimer
+            : cfg.rampUpSeconds + this.tornadoHoldDuration + this.tornadoPhaseTimer;
+
+      // Sweeping curved path across dunes (2.6 m/s drift + gentle S-meander)
+      const perpX = -this.tornadoDirZ;
+      const perpZ = this.tornadoDirX;
+      const meander = Math.sin(eventElapsed * 0.16 + this.tornadoSeed) * 18.0;
+      let vx = this.tornadoOriginX + this.tornadoDirX * (eventElapsed * 2.65) + perpX * meander;
+      let vz = this.tornadoOriginZ + this.tornadoDirZ * (eventElapsed * 2.65) + perpZ * meander;
+
+      // Keep vortex within visible scenic range (~140m) and gently steer around the enclosed workshop bay
+      const distToWorkshop = Math.hypot(vx - WORKSHOP_ZONE.x, vz - WORKSHOP_ZONE.z);
+      if (distToWorkshop < 28) {
+        const push = (28 - distToWorkshop) / Math.max(distToWorkshop, 0.01);
+        vx += (vx - WORKSHOP_ZONE.x) * push;
+        vz += (vz - WORKSHOP_ZONE.z) * push;
+      }
+
+      // Gently keep the moving vortex within scenic driving horizon if player drives very far away
+      const dxFocus = vx - focusX;
+      const dzFocus = vz - focusZ;
+      const distFocus = Math.hypot(dxFocus, dzFocus);
+      if (distFocus > 155) {
+        const pull = 125 / distFocus;
+        vx = focusX + dxFocus * pull;
+        vz = focusZ + dzFocus * pull;
+      }
+
+      vortexWorldPos = { x: vx, z: vz };
+
+      const groundY = sampleDuneHeight(vx, vz);
+      const scaleHoriz = 0.55 + clamp(this.tornadoIntensity, 0, 1.2) * 0.52;
+      const scaleVert = 0.65 + clamp(this.tornadoIntensity, 0, 1.2) * 0.42;
+      this.vortexGroup.position.set(vx, groundY - 1.2, vz);
+      this.vortexGroup.scale.set(scaleHoriz, scaleVert, scaleHoriz);
+
+      const scopeDim = this.isScoped ? 0.35 : 1.0;
+      const layerOpacities = [0.56, 0.38, 0.22];
+      for (let i = 0; i < this.vortexLayers.length; i++) {
+        const layer = this.vortexLayers[i];
+        layer.uniforms.uTime.value = elapsedSeconds;
+        layer.uniforms.uOpacity.value = clamp(
+          this.tornadoIntensity * layerOpacities[i] * scopeDim,
+          0,
+          0.68,
+        );
+      }
+      this.vortexCollarUniforms.uTime.value = elapsedSeconds;
+      this.vortexCollarUniforms.uOpacity.value = clamp(this.tornadoIntensity * 0.54 * scopeDim, 0, 0.62);
+
+      // Animate swirling funnel debris particles
+      const dPosArr = (this.vortexDebrisGeo.attributes.position as THREE.BufferAttribute)
+        .array as Float32Array;
+      for (let i = 0; i < this.vortexDebrisCount; i++) {
+        const d = this.vortexDebris[i];
+        d.angle += d.angularSpeed * (0.75 + this.tornadoIntensity * 0.65) * safeDt;
+        d.heightNorm += d.riseSpeed * safeDt;
+        if (d.heightNorm > 1) d.heightNorm -= 1;
+
+        const h = d.heightNorm;
+        const rad = (5.2 + Math.pow(h, 1.35) * 24.0) * d.radiusOffset;
+        const yLocal = 1.0 + h * 76.0;
+        const swayX = Math.sin(h * 3.6 - elapsedSeconds * 1.4) * 3.4 * (0.2 + 0.8 * h);
+        const swayZ = Math.cos(h * 3.1 - elapsedSeconds * 1.1) * 3.4 * (0.2 + 0.8 * h);
+
+        dPosArr[i * 3] = Math.cos(d.angle) * rad + swayX;
+        dPosArr[i * 3 + 1] = yLocal;
+        dPosArr[i * 3 + 2] = Math.sin(d.angle) * rad + swayZ;
+      }
+      (this.vortexDebrisGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      this.vortexDebrisMat.opacity = clamp(this.tornadoIntensity * 0.52 * scopeDim, 0, 0.58);
+
+      // Compute directional crosswind blending ambient gust + tangential vortex inflow near the funnel
+      const relX = focusX - vx;
+      const relZ = focusZ - vz;
+      const relDist = Math.hypot(relX, relZ);
+      const proximity = clamp(1 - relDist / 145, 0, 1);
+      if (relDist > 1.0) {
+        // CCW tangential wind around the funnel + slight desert storm drift
+        const tangX = -relZ / relDist;
+        const tangZ = relX / relDist;
+        windDirX = this.tornadoDirX * (0.55 - 0.35 * proximity) + tangX * (0.45 + 0.55 * proximity);
+        windDirZ = this.tornadoDirZ * (0.55 - 0.35 * proximity) + tangZ * (0.45 + 0.55 * proximity);
+        const wLen = Math.hypot(windDirX, windDirZ) || 1;
+        windDirX /= wLen;
+        windDirZ /= wLen;
+      } else {
+        windDirX = this.tornadoDirX;
+        windDirZ = this.tornadoDirZ;
+      }
+    }
+
+    // 6. Update Starfield Dome & Moon Disc/Halo
+    const effectiveDust = Math.max(this.sandstormIntensity, clamp(this.tornadoIntensity, 0, 1));
+    const skyClarity = clamp((1 - this.rainIntensity * 0.88) * (1 - effectiveDust * 0.94), 0, 1);
     const scopeAtten = this.isScoped ? 0.35 : 1.0;
     const starVis = smoothstep01((nightFactor - 0.28) / 0.55) * skyClarity * scopeAtten;
 
@@ -481,23 +1373,22 @@ export class DesertWeatherSystem {
     this.moonHaloMat.opacity = moonVis * 0.52;
     this.moonGroup.visible = moonVis > 0.01;
 
-    // 5. Update Falling Rain Streaks (`مطر`, hidden inside منظار)
+    // 7. Update Falling Rain Streaks (`مطر`, hidden inside منظار)
     const showRain = this.rainIntensity > 0.02 && !this.isScoped;
     this.rainLines.visible = showRain;
     if (showRain) {
       this.rainMat.opacity = clamp(this.rainIntensity * 0.44, 0, 0.48);
       const posArr = (this.rainGeo.attributes.position as THREE.BufferAttribute).array as Float32Array;
-      const windX = 3.2;
-      const windZ = 1.4;
+      const rWindX = 3.2;
+      const rWindZ = 1.4;
       const halfSpan = 21;
 
       for (let i = 0; i < this.rainCount; i++) {
         const d = this.rainDrops[i];
-        d.x += windX * safeDt;
+        d.x += rWindX * safeDt;
         d.y -= d.speedY * safeDt;
-        d.z += windZ * safeDt;
+        d.z += rWindZ * safeDt;
 
-        // Keep drops wrapped smoothly inside the 42m box around the player
         if (d.x - focusX > halfSpan) d.x -= halfSpan * 2;
         if (d.x - focusX < -halfSpan) d.x += halfSpan * 2;
         if (d.z - focusZ > halfSpan) d.z -= halfSpan * 2;
@@ -513,30 +1404,31 @@ export class DesertWeatherSystem {
         posArr[base] = d.x;
         posArr[base + 1] = d.y;
         posArr[base + 2] = d.z;
-        posArr[base + 3] = d.x - windX * 0.032 * d.len;
+        posArr[base + 3] = d.x - rWindX * 0.032 * d.len;
         posArr[base + 4] = d.y + d.len;
-        posArr[base + 5] = d.z - windZ * 0.032 * d.len;
+        posArr[base + 5] = d.z - rWindZ * 0.032 * d.len;
       }
       (this.rainGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     }
 
-    // 6. Update Directional Blowing Sand Streaks (`غبار / عجاج`, clamped gently in منظار so optics stay usable)
-    const showSand = this.sandstormIntensity > 0.03;
+    // 8. Update Camera-Tied Directional Blowing Sand Streaks + Airborne Sand Particles
+    const showSand = effectiveDust > 0.03;
     this.sandMesh.visible = showSand;
+    this.airbornePoints.visible = showSand && !this.isScoped;
+
     if (showSand) {
+      const gustSpeedMult = 0.6 + effectiveDust * 0.75 + this.tornadoIntensity * 0.45;
       this.sandMat.opacity = clamp(
-        this.sandstormIntensity * (this.isScoped ? 0.08 : 0.34),
+        (effectiveDust * 0.34 + this.tornadoIntensity * 0.14) * (this.isScoped ? 0.22 : 1.0),
         0,
-        0.36,
+        0.48,
       );
       const halfSpan = 29;
-      const windDirX = 0.91;
-      const windDirZ = 0.41;
       const windYaw = Math.atan2(windDirX, windDirZ);
 
       for (let i = 0; i < this.sandCount; i++) {
         const s = this.sandSlots[i];
-        const v = s.speed * (0.55 + this.sandstormIntensity * 0.65);
+        const v = s.speed * gustSpeedMult;
         s.x += windDirX * v * safeDt;
         s.z += windDirZ * v * safeDt;
 
@@ -546,40 +1438,95 @@ export class DesertWeatherSystem {
         if (s.z - focusZ < -halfSpan) s.z += halfSpan * 2;
 
         const floorY = sampleDuneHeight(s.x, s.z);
-        const yWorld = floorY + s.y + Math.sin(elapsedSeconds * 2.4 + s.phase) * 0.45;
+        const yWorld = floorY + s.y + Math.sin(elapsedSeconds * 2.8 + s.phase) * 0.55;
 
         this.tmpDummy.position.set(s.x, yWorld, s.z);
-        this.tmpDummy.rotation.set(0, windYaw + Math.PI * 0.5, 0.06);
+        this.tmpDummy.rotation.set(0, windYaw + Math.PI * 0.5, 0.07);
         this.tmpDummy.scale.set(
-          s.scaleX * (0.8 + this.sandstormIntensity * 0.65),
-          s.scaleY * (0.7 + this.sandstormIntensity * 0.5),
+          s.scaleX * (0.85 + effectiveDust * 0.72 + this.tornadoIntensity * 0.3),
+          s.scaleY * (0.68 + effectiveDust * 0.48),
           1,
         );
         this.tmpDummy.updateMatrix();
         this.sandMesh.setMatrixAt(i, this.tmpDummy.matrix);
       }
       this.sandMesh.instanceMatrix.needsUpdate = true;
+
+      if (!this.isScoped) {
+        const grainPos = (this.airborneGeo.attributes.position as THREE.BufferAttribute)
+          .array as Float32Array;
+        const gSpan = 23;
+        this.airborneMat.opacity = clamp(
+          effectiveDust * 0.36 + this.tornadoIntensity * 0.26,
+          0,
+          0.62,
+        );
+        for (let i = 0; i < this.airborneCount; i++) {
+          const g = this.airborneGrains[i];
+          const gv = g.speed * gustSpeedMult;
+          g.x += windDirX * gv * safeDt;
+          g.z += windDirZ * gv * safeDt;
+          g.y += Math.sin(elapsedSeconds * 3.1 + g.phase) * 1.4 * safeDt;
+
+          if (g.x - focusX > gSpan) g.x -= gSpan * 2;
+          if (g.x - focusX < -gSpan) g.x += gSpan * 2;
+          if (g.z - focusZ > gSpan) g.z -= gSpan * 2;
+          if (g.z - focusZ < -gSpan) g.z += gSpan * 2;
+          if (g.y < 0.35 || g.y > 15.5) g.y = 0.6 + Math.random() * 12;
+
+          const floorY = sampleDuneHeight(g.x, g.z);
+          grainPos[i * 3] = g.x;
+          grainPos[i * 3 + 1] = floorY + g.y;
+          grainPos[i * 3 + 2] = g.z;
+        }
+        (this.airborneGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      }
     }
 
-    // 7. Auto-headlights recommendation & Arabic weather label
+    // 9. Gust wave, optional WebAudio cue, auto-headlights & Arabic labels
+    const gustWave = 0.65 + 0.35 * Math.sin(elapsedSeconds * 2.4) + 0.15 * Math.cos(elapsedSeconds * 4.3);
+    const windStrength = clamp(
+      this.tornadoIntensity * gustWave + this.sandstormIntensity * 0.32 * gustWave,
+      0,
+      1.45,
+    );
+
+    this.audioCue.update(
+      Math.max(this.tornadoIntensity, this.sandstormIntensity * 0.55),
+      gustWave,
+      cfg.audioEnabled,
+    );
+
     const isLowLightPhase =
       phaseId === 'sunset' || phaseId === 'dusk' || phaseId === 'night' || phaseId === 'dawn';
     const autoHeadlightsRecommended =
-      isLowLightPhase || this.rainIntensity > 0.25 || this.sandstormIntensity > 0.32;
+      isLowLightPhase ||
+      this.rainIntensity > 0.25 ||
+      this.sandstormIntensity > 0.32 ||
+      this.tornadoIntensity > 0.2;
 
     const windBuffet =
-      this.sandstormIntensity > 0.12
+      effectiveDust > 0.12
         ? clamp(
-            this.sandstormIntensity * (0.65 + 0.35 * Math.sin(elapsedSeconds * 2.3)),
+            (this.tornadoIntensity * 0.92 + this.sandstormIntensity * 0.55) *
+              (0.62 + 0.38 * Math.sin(elapsedSeconds * 2.6)),
             0,
-            1,
+            1.15,
           )
         : 0;
 
     let weatherLabelAr = 'صافي';
-    if (this.sandstormIntensity > 0.22) weatherLabelAr = 'عجاج / غبار';
-    else if (this.rainIntensity > 0.22) weatherLabelAr = 'مطر';
-    else if (nightFactor > 0.65) weatherLabelAr = 'ليل صافي';
+    if (this.tornadoIntensity > 0.18 || this.tornadoPhase === 'ramp_up' || this.tornadoPhase === 'active') {
+      weatherLabelAr = 'إعصار رملي';
+    } else if (this.tornadoPhase === 'warning') {
+      weatherLabelAr = 'تحذير إعصار';
+    } else if (this.sandstormIntensity > 0.22) {
+      weatherLabelAr = 'عجاج / غبار';
+    } else if (this.rainIntensity > 0.22) {
+      weatherLabelAr = 'مطر';
+    } else if (nightFactor > 0.65) {
+      weatherLabelAr = 'ليل صافي';
+    }
 
     return {
       preset: this.preset,
@@ -589,17 +1536,35 @@ export class DesertWeatherSystem {
       phaseLabelAr: PHASE_LABELS_AR[phaseId],
       rainIntensity: this.rainIntensity,
       sandstormIntensity: this.sandstormIntensity,
+      tornadoIntensity: this.tornadoIntensity,
+      tornadoPhase: this.tornadoPhase,
+      tornadoSecondsUntilImpact: secondsUntilImpact,
+      tornadoSecondsRemaining: secondsRemaining,
+      tornadoWarningToast: this.pendingToast,
+      windDirX,
+      windDirZ,
+      windStrength,
+      vortexWorldPos,
       nightFactor,
       sunDir: this.sunDir,
       moonDir: this.moonDir,
       autoHeadlightsRecommended,
       windBuffet,
       weatherLabelAr,
+      tornadoConfig: { ...this.tornadoConfig },
     };
   }
 
   public dispose(): void {
-    this.scene.remove(this.starPoints, this.moonGroup, this.rainLines, this.sandMesh);
+    this.audioCue.dispose();
+    this.scene.remove(
+      this.starPoints,
+      this.moonGroup,
+      this.rainLines,
+      this.sandMesh,
+      this.airbornePoints,
+      this.vortexGroup,
+    );
     for (const d of this.disposables) d.dispose();
   }
 }

@@ -67,6 +67,7 @@ import {
   type HumanoidRigBones,
 } from '../scene/cabinOccupant.ts';
 import type { OnFootState } from '../scene/playerOnFoot.ts';
+import type { RoomWeatherSyncState } from '../scene/weatherSystem.ts';
 import type { DesertHorseSystem, HorseGait } from './horses.ts';
 
 export const MAX_ROOM_PLAYERS = 4;
@@ -180,6 +181,7 @@ interface RoomDocumentData {
   lastWalletDelta?: number;
   lastWalletActorId?: string;
   lastWalletActorName?: string;
+  weather?: RoomWeatherSyncState;
   updatedAt: number;
 }
 
@@ -476,6 +478,10 @@ export class MultiplayerManager {
   private toastMessage: string | null = null;
   private toastTimer = 0;
   private onStateChanged: (() => void) | null = null;
+  private onRemoteWeatherSync: ((sync: RoomWeatherSyncState) => void) | null = null;
+  private lastWeatherWriteMs = 0;
+  private lastWeatherWriteSig = '';
+  private lastAppliedWeatherUpdatedAt = 0;
 
   private readonly tmpSeatWorld = new THREE.Vector3();
   private readonly tmpSeatQuat = new THREE.Quaternion();
@@ -520,6 +526,32 @@ export class MultiplayerManager {
 
   public setStateChangeListener(cb: () => void): void {
     this.onStateChanged = cb;
+  }
+
+  public setRemoteWeatherListener(cb: (sync: RoomWeatherSyncState) => void): void {
+    this.onRemoteWeatherSync = cb;
+  }
+
+  public isWeatherAuthoritative(): boolean {
+    return !this.connected || this.isHost;
+  }
+
+  /**
+   * Publishes host-authoritative weather & 6-minute `dust_tornado` cycle state to `rooms/{roomCode}`
+   * (throttled every 4s or immediately on preset/phase change to stay gentle on Firestore quotas).
+   */
+  public syncLocalWeatherIfHost(sync: RoomWeatherSyncState): void {
+    if (!this.connected || !this.isHost || !this.roomDocRef) return;
+    const now = performance.now();
+    const sig = `${sync.preset}|${sync.tornadoPhase}|${sync.tornadoSeed}|${sync.dayCount}`;
+    if (sig === this.lastWeatherWriteSig && now - this.lastWeatherWriteMs < 4000) {
+      return;
+    }
+    this.lastWeatherWriteSig = sig;
+    this.lastWeatherWriteMs = now;
+    void updateDoc(this.roomDocRef, { weather: sync }).catch(() => {
+      // Ignore transient network errors; next throttle tick retries cleanly
+    });
   }
 
   public setLocalCharacterAssignedListener(cb: (id: CharacterId) => void): void {
@@ -793,6 +825,9 @@ export class MultiplayerManager {
     this.connecting = false;
     this.isHost = false;
     this.roomHostId = null;
+    this.lastWeatherWriteSig = '';
+    this.lastWeatherWriteMs = 0;
+    this.lastAppliedWeatherUpdatedAt = 0;
     const prevCode = this.roomCode;
     this.roomCode = null;
     this.sharedWalletSar = null;
@@ -863,6 +898,16 @@ export class MultiplayerManager {
           3.2,
         );
       }
+    }
+
+    if (
+      !this.isHost &&
+      data.weather &&
+      typeof data.weather.updatedAt === 'number' &&
+      data.weather.updatedAt > this.lastAppliedWeatherUpdatedAt
+    ) {
+      this.lastAppliedWeatherUpdatedAt = data.weather.updatedAt;
+      this.onRemoteWeatherSync?.(data.weather);
     }
 
     this.onStateChanged?.();

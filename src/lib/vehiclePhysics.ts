@@ -240,6 +240,9 @@ export class VehiclePhysics {
   private dynamicObstacles: readonly RockObstacle[] = [];
   private externalForceX = 0;
   private externalForceZ = 0;
+  private weatherWindX = 0;
+  private weatherWindZ = 0;
+  private weatherBoggingDragBoost = 0;
   private accumulator = 0;
   private prevCompressions: WheelTuple<number> = [0, 0, 0, 0];
   private prevForwardSpeed = 0;
@@ -292,6 +295,9 @@ export class VehiclePhysics {
     this.steerSawEnergy = 0;
     this.externalForceX = 0;
     this.externalForceZ = 0;
+    this.weatherWindX = 0;
+    this.weatherWindZ = 0;
+    this.weatherBoggingDragBoost = 0;
   }
 
   /**
@@ -300,6 +306,18 @@ export class VehiclePhysics {
   public setExternalForce(fx: number, fz: number): void {
     this.externalForceX = fx;
     this.externalForceZ = fz;
+  }
+
+  /**
+   * Injects directional dust-tornado crosswind force (world-space Newtons baseline) and
+   * peak-gust sand bogging drag boost (0..1.4) for the current frame.
+   */
+  public setWeatherEffects(windForceX: number, windForceZ: number, boggingDragBoost: number): void {
+    this.weatherWindX = Number.isFinite(windForceX) ? windForceX : 0;
+    this.weatherWindZ = Number.isFinite(windForceZ) ? windForceZ : 0;
+    this.weatherBoggingDragBoost = Number.isFinite(boggingDragBoost)
+      ? clamp(boggingDragBoost, 0, 1.5)
+      : 0;
   }
 
   /**
@@ -915,6 +933,10 @@ export class VehiclePhysics {
       if (s.diffLock) {
         boggingBuild *= 0.38;
       }
+      // Peak dust_tornado gusts slightly increase soft-sand bogging buildup
+      if (this.weatherBoggingDragBoost > 0.01) {
+        boggingBuild *= 1 + this.weatherBoggingDragBoost * 0.16;
+      }
     }
 
     // Bogging recovery:
@@ -1038,14 +1060,16 @@ export class VehiclePhysics {
 
     // Sand rolling resistance + deep sinkage plowing drag + heavy bogging trapping drag
     // Inside concrete workshop bay: low paved-concrete rolling resistance and zero bogging/sink drag
+    const stormSandDragMult = onSolidConcrete ? 1.0 : 1.0 + this.weatherBoggingDragBoost * 0.2;
     const sandRollingCoeff = onSolidConcrete
       ? 0.022
-      : 0.042 +
-        avgSoftness * (0.045 + 0.19 * Math.pow(psiNorm, 1.25) + 0.14 * overPsi) +
-        avgSink * 0.72;
+      : (0.042 +
+          avgSoftness * (0.045 + 0.19 * Math.pow(psiNorm, 1.25) + 0.14 * overPsi) +
+          avgSink * 0.72) *
+        stormSandDragMult;
     const boggingDragCoeff = onSolidConcrete
       ? 0
-      : s.bogging * (0.52 + 0.46 * psiNorm + 0.34 * overPsi);
+      : s.bogging * (0.52 + 0.46 * psiNorm + 0.34 * overPsi) * stormSandDragMult;
     const rollingDrag =
       groundedCount > 0
         ? -Math.sign(vFwd) *
@@ -1059,11 +1083,36 @@ export class VehiclePhysics {
     const flexDrag = lowPsiFactor * 0.45;
     const aeroAndPlowDrag = -(0.65 + avgSink * 7.5 + flexDrag) * vFwd * Math.abs(vFwd);
 
+    // Directional dust_tornado crosswind force:
+    // Stronger on lighter/taller builds, dampened by diffLock and aired-down low tire pressure,
+    // and shielded inside the enclosed concrete workshop bay so garage tuning stays completely still.
+    let windFwdForce = 0;
+    let windLatForce = 0;
+    if (!inWorkshopBay && (this.weatherWindX !== 0 || this.weatherWindZ !== 0)) {
+      const massExposure = clamp(2150 / Math.max(900, cfg.mass), 0.72, 1.45);
+      const heightExposure = clamp(
+        (cfg.restSuspensionLength + cfg.wheelRadius + cfg.cogHeight) / 1.52,
+        0.85,
+        1.35,
+      );
+      const diffDamp = s.diffLock ? 0.62 : 1.0;
+      const psiDamp = 0.58 + 0.42 * psiNorm;
+      const windScale = massExposure * heightExposure * diffDamp * psiDamp;
+      windFwdForce = (this.weatherWindX * fwdX + this.weatherWindZ * fwdZ) * windScale * 0.55;
+      windLatForce = (this.weatherWindX * rightX + this.weatherWindZ * rightZ) * windScale;
+    }
+
     // Project optional external towing force into vehicle local forward & lateral axes
     const extFwdForce = this.externalForceX * fwdX + this.externalForceZ * fwdZ;
     const extLatForce = this.externalForceX * rightX + this.externalForceZ * rightZ;
     const totalFwdForce =
-      driveForce + brakeForce + gravityFwd + rollingDrag + aeroAndPlowDrag + extFwdForce;
+      driveForce +
+      brakeForce +
+      gravityFwd +
+      rollingDrag +
+      aeroAndPlowDrag +
+      extFwdForce +
+      windFwdForce;
 
     // Lateral tire grip on sand with real Coulomb static friction (stiction) so parked rig NEVER drifts right!
     const sidewallSquirm = lowPsiFactor * highSpeedFactor * 0.32;
@@ -1081,10 +1130,18 @@ export class VehiclePhysics {
         : 0;
 
     // Static lateral friction deadzone: on flat or mild slopes at near-zero lateral speed, tires hold still cleanly
-    const externalLatForce = gravityLat + flexWobbleForce + extLatForce;
+    // while active tornado crosswinds act directly on moving vehicles (or strong peak gusts) without causing zero-wind drift.
+    const baseExternalLatForce = gravityLat + flexWobbleForce + extLatForce;
+    const effectiveWindLat =
+      Math.abs(vFwd) > 0.45 || Math.abs(windLatForce) > 1600 ? windLatForce : 0;
     const staticLatHold = maxLatFriction * (Math.abs(vFwd) < 0.8 ? 0.52 : 0.24);
     let totalLatForce: number;
-    if (groundedCount >= 2 && Math.abs(vLat) < 0.22 && Math.abs(externalLatForce) <= staticLatHold) {
+    if (
+      groundedCount >= 2 &&
+      Math.abs(vLat) < 0.22 &&
+      Math.abs(baseExternalLatForce) <= staticLatHold &&
+      effectiveWindLat === 0
+    ) {
       totalLatForce = 0;
     } else {
       const latFrictionForce = clamp(
@@ -1092,7 +1149,12 @@ export class VehiclePhysics {
         -maxLatFriction,
         maxLatFriction,
       );
-      totalLatForce = latFrictionForce + externalLatForce;
+      totalLatForce =
+        latFrictionForce +
+        (Math.abs(baseExternalLatForce) <= staticLatHold && Math.abs(vLat) < 0.22
+          ? 0
+          : baseExternalLatForce) +
+        effectiveWindLat;
     }
 
     // Integrate horizontal velocity in local frame, then transform back to world XZ
@@ -1116,11 +1178,19 @@ export class VehiclePhysics {
       newVFwd = clamp(newVFwd * Math.exp(-(4.2 - 2.6 * this.steerSawEnergy) * dt), -maxCrawlMs, maxCrawlMs);
     }
 
+    // Subtle crosswind body-roll nudge during peak dust_tornado gusts (clamped safely below flip threshold)
+    if (!s.flipped && !inWorkshopBay && Math.abs(windLatForce) > 250) {
+      const windRollNudge = clamp((-windLatForce / Math.max(900, cfg.mass)) * cfg.cogHeight * 0.04, -0.06, 0.06);
+      s.roll = clamp(s.roll + windRollNudge * dt * 3.0, -0.36, 0.36);
+    }
+
     // Clean stationary parking hold when idle/parked on flat or mild slopes (zero phantom creep or rightward drift)
+    const strongGustActive = Math.abs(windLatForce) > maxLatFriction * 0.28;
     const isIdleParked =
       groundedCount >= 2 &&
       Math.abs(driveCmd) < 0.02 &&
       !diggingActive &&
+      !strongGustActive &&
       Math.abs(newVFwd) < 0.22 &&
       Math.abs(newVLat) < 0.25 &&
       (input.brake || (Math.abs(uphillSlope) < 0.18 && Math.abs(lateralSlope) < 0.24));

@@ -3,7 +3,6 @@ import * as THREE from 'three';
 import {
   clamp,
   clampCameraAgainstWorkshop,
-  HUNTING_SHOP_ZONE,
   sampleDriveableHeight,
   WORKSHOP_ZONE,
 } from './lib/terrain.ts';
@@ -36,14 +35,14 @@ import { DesertWeatherSystem } from './scene/weatherSystem.ts';
 import { AiBotManager } from './scene/aiBots.ts';
 import { TowSystem } from './scene/towSystem.ts';
 import { PlayerOnFootController } from './scene/playerOnFoot.ts';
+import { DesertFalconSystem } from './game/falcons.ts';
 import { DesertHorseSystem, type HorseHudState } from './game/horses.ts';
-import { DesertHuntingSystem, type HuntingHudState } from './game/hunting.ts';
+import { DesertHuntingSystem } from './game/hunting.ts';
 import { MultiplayerManager, type MultiplayerHudState } from './game/multiplayer.ts';
 import { WeaponSystem, type WeaponHudState } from './game/weapons.ts';
 import { InputController } from './ui/controls.ts';
 import { HudController } from './ui/hud.ts';
 import { GarageController } from './ui/garage.ts';
-import { HuntingShopController } from './ui/huntingShop.ts';
 import { MultiplayerModalController } from './ui/multiplayerUi.ts';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -256,11 +255,11 @@ function bootstrap(): void {
   const initialCharacterId: CharacterId = resolveInitialCharacterId();
   const onFoot = new PlayerOnFootController(scene, initialCharacterId);
 
-  // Hunting, horses, weapon & online multiplayer systems are initialized AFTER initial vehicle spawn inside try/catch guards
+  // Ambient wildlife (rabbits/jerboas/pigeons + soaring falcons), horses, weapons & co-op multiplayer
+  let falconSystem: DesertFalconSystem | null = null;
   let horseSystem: DesertHorseSystem | null = null;
   let huntingSystem: DesertHuntingSystem | null = null;
   let weaponSystem: WeaponSystem | null = null;
-  let huntingShop: HuntingShopController | null = null;
   let multiplayer: MultiplayerManager | null = null;
   let mpModal: MultiplayerModalController | null = null;
   let lastMultiplayerHud: MultiplayerHudState | undefined;
@@ -641,7 +640,8 @@ function bootstrap(): void {
 
   const handleFireWeapon = (): void => {
     if (!onFoot.state.active || horseSystem?.isMounted() || isAnyModalOpen() || !weaponSystem) return;
-    const fired = weaponSystem.fire(camera, huntingSystem);
+    // Peaceful ambient wildlife mode: fire with full two-handed recoil/audio and zero hunting damage
+    const fired = weaponSystem.fire(camera, null);
     if (fired) {
       onFoot.triggerWeaponRecoil(weaponSystem.getActiveWeapon());
     }
@@ -706,11 +706,9 @@ function bootstrap(): void {
     },
   });
 
-  const isAnyModalOpen = (): boolean =>
-    garage.isOpen() || Boolean(huntingShop?.isOpen()) || Boolean(mpModal?.isOpen());
+  const isAnyModalOpen = (): boolean => garage.isOpen() || Boolean(mpModal?.isOpen());
   const closeAllModals = (): void => {
     garage.close();
-    huntingShop?.close();
     mpModal?.close();
   };
 
@@ -734,25 +732,9 @@ function bootstrap(): void {
     return Math.hypot(px - WORKSHOP_ZONE.x, pz - WORKSHOP_ZONE.z) <= WORKSHOP_ZONE.radius;
   };
 
-  const isPlayerInHuntingShop = (): boolean => {
-    const px = onFoot.state.active ? onFoot.state.x : physics.state.position.x;
-    const pz = onFoot.state.active ? onFoot.state.z : physics.state.position.z;
-    return Math.hypot(px - HUNTING_SHOP_ZONE.x, pz - HUNTING_SHOP_ZONE.z) <= HUNTING_SHOP_ZONE.radius;
-  };
-
   const handleToggleGarage = (): void => {
     if (garage.isOpen()) {
       garage.close();
-      return;
-    }
-    if (huntingShop?.isOpen()) {
-      huntingShop.close();
-      return;
-    }
-    if (isPlayerInHuntingShop() && huntingShop) {
-      exitCanvasPointerLock();
-      weaponSystem?.exitScope();
-      huntingShop.open('sell');
       return;
     }
     if (!isPlayerInWorkshopBay()) {
@@ -766,17 +748,7 @@ function bootstrap(): void {
     garage.open();
   };
 
-  const handleInteractKiosk = (): boolean => {
-    if (!huntingShop || !isPlayerInHuntingShop()) return false;
-    if (huntingShop.isOpen()) {
-      huntingShop.close();
-    } else {
-      exitCanvasPointerLock();
-      weaponSystem?.exitScope();
-      huntingShop.open('sell');
-    }
-    return true;
-  };
+  const handleInteractKiosk = (): boolean => false;
 
   let lastCanServiceBotOnFoot = false;
   let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
@@ -850,8 +822,7 @@ function bootstrap(): void {
         handleToggleHorseMount();
         return;
       }
-      const acted = huntingSystem?.triggerOnFootInteract(onFoot.state, physics.state);
-      if (!acted && onFoot.state.active && horseSystem?.getNearbyHorseInfo()) {
+      if (onFoot.state.active && horseSystem?.getNearbyHorseInfo()) {
         handleToggleHorseMount();
       }
     },
@@ -883,7 +854,7 @@ function bootstrap(): void {
     onSelectWeapon: selectActiveWeapon,
     onReloadWeapon: () => weaponSystem?.reload(),
     onToggleScope: handleToggleScope,
-    onHuntingInteract: () => huntingSystem?.triggerOnFootInteract(onFoot.state, physics.state),
+    onHuntingInteract: () => {},
     onOpenMultiplayer: handleOpenMultiplayer,
     onTogglePassengerRide: () => {
       handleTogglePassengerRide();
@@ -896,6 +867,30 @@ function bootstrap(): void {
     onTogglePanel: handleTogglePanel,
     onSelectWeather: (preset) => {
       weatherSystem.setPreset(preset);
+    },
+    onCycleTornadoFrequency: () => {
+      const cfg = weatherSystem.getTornadoConfig();
+      if (!cfg.enabled) {
+        weatherSystem.updateTornadoConfig({ enabled: true, intervalSeconds: 360 });
+      } else if (cfg.intervalSeconds >= 300) {
+        weatherSystem.updateTornadoConfig({ enabled: true, intervalSeconds: 120 });
+      } else {
+        weatherSystem.updateTornadoConfig({ enabled: false });
+      }
+    },
+    onCycleTornadoIntensity: () => {
+      const s = weatherSystem.getTornadoConfig().intensityScale;
+      const next = s < 0.8 ? 1.0 : s < 1.2 ? 1.4 : 0.6;
+      weatherSystem.updateTornadoConfig({ intensityScale: next });
+    },
+    onToggleTornadoAudio: () => {
+      const cur = weatherSystem.getTornadoConfig().audioEnabled;
+      weatherSystem.updateTornadoConfig({ audioEnabled: !cur });
+    },
+    onTriggerTornadoNow: () => {
+      const fx = onFoot.state.active ? onFoot.state.x : physics.state.position.x;
+      const fz = onFoot.state.active ? onFoot.state.z : physics.state.position.z;
+      weatherSystem.triggerDustTornadoNow(fx, fz);
     },
     onSelectCharacter: (charId) => {
       saveCharacterId(charId, true);
@@ -928,12 +923,18 @@ function bootstrap(): void {
   });
   rig.update(physics.state);
 
-  // 5. Initialize hunting wildlife, weapons & "بيع الصيد" shop in isolated try/catch guards
+  // 5. Initialize ambient desert wildlife (rabbits/jerboas/pigeons + soaring falcons), weapons & horses
   try {
     huntingSystem = new DesertHuntingSystem(scene, progress);
   } catch (err) {
-    logSubsystemError('init-hunting', 'Failed to initialize DesertHuntingSystem:', err);
+    logSubsystemError('init-hunting', 'Failed to initialize ambient wildlife:', err);
     huntingSystem = null;
+  }
+  try {
+    falconSystem = new DesertFalconSystem(scene);
+  } catch (err) {
+    logSubsystemError('init-falcons', 'Failed to initialize DesertFalconSystem:', err);
+    falconSystem = null;
   }
   try {
     weaponSystem = new WeaponSystem(scene, progress);
@@ -941,17 +942,6 @@ function bootstrap(): void {
   } catch (err) {
     logSubsystemError('init-weapons', 'Failed to initialize WeaponSystem:', err);
     weaponSystem = null;
-  }
-  try {
-    huntingShop = new HuntingShopController(progress, {
-      onUpgradesChanged: () => {
-        applyActiveVehicleAndUpgrades(progress.activeVehicleId, false);
-      },
-      onWeaponSelected: selectActiveWeapon,
-    });
-  } catch (err) {
-    logSubsystemError('init-shop', 'Failed to initialize HuntingShopController:', err);
-    huntingShop = null;
   }
   try {
     horseSystem = new DesertHorseSystem(scene);
@@ -965,12 +955,35 @@ function bootstrap(): void {
       onFoot.setCharacterId(assignedCharId);
       hud.syncCharacter(assignedCharId);
     });
+    multiplayer.setRemoteWeatherListener((remoteWeather) => {
+      weatherSystem.applyRemoteSyncState(remoteWeather);
+    });
     mpModal = new MultiplayerModalController(multiplayer);
   } catch (err) {
     logSubsystemError('init-multiplayer', 'Failed to initialize MultiplayerManager:', err);
     multiplayer = null;
     mpModal = null;
   }
+
+  // Expose compact runtime debug/config helper for inspecting countdown or triggering dust_tornado
+  (window as unknown as Record<string, unknown>).__kashtWeather = {
+    getConfig: () => weatherSystem.getTornadoConfig(),
+    updateConfig: (cfg: Parameters<typeof weatherSystem.updateTornadoConfig>[0]) =>
+      weatherSystem.updateTornadoConfig(cfg),
+    triggerTornadoNow: () => {
+      const fx = onFoot.state.active ? onFoot.state.x : physics.state.position.x;
+      const fz = onFoot.state.active ? onFoot.state.z : physics.state.position.z;
+      weatherSystem.triggerDustTornadoNow(fx, fz);
+    },
+  };
+
+  // Clean up weather vortex meshes, falcons, WebAudio context & multiplayer listeners on unmount
+  const handlePageUnload = (): void => {
+    falconSystem?.dispose();
+    weatherSystem.dispose();
+    multiplayer?.dispose();
+  };
+  window.addEventListener('beforeunload', handlePageUnload);
 
   // Resize & Fullscreen sync listener (tracks exact full-viewport canvas dimensions on desktop & mobile)
   const onResize = (): void => {
@@ -1026,6 +1039,11 @@ function bootstrap(): void {
   let prevVehicleVelY = 0;
   let prevHorsePitch = 0;
   let lastMountedHorsePitch = 0;
+  let weatherToastMessage: string | null = null;
+  let weatherToastTimer = 0;
+  let lastWindForceX = 0;
+  let lastWindForceZ = 0;
+  let lastWeatherBogBoost = 0;
 
   const tick = (now: number): void => {
     requestAnimationFrame(tick);
@@ -1173,6 +1191,7 @@ function bootstrap(): void {
         onFoot.state.active || Boolean(doorAnim) || isAnyModalOpen()
           ? { throttle: 0, reverse: 0, steer: 0, brake: true, digging: false }
           : inputController.getVehicleInput();
+      physics.setWeatherEffects(lastWindForceX, lastWindForceZ, lastWeatherBogBoost);
       physics.update(frameDt, vehicleInput);
     } catch (err) {
       logSubsystemError('tick-physics', 'VehiclePhysics.update failed:', err);
@@ -1180,12 +1199,11 @@ function bootstrap(): void {
 
     const state = physics.state;
 
-    let huntingHud: HuntingHudState | undefined;
     if (huntingSystem) {
       try {
-        huntingHud = huntingSystem.update(frameDt, elapsedSeconds, state, onFoot.state);
+        huntingSystem.update(frameDt, elapsedSeconds, state, onFoot.state);
       } catch (err) {
-        logSubsystemError('tick-hunting', 'DesertHuntingSystem.update failed:', err);
+        logSubsystemError('tick-hunting', 'Ambient wildlife update failed:', err);
       }
     }
 
@@ -1289,13 +1307,41 @@ function bootstrap(): void {
     } catch (err) {
       logSubsystemError('tick-effects', 'Effects update failed:', err);
     }
+    const weatherAuthoritative = multiplayer?.isWeatherAuthoritative() ?? true;
     let weatherSnap = weatherSystem.update(
       frameDt,
       elapsedSeconds,
       focusX,
       state.position.y,
       focusZ,
+      weatherAuthoritative,
     );
+    if (weatherAuthoritative) {
+      multiplayer?.syncLocalWeatherIfHost(weatherSystem.exportSyncState());
+    }
+    // Feed directional dust_tornado crosswind force & peak-gust sand bogging drag boost into next physics tick
+    const gustNewtons = weatherSnap.windStrength * 2650;
+    lastWindForceX = weatherSnap.windDirX * gustNewtons;
+    lastWindForceZ = weatherSnap.windDirZ * gustNewtons;
+    lastWeatherBogBoost = weatherSnap.tornadoIntensity;
+
+    if (weatherSnap.tornadoWarningToast) {
+      weatherToastMessage = weatherSnap.tornadoWarningToast;
+      weatherToastTimer = 4.6;
+    } else if (weatherToastTimer > 0) {
+      weatherToastTimer = Math.max(0, weatherToastTimer - frameDt);
+      if (weatherToastTimer <= 0) {
+        weatherToastMessage = null;
+      }
+    }
+    hud.setWeatherToast(weatherToastMessage);
+    if (falconSystem) {
+      try {
+        falconSystem.update(frameDt, elapsedSeconds, focusX, focusZ, weatherSnap);
+      } catch (err) {
+        logSubsystemError('tick-falcons', 'DesertFalconSystem.update failed:', err);
+      }
+    }
     try {
       const scopedNow = Boolean(weaponHud?.scoped);
       weatherSystem.setScopedMode(scopedNow);
@@ -1592,18 +1638,13 @@ function bootstrap(): void {
       logSubsystemError('tick-camera', 'Camera update failed:', err);
     }
 
-    // 4. Compute workshop bay & "بيع الصيد" kiosk proximity, then render + update HUD
+    // 4. Compute workshop bay proximity, then render + update HUD
     workshopHintTimer = Math.max(0, workshopHintTimer - frameDt);
     const workshopDist = Math.hypot(focusX - WORKSHOP_ZONE.x, focusZ - WORKSHOP_ZONE.z);
     const inWorkshopBay = workshopDist <= WORKSHOP_ZONE.radius;
-    const kioskDist = Math.hypot(focusX - HUNTING_SHOP_ZONE.x, focusZ - HUNTING_SHOP_ZONE.z);
-    const inHuntingShopZone = kioskDist <= HUNTING_SHOP_ZONE.radius;
 
     if (!inWorkshopBay && garage.isOpen()) {
       garage.close();
-    }
-    if (!inHuntingShopZone && huntingShop?.isOpen()) {
-      huntingShop.close();
     }
     const refHeading = onFoot.state.active ? onFoot.state.heading : state.heading;
     const angleToWorkshop = Math.atan2(-(WORKSHOP_ZONE.x - focusX), -(WORKSHOP_ZONE.z - focusZ));
@@ -1634,7 +1675,7 @@ function bootstrap(): void {
         towResult?.hud,
         {
           inWorkshopBay,
-          inHuntingShopZone,
+          inHuntingShopZone: false,
           distanceM: Math.round(workshopDist),
           relativeAngleRad: workshopRelAngle,
           showGoToWorkshopHint: workshopHintTimer > 0,
@@ -1642,7 +1683,7 @@ function bootstrap(): void {
             onFoot.state.active && onFoot.state.canAdjustOwnTires && !lastCanServiceBotOnFoot,
           onFootActive: onFoot.state.active,
         },
-        huntingHud,
+        undefined,
         weaponHud,
         multiplayerHud,
         horseHud,
