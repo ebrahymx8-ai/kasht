@@ -95,7 +95,31 @@ export function getTotalWeight(items: readonly CaughtGameItem[]): number {
   return sum;
 }
 
-type AnimalState = 'patrol' | 'flee' | 'burrowed' | 'flying' | 'downed' | 'respawning';
+type AnimalState = 'patrol' | 'flee' | 'burrowed' | 'flying' | 'downed' | 'snatched' | 'respawning';
+
+export interface AmbientPreyHandle {
+  readonly id: number;
+  readonly species: 'hare' | 'jerboa';
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export interface FalconPreyProvider {
+  findPreyForFalcon(
+    originX: number,
+    originZ: number,
+    focusX: number,
+    focusZ: number,
+    vehicleX: number,
+    vehicleZ: number,
+    excludeIds: ReadonlySet<number>,
+  ): AmbientPreyHandle | null;
+  getPreyWorldPosition(id: number): AmbientPreyHandle | null;
+  alertPreyNearFalcon(x: number, z: number, radius: number): void;
+  snatchPreyForFalcon(id: number, talonAnchor: THREE.Object3D): boolean;
+  recycleSnatchedPrey(id: number): void;
+}
 
 interface DesertAnimal {
   id: number;
@@ -114,6 +138,10 @@ interface DesertAnimal {
   animPhase: number;
   zigTimer: number;
   zigSign: number;
+  /** Optional sky-predator (falcon) threat position & timer for directional scatter */
+  predatorThreatX: number;
+  predatorThreatZ: number;
+  predatorAlertTimer: number;
   flightHeight: number;
   flightDuration: number;
   flightElapsed: number;
@@ -411,7 +439,7 @@ function buildPigeonVisual(): { body: THREE.Group; leftWing: THREE.Mesh; rightWi
  * Manages 4 Arabian desert wildlife species (ضبان, جرابيع, أرانب, حمام) across scrub & dune zones,
  * harvesting/live-capture on foot, and vehicle trunk loading respecting `cargoCapacity`.
  */
-export class DesertHuntingSystem {
+export class DesertHuntingSystem implements FalconPreyProvider {
   private readonly scene: THREE.Scene;
   private readonly progress: PlayerProgress;
   private readonly animals: DesertAnimal[] = [];
@@ -635,6 +663,9 @@ export class DesertHuntingSystem {
           animPhase: i * 0.9,
           zigTimer: 0.4,
           zigSign: i % 2 === 0 ? 1 : -1,
+          predatorThreatX: 0,
+          predatorThreatZ: 0,
+          predatorAlertTimer: 0,
           flightHeight: 0,
           flightDuration: 4.5,
           flightElapsed: 0,
@@ -685,7 +716,9 @@ export class DesertHuntingSystem {
    */
   public notifyGunshot(originX: number, originZ: number, radius = 38): void {
     for (const a of this.animals) {
-      if (a.state === 'downed' || a.state === 'respawning' || a.state === 'burrowed') continue;
+      if (a.state === 'downed' || a.state === 'snatched' || a.state === 'respawning' || a.state === 'burrowed') {
+        continue;
+      }
       const d = Math.hypot(a.x - originX, a.z - originZ);
       if (d > radius) continue;
 
@@ -696,6 +729,136 @@ export class DesertHuntingSystem {
         a.stateTimer = a.species === 'dhab' ? 7.0 : 5.5;
       }
     }
+  }
+
+  /**
+   * Selects a nearby grounded desert hare (rabbit) or jerboa for a soaring falcon's ambient stoop,
+   * staying clear of the player's vehicle cabin, workshop bay, and stable corral.
+   */
+  public findPreyForFalcon(
+    originX: number,
+    originZ: number,
+    focusX: number,
+    focusZ: number,
+    vehicleX: number,
+    vehicleZ: number,
+    excludeIds: ReadonlySet<number>,
+  ): AmbientPreyHandle | null {
+    let best: DesertAnimal | null = null;
+    let bestScore = Infinity;
+
+    for (const a of this.animals) {
+      if (a.species !== 'hare' && a.species !== 'jerboa') continue;
+      if (a.state !== 'patrol' && a.state !== 'flee') continue;
+      if (excludeIds.has(a.id)) continue;
+
+      // Stay well clear of the player's vehicle cabin, enclosed workshop bay, and stable corral
+      const distVehicle = Math.hypot(a.x - vehicleX, a.z - vehicleZ);
+      if (distVehicle < 11.5) continue;
+      if (isInsideWorkshopBay(a.x, a.z)) continue;
+      if (Math.hypot(a.x - WORKSHOP_ZONE.x, a.z - WORKSHOP_ZONE.z) < WORKSHOP_ZONE.radius + 6) continue;
+      if (Math.hypot(a.x - STABLE_ZONE.x, a.z - STABLE_ZONE.z) < STABLE_ZONE.radius + 4) continue;
+
+      const distFalcon = Math.hypot(a.x - originX, a.z - originZ);
+      const distFocus = Math.hypot(a.x - focusX, a.z - focusZ);
+      if (distFalcon > 135 || distFocus > 125 || distFocus < 12) continue;
+
+      // Prefer prey clearly visible to the player (~24..75m away) and reachable by this falcon
+      const idealFocusPenalty = Math.abs(distFocus - 44) * 0.75;
+      const score = distFalcon * 0.65 + idealFocusPenalty;
+      if (score < bestScore) {
+        bestScore = score;
+        best = a;
+      }
+    }
+
+    if (!best) return null;
+    return {
+      id: best.id,
+      species: best.species as 'hare' | 'jerboa',
+      x: best.x,
+      y: best.y,
+      z: best.z,
+    };
+  }
+
+  public getPreyWorldPosition(id: number): AmbientPreyHandle | null {
+    const a = this.animals.find((item) => item.id === id);
+    if (!a || (a.species !== 'hare' && a.species !== 'jerboa')) return null;
+    if (a.state !== 'patrol' && a.state !== 'flee') return null;
+    return {
+      id: a.id,
+      species: a.species,
+      x: a.x,
+      y: a.y,
+      z: a.z,
+    };
+  }
+
+  /**
+   * Triggers a lively alert/scatter response on nearby rabbits & jerboas (and startles perched pigeons)
+   * when a falcon locks on or dives low overhead.
+   */
+  public alertPreyNearFalcon(x: number, z: number, radius = 22): void {
+    for (const a of this.animals) {
+      if (a.state !== 'patrol' && a.state !== 'flee') continue;
+      const d = Math.hypot(a.x - x, a.z - z);
+      if (d > radius) continue;
+
+      if (a.species === 'pigeon') {
+        this.launchPigeonFlight(a, x, z);
+      } else if (a.species === 'hare' || a.species === 'jerboa') {
+        a.state = 'flee';
+        a.stateTimer = Math.max(a.stateTimer, 4.8);
+        a.predatorThreatX = x;
+        a.predatorThreatZ = z;
+        a.predatorAlertTimer = 4.8;
+      }
+    }
+  }
+
+  /**
+   * Snatches a grounded rabbit/jerboa cleanly into the diving falcon's talon anchor.
+   */
+  public snatchPreyForFalcon(id: number, talonAnchor: THREE.Object3D): boolean {
+    const a = this.animals.find((item) => item.id === id);
+    if (!a || (a.species !== 'hare' && a.species !== 'jerboa')) return false;
+    if (a.state !== 'patrol' && a.state !== 'flee') return false;
+
+    a.state = 'snatched';
+    a.stateTimer = 0;
+    a.markerMesh.visible = false;
+    a.bodyGroup.visible = true;
+    a.bodyGroup.position.set(0, 0, 0);
+    a.bodyGroup.rotation.set(0.24, 0, 0);
+    a.bodyGroup.scale.set(1, 1, 1);
+
+    // Parent directly to falcon's talon anchor with dangling offset underneath claws
+    talonAnchor.add(a.root);
+    a.root.visible = true;
+    a.root.position.set(0, -0.22, 0.04);
+    a.root.rotation.set(0.18, 0, 0);
+    return true;
+  }
+
+  /**
+   * Cleanly detaches a carried rabbit/jerboa after the falcon climbs away and recycles it
+   * back into the ambient desert wildlife pool so total animal populations stay balanced.
+   */
+  public recycleSnatchedPrey(id: number): void {
+    const a = this.animals.find((item) => item.id === id);
+    if (!a) return;
+    if (a.root.parent !== this.scene) {
+      this.scene.add(a.root);
+    }
+    a.root.visible = false;
+    a.root.position.set(a.homeX, sampleDuneHeight(a.homeX, a.homeZ), a.homeZ);
+    a.root.rotation.set(0, 0, 0);
+    a.bodyGroup.position.set(0, 0, 0);
+    a.bodyGroup.rotation.set(0, 0, 0);
+    a.bodyGroup.scale.set(1, 1, 1);
+    a.state = 'respawning';
+    a.stateTimer = 7.5 + Math.random() * 5.5;
   }
 
   private launchPigeonFlight(a: DesertAnimal, threatX: number, threatZ: number): void {
@@ -929,6 +1092,18 @@ export class DesertHuntingSystem {
       const distToFoot = onFoot.active ? Math.hypot(a.x - onFoot.x, a.z - onFoot.z) : Infinity;
       const distToFocus = Math.hypot(a.x - focusX, a.z - focusZ);
 
+      if (a.state === 'snatched') {
+        // Carried aloft inside a falcon's talons — keep marker hidden & add gentle struggling dangle
+        a.markerMesh.visible = false;
+        a.bodyGroup.visible = true;
+        a.bodyGroup.rotation.z = Math.sin(elapsedTime * 11.5 + a.id) * 0.14;
+        a.bodyGroup.rotation.x = 0.24 + Math.cos(elapsedTime * 8.0 + a.id) * 0.08;
+        if (a.mixer) {
+          a.mixer.update(dt * 1.1);
+        }
+        continue;
+      }
+
       if (a.state === 'respawning') {
         a.stateTimer -= dt;
         if (a.stateTimer <= 0) {
@@ -941,6 +1116,11 @@ export class DesertHuntingSystem {
           a.hp = spec.maxHp;
           a.state = 'patrol';
           a.stateTimer = 2.0;
+          a.predatorAlertTimer = 0;
+          if (a.root.parent !== this.scene) {
+            this.scene.add(a.root);
+          }
+          a.root.rotation.set(0, a.heading, 0);
           a.bodyGroup.rotation.set(0, 0, 0);
           a.bodyGroup.position.set(0, 0, 0);
           a.bodyGroup.scale.set(1, 1, 1);
@@ -1043,8 +1223,19 @@ export class DesertHuntingSystem {
         }
       } else if (a.state === 'flee') {
         a.stateTimer -= dt;
-        const threatX = distToFoot < distToVehicle ? onFoot.x : vehicleState.position.x;
-        const threatZ = distToFoot < distToVehicle ? onFoot.z : vehicleState.position.z;
+        a.predatorAlertTimer = Math.max(0, a.predatorAlertTimer - dt);
+        const threatX =
+          a.predatorAlertTimer > 0
+            ? a.predatorThreatX
+            : distToFoot < distToVehicle
+              ? onFoot.x
+              : vehicleState.position.x;
+        const threatZ =
+          a.predatorAlertTimer > 0
+            ? a.predatorThreatZ
+            : distToFoot < distToVehicle
+              ? onFoot.z
+              : vehicleState.position.z;
 
         if (a.species === 'dhab') {
           // Dhab sprints back to its burrow hole and hides inside

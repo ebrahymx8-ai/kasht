@@ -947,9 +947,10 @@ function bootstrap(): void {
     },
   };
 
-  // Clean up weather vortex meshes, falcons, WebAudio context & multiplayer listeners on unmount
+  // Clean up weather vortex meshes, falcons, horse audio, WebAudio context & multiplayer listeners on unmount
   const handlePageUnload = (): void => {
     falconSystem?.dispose();
+    horseSystem?.dispose();
     weatherSystem.dispose();
     multiplayer?.dispose();
   };
@@ -1177,6 +1178,36 @@ function bootstrap(): void {
       isBinocularsActive = false;
     }
 
+    const weatherAuthoritative = multiplayer?.isWeatherAuthoritative() ?? true;
+    const weatherSnap = weatherSystem.update(
+      frameDt,
+      elapsedSeconds,
+      focusX,
+      state.position.y,
+      focusZ,
+      weatherAuthoritative,
+      camera.position,
+    );
+    if (weatherAuthoritative) {
+      multiplayer?.syncLocalWeatherIfHost(weatherSystem.exportSyncState());
+    }
+    // Feed directional dust_tornado crosswind force & peak-gust sand bogging drag boost into next physics tick
+    const gustNewtons = weatherSnap.windStrength * 2650;
+    lastWindForceX = weatherSnap.windDirX * gustNewtons;
+    lastWindForceZ = weatherSnap.windDirZ * gustNewtons;
+    lastWeatherBogBoost = weatherSnap.tornadoIntensity;
+
+    if (weatherSnap.tornadoWarningToast) {
+      weatherToastMessage = weatherSnap.tornadoWarningToast;
+      weatherToastTimer = 4.6;
+    } else if (weatherToastTimer > 0) {
+      weatherToastTimer = Math.max(0, weatherToastTimer - frameDt);
+      if (weatherToastTimer <= 0) {
+        weatherToastMessage = null;
+      }
+    }
+    hud.setWeatherToast(weatherToastMessage);
+
     let horseHud: HorseHudState | undefined;
     if (horseSystem) {
       try {
@@ -1189,6 +1220,7 @@ function bootstrap(): void {
           focusZ,
           refHeadingNow,
           state.position,
+          weatherSnap,
         );
         const saddlePose = horseSystem.getMountedSaddlePose();
         lastMountedHorsePitch = saddlePose?.pitch ?? 0;
@@ -1264,38 +1296,17 @@ function bootstrap(): void {
     } catch (err) {
       logSubsystemError('tick-effects', 'Effects update failed:', err);
     }
-    const weatherAuthoritative = multiplayer?.isWeatherAuthoritative() ?? true;
-    let weatherSnap = weatherSystem.update(
-      frameDt,
-      elapsedSeconds,
-      focusX,
-      state.position.y,
-      focusZ,
-      weatherAuthoritative,
-      camera.position,
-    );
-    if (weatherAuthoritative) {
-      multiplayer?.syncLocalWeatherIfHost(weatherSystem.exportSyncState());
-    }
-    // Feed directional dust_tornado crosswind force & peak-gust sand bogging drag boost into next physics tick
-    const gustNewtons = weatherSnap.windStrength * 2650;
-    lastWindForceX = weatherSnap.windDirX * gustNewtons;
-    lastWindForceZ = weatherSnap.windDirZ * gustNewtons;
-    lastWeatherBogBoost = weatherSnap.tornadoIntensity;
-
-    if (weatherSnap.tornadoWarningToast) {
-      weatherToastMessage = weatherSnap.tornadoWarningToast;
-      weatherToastTimer = 4.6;
-    } else if (weatherToastTimer > 0) {
-      weatherToastTimer = Math.max(0, weatherToastTimer - frameDt);
-      if (weatherToastTimer <= 0) {
-        weatherToastMessage = null;
-      }
-    }
-    hud.setWeatherToast(weatherToastMessage);
     if (falconSystem) {
       try {
-        falconSystem.update(frameDt, elapsedSeconds, focusX, focusZ, weatherSnap);
+        falconSystem.update(
+          frameDt,
+          elapsedSeconds,
+          focusX,
+          focusZ,
+          weatherSnap,
+          huntingSystem ?? undefined,
+          state.position,
+        );
       } catch (err) {
         logSubsystemError('tick-falcons', 'DesertFalconSystem.update failed:', err);
       }
@@ -1385,6 +1396,9 @@ function bootstrap(): void {
         if (mountedHorseState.gait === 'gallop') {
           hoofStrideShake = 0.018 * horseSpeedRatio;
           targetMotion = clamp((horseSpeedRatio - 0.55) / 0.45, 0, 1) * 0.68;
+        }
+        if (mountedHorseState.panicLevel > 0.18) {
+          hoofStrideShake += mountedHorseState.panicLevel * 0.028;
         }
         prevHorsePitch = lastMountedHorsePitch;
 

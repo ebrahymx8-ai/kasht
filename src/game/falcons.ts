@@ -2,29 +2,62 @@ import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { loadCachedGltf, type CachedGltfAsset } from '../lib/glbCache.ts';
 import { clamp, sampleDuneHeight, WORLD_RADIUS } from '../lib/terrain.ts';
+import { getHarmonizedDustColorHex } from '../scene/desertEnvironment.ts';
 import type { WeatherSnapshot } from '../scene/weatherSystem.ts';
+import type { FalconPreyProvider } from './hunting.ts';
 
 const LOCAL_FALCON_CANDIDATES: readonly string[] = ['/models/falcon.glb', '/models/falcon.gltf'];
 const FALCON_COUNT = 5;
 const TARGET_GLB_WINGSPAN_M = 1.95;
 
-type FalconFlightMode = 'soaring' | 'swooping';
+type FalconPredationState =
+  | 'soar'
+  | 'lock_target'
+  | 'dive'
+  | 'grab'
+  | 'climb_carry'
+  | 'return_soar';
+
+interface FeatherRuffleEntry {
+  mesh: THREE.Mesh;
+  baseRotX: number;
+  baseRotY: number;
+  baseRotZ: number;
+  phase: number;
+  amp: number;
+}
 
 interface ProceduralFalconRig {
   root: THREE.Group;
   bodyTilt: THREE.Group;
   headPivot: THREE.Group;
   tailPivot: THREE.Group;
+  talonAnchor: THREE.Group;
   leftInnerWing: THREE.Group;
   leftOuterWing: THREE.Group;
   rightInnerWing: THREE.Group;
   rightOuterWing: THREE.Group;
+  featherTips: FeatherRuffleEntry[];
   meshes: THREE.Mesh[];
+}
+
+interface SkimDustPuff {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  age: number;
+  maxAge: number;
+  baseScale: number;
+  active: boolean;
 }
 
 interface DesertFalcon {
   id: number;
   root: THREE.Group;
+  talonAnchor: THREE.Group;
   procedural: ProceduralFalconRig | null;
   glbWrap: THREE.Group | null;
   glbMeshes: THREE.Mesh[];
@@ -44,11 +77,19 @@ interface DesertFalcon {
   bankRoll: number;
   pos: THREE.Vector3;
   prevPos: THREE.Vector3;
-  // Flapping vs gliding & swoop state machine
-  mode: FalconFlightMode;
-  modeTimer: number;
-  swoopDuration: number;
-  swoopDepthM: number;
+  // Ambient predation state machine (soar -> lock_target -> dive -> grab -> climb_carry -> return_soar)
+  state: FalconPredationState;
+  stateTimer: number;
+  huntCooldown: number;
+  targetPreyId: number | null;
+  carriedPreyId: number | null;
+  targetPos: THREE.Vector3;
+  climbDirX: number;
+  climbDirZ: number;
+  diveTuck: number;
+  flareBlend: number;
+  lowDiveAlertSent: boolean;
+  // Flapping vs gliding
   wingPhase: number;
   flapBlend: number;
   flapStateTimer: number;
@@ -102,8 +143,11 @@ interface SharedFalconAssets {
   eyeGeo: THREE.BufferGeometry;
   innerWingGeo: THREE.BufferGeometry;
   outerWingGeo: THREE.BufferGeometry;
+  secondaryFeatherGeo: THREE.BufferGeometry;
+  covertFeatherGeo: THREE.BufferGeometry;
   pinionGeo: THREE.BufferGeometry;
   tailFeatherGeo: THREE.BufferGeometry;
+  tailCovertGeo: THREE.BufferGeometry;
   tailBandGeo: THREE.BufferGeometry;
   talonGeo: THREE.BufferGeometry;
   dispose(): void;
@@ -182,12 +226,22 @@ function createSharedFalconAssets(): SharedFalconAssets {
   outerWingGeo.translate(0.26, 0, 0.07);
 
   // Splayed primary pinion tip feathers
-  const pinionGeo = new THREE.BoxGeometry(0.2, 0.012, 0.032);
-  pinionGeo.translate(0.1, 0, 0);
+  const pinionGeo = new THREE.BoxGeometry(0.22, 0.011, 0.032);
+  pinionGeo.translate(0.11, 0, 0);
 
-  // Fanned tail feathers extending toward +Z
-  const tailFeatherGeo = new THREE.BoxGeometry(0.085, 0.016, 0.44);
-  tailFeatherGeo.translate(0, 0, 0.22);
+  // Feather Groom layered secondary trailing feathers & upper wing coverts
+  const secondaryFeatherGeo = new THREE.BoxGeometry(0.11, 0.011, 0.22);
+  secondaryFeatherGeo.translate(0, 0, 0.11);
+
+  const covertFeatherGeo = new THREE.BoxGeometry(0.13, 0.015, 0.14);
+  covertFeatherGeo.translate(0, 0.01, 0.04);
+
+  // Fanned tail feathers extending toward +Z + layered upper tail coverts
+  const tailFeatherGeo = new THREE.BoxGeometry(0.085, 0.015, 0.45);
+  tailFeatherGeo.translate(0, 0, 0.225);
+
+  const tailCovertGeo = new THREE.BoxGeometry(0.075, 0.014, 0.22);
+  tailCovertGeo.translate(0, 0.014, 0.11);
 
   const tailBandGeo = new THREE.BoxGeometry(0.32, 0.019, 0.065);
   tailBandGeo.translate(0, 0, 0.36);
@@ -213,8 +267,11 @@ function createSharedFalconAssets(): SharedFalconAssets {
     eyeGeo,
     innerWingGeo,
     outerWingGeo,
+    secondaryFeatherGeo,
+    covertFeatherGeo,
     pinionGeo,
     tailFeatherGeo,
+    tailCovertGeo,
     tailBandGeo,
     talonGeo,
   ];
@@ -237,8 +294,11 @@ function createSharedFalconAssets(): SharedFalconAssets {
     eyeGeo,
     innerWingGeo,
     outerWingGeo,
+    secondaryFeatherGeo,
+    covertFeatherGeo,
     pinionGeo,
     tailFeatherGeo,
+    tailCovertGeo,
     tailBandGeo,
     talonGeo,
     dispose() {
@@ -253,6 +313,7 @@ function buildProceduralFalconRig(assets: SharedFalconAssets): ProceduralFalconR
   root.add(bodyTilt);
 
   const meshes: THREE.Mesh[] = [];
+  const featherTips: FeatherRuffleEntry[] = [];
   const trackMesh = (geo: THREE.BufferGeometry, mat: THREE.Material): THREE.Mesh => {
     const m = new THREE.Mesh(geo, mat);
     m.frustumCulled = false;
@@ -260,6 +321,16 @@ function buildProceduralFalconRig(assets: SharedFalconAssets): ProceduralFalconR
     m.receiveShadow = false;
     meshes.push(m);
     return m;
+  };
+  const registerRuffle = (mesh: THREE.Mesh, phase: number, amp: number): void => {
+    featherTips.push({
+      mesh,
+      baseRotX: mesh.rotation.x,
+      baseRotY: mesh.rotation.y,
+      baseRotZ: mesh.rotation.z,
+      phase,
+      amp,
+    });
   };
 
   // Back mantle & streamlined chest
@@ -271,7 +342,12 @@ function buildProceduralFalconRig(assets: SharedFalconAssets): ProceduralFalconR
   chest.position.set(0, -0.02, -0.06);
   bodyTilt.add(chest);
 
-  // Tucked golden talons underneath
+  // Tucked golden talons + dedicated prey-carrying talonAnchor underneath
+  const talonAnchor = new THREE.Group();
+  talonAnchor.name = 'falcon_talon_anchor';
+  talonAnchor.position.set(0, -0.14, 0.1);
+  bodyTilt.add(talonAnchor);
+
   for (const side of [-1, 1]) {
     const talon = trackMesh(assets.talonGeo, assets.cereMat);
     talon.position.set(side * 0.045, -0.095, 0.14);
@@ -304,21 +380,30 @@ function buildProceduralFalconRig(assets: SharedFalconAssets): ProceduralFalconR
     headPivot.add(malar);
   }
 
-  // Articulated fanned tail
+  // Articulated fanned tail with Feather Groom layered coverts & wind-ruffling rectrices
   const tailPivot = new THREE.Group();
   tailPivot.position.set(0, 0.01, 0.34);
   bodyTilt.add(tailPivot);
 
   const fanAngles = [-0.28, -0.14, 0, 0.14, 0.28];
-  for (const ang of fanAngles) {
-    const feather = trackMesh(assets.tailFeatherGeo, assets.bodyMat);
+  for (let ti = 0; ti < fanAngles.length; ti++) {
+    const ang = fanAngles[ti];
+    const feather = trackMesh(assets.tailFeatherGeo, ti % 2 === 0 ? assets.bodyMat : assets.wingCovertMat);
     feather.rotation.y = ang;
+    feather.position.y = -Math.abs(ang) * 0.018;
     tailPivot.add(feather);
+    registerRuffle(feather, ti * 1.15, 0.048);
+
+    if (ti > 0 && ti < fanAngles.length - 1) {
+      const covert = trackMesh(assets.tailCovertGeo, assets.wingCovertMat);
+      covert.rotation.y = ang * 0.85;
+      tailPivot.add(covert);
+    }
   }
   const tailBand = trackMesh(assets.tailBandGeo, assets.tailBandMat);
   tailPivot.add(tailBand);
 
-  // Swept articulated 2-segment wings (right = +X, left = -X)
+  // Swept articulated 2-segment wings (right = +X, left = -X) with Feather Groom layering
   const buildWingSide = (side: 1 | -1): { inner: THREE.Group; outer: THREE.Group } => {
     const inner = new THREE.Group();
     inner.position.set(side * 0.095, 0.045, -0.08);
@@ -329,6 +414,23 @@ function buildProceduralFalconRig(assets: SharedFalconAssets): ProceduralFalconR
     innerMesh.rotation.y = -0.14;
     inner.add(innerMesh);
 
+    // Feather Groom: layered upper wing coverts + 4 trailing secondary flight feathers
+    for (let s = 0; s < 4; s++) {
+      const sec = trackMesh(
+        assets.secondaryFeatherGeo,
+        s % 2 === 0 ? assets.bodyMat : assets.wingTipMat,
+      );
+      sec.position.set(0.08 + s * 0.105, -0.004 - s * 0.002, 0.12 + s * 0.015);
+      sec.rotation.y = -0.14 - s * 0.04;
+      inner.add(sec);
+      registerRuffle(sec, (side > 0 ? 0.4 : 2.1) + s * 0.9, 0.065);
+
+      const cov = trackMesh(assets.covertFeatherGeo, assets.wingCovertMat);
+      cov.position.set(0.08 + s * 0.1, 0.012, 0.02 + s * 0.012);
+      cov.rotation.y = -0.12;
+      inner.add(cov);
+    }
+
     const outer = new THREE.Group();
     outer.position.set(0.45, 0.006, 0.055);
     inner.add(outer);
@@ -337,12 +439,13 @@ function buildProceduralFalconRig(assets: SharedFalconAssets): ProceduralFalconR
     outerMesh.rotation.y = -0.24;
     outer.add(outerMesh);
 
-    // 4 splayed primary wingtip pinions for unmistakable soaring raptor silhouette
-    for (let p = 0; p < 4; p++) {
+    // 5 splayed primary wingtip pinions with wind-ruffle flutter for unmistakable soaring raptor silhouette
+    for (let p = 0; p < 5; p++) {
       const pinion = trackMesh(assets.pinionGeo, assets.wingTipMat);
-      pinion.position.set(0.44 - p * 0.032, 0.004, 0.11 + p * 0.032);
-      pinion.rotation.y = -0.1 - p * 0.19;
+      pinion.position.set(0.46 - p * 0.032, 0.004 - p * 0.002, 0.09 + p * 0.032);
+      pinion.rotation.y = -0.08 - p * 0.17;
       outer.add(pinion);
+      registerRuffle(pinion, (side > 0 ? 1.2 : 3.5) + p * 0.85, 0.095);
     }
 
     return { inner, outer };
@@ -359,10 +462,12 @@ function buildProceduralFalconRig(assets: SharedFalconAssets): ProceduralFalconR
     bodyTilt,
     headPivot,
     tailPivot,
+    talonAnchor,
     leftInnerWing: leftW.inner,
     leftOuterWing: leftW.outer,
     rightInnerWing: rightW.inner,
     rightOuterWing: rightW.outer,
+    featherTips,
     meshes,
   };
 }
@@ -378,9 +483,51 @@ export class DesertFalconSystem {
   private readonly falcons: DesertFalcon[] = [];
   private isDisposed = false;
 
+  // InstancedMesh pool for falcon ground-skim dust puffs on prey snatch
+  private readonly maxSkimPuffs = 48;
+  private readonly skimPuffs: SkimDustPuff[] = [];
+  private skimCursor = 0;
+  private readonly skimGeo: THREE.SphereGeometry;
+  private readonly skimMat: THREE.MeshLambertMaterial;
+  private readonly skimMesh: THREE.InstancedMesh;
+  private readonly tmpDummy = new THREE.Object3D();
+  private lastPreyProvider: FalconPreyProvider | null = null;
+
   constructor(scene: THREE.Scene) {
     this.scene = scene;
     this.sharedAssets = createSharedFalconAssets();
+
+    // Initialize ground-skim InstancedMesh dust puff pool
+    this.skimGeo = new THREE.SphereGeometry(0.18, 6, 5);
+    this.skimMat = new THREE.MeshLambertMaterial({
+      color: getHarmonizedDustColorHex(),
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+    });
+    this.skimMesh = new THREE.InstancedMesh(this.skimGeo, this.skimMat, this.maxSkimPuffs);
+    this.skimMesh.frustumCulled = false;
+    this.skimMesh.renderOrder = 3;
+    this.tmpDummy.position.set(0, -999, 0);
+    this.tmpDummy.scale.setScalar(0.0001);
+    this.tmpDummy.updateMatrix();
+    for (let i = 0; i < this.maxSkimPuffs; i++) {
+      this.skimPuffs.push({
+        x: 0,
+        y: -999,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        age: 0,
+        maxAge: 0.7,
+        baseScale: 1,
+        active: false,
+      });
+      this.skimMesh.setMatrixAt(i, this.tmpDummy.matrix);
+    }
+    this.skimMesh.instanceMatrix.needsUpdate = true;
+    scene.add(this.skimMesh);
 
     // Spawn 5 ambient desert falcons at varied thermal altitudes (25..85m above dunes)
     const presetSeeds: Array<{
@@ -413,6 +560,7 @@ export class DesertFalconSystem {
       const falcon: DesertFalcon = {
         id: i,
         root: procedural.root,
+        talonAnchor: procedural.talonAnchor,
         procedural,
         glbWrap: null,
         glbMeshes: [],
@@ -431,10 +579,17 @@ export class DesertFalconSystem {
         bankRoll: 0,
         pos: new THREE.Vector3(x, y, z),
         prevPos: new THREE.Vector3(x, y, z),
-        mode: 'soaring',
-        modeTimer: 10 + i * 5.5,
-        swoopDuration: 5.5,
-        swoopDepthM: 18,
+        state: 'soar',
+        stateTimer: 0,
+        huntCooldown: 12 + i * 9.5,
+        targetPreyId: null,
+        carriedPreyId: null,
+        targetPos: new THREE.Vector3(x, y, z),
+        climbDirX: Math.cos(driftAng),
+        climbDirZ: Math.sin(driftAng),
+        diveTuck: 0,
+        flareBlend: 0,
+        lowDiveAlertSent: false,
         wingPhase: i * 1.4,
         flapBlend: i % 2 === 0 ? 0.15 : 0.85,
         flapStateTimer: 2.5 + i * 1.1,
@@ -449,6 +604,26 @@ export class DesertFalconSystem {
       if (this.isDisposed || !asset) return;
       this.upgradeFlockToLocalGlb(asset);
     });
+  }
+
+  private spawnSkimDustBurst(x: number, groundY: number, z: number): void {
+    const count = 12;
+    for (let k = 0; k < count; k++) {
+      const p = this.skimPuffs[this.skimCursor];
+      this.skimCursor = (this.skimCursor + 1) % this.maxSkimPuffs;
+      const ang = (k / count) * Math.PI * 2 + Math.random() * 0.45;
+      const radSpd = 1.4 + Math.random() * 2.4;
+      p.active = true;
+      p.age = 0;
+      p.maxAge = 0.55 + Math.random() * 0.35;
+      p.baseScale = 0.65 + Math.random() * 0.75;
+      p.x = x + Math.cos(ang) * 0.25;
+      p.y = groundY + 0.12 + Math.random() * 0.12;
+      p.z = z + Math.sin(ang) * 0.25;
+      p.vx = Math.cos(ang) * radSpd;
+      p.vy = 0.9 + Math.random() * 1.1;
+      p.vz = Math.sin(ang) * radSpd;
+    }
   }
 
   private upgradeFlockToLocalGlb(asset: CachedGltfAsset): void {
@@ -483,6 +658,9 @@ export class DesertFalconSystem {
         if (f.procedural) {
           f.procedural.bodyTilt.visible = false;
         }
+        // Reparent talonAnchor onto root for GLB falcons so carried prey remains visible
+        f.root.add(f.talonAnchor);
+        f.talonAnchor.position.set(0, -0.18, 0.08);
         f.root.add(wrap);
         f.glbWrap = wrap;
         f.glbMeshes = glbMeshes;
@@ -518,8 +696,13 @@ export class DesertFalconSystem {
     focusX: number,
     focusZ: number,
     weather?: WeatherSnapshot,
+    preyProvider?: FalconPreyProvider,
+    vehiclePos?: { x: number; z: number },
   ): void {
     const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 1 / 60;
+    if (preyProvider) {
+      this.lastPreyProvider = preyProvider;
+    }
 
     const stormIntensity = weather
       ? clamp(Math.max(weather.sandstormIntensity, weather.tornadoIntensity), 0, 1.35)
@@ -533,6 +716,22 @@ export class DesertFalconSystem {
     const windDirX = weather?.windDirX ?? 0.89;
     const windDirZ = weather?.windDirZ ?? 0.45;
     const vortexPos = weather?.vortexWorldPos ?? null;
+    const vehX = vehiclePos?.x ?? focusX;
+    const vehZ = vehiclePos?.z ?? focusZ;
+
+    // Pause falcon hunting during heavy sandstorms (غبار/عجاج), tornadoes, or night
+    const huntingWeatherClear = stormIntensity < 0.42 && nightFactor < 0.48;
+
+    // Collect currently targeted/carried prey IDs so two falcons never target the same animal
+    const claimedPreyIds = new Set<number>();
+    let activeHunters = 0;
+    for (const f of this.falcons) {
+      if (f.targetPreyId !== null) claimedPreyIds.add(f.targetPreyId);
+      if (f.carriedPreyId !== null) claimedPreyIds.add(f.carriedPreyId);
+      if (f.state === 'lock_target' || f.state === 'dive' || f.state === 'grab' || f.state === 'climb_carry') {
+        activeHunters++;
+      }
+    }
 
     // Speed & behavior modifiers for calm dawn/dusk/night vs gusty sandstorms
     const calmSpeedMult = isCalmHour ? 0.74 : 1.0;
@@ -541,8 +740,7 @@ export class DesertFalconSystem {
     for (const f of this.falcons) {
       f.prevPos.copy(f.pos);
 
-      // 1. Gently drift thermal center across dunes, keeping falcons within scenic sky range (~185m)
-      //    and steering cleanly away from any active dust_tornado vortex
+      // 1. Gently drift thermal center across dunes, steering cleanly away from active tornado vortex
       const driftSpd = (1.6 + stormIntensity * 2.4) * calmSpeedMult;
       f.centerX += (f.driftDirX * 0.65 + windDirX * stormIntensity * 0.85) * driftSpd * safeDt;
       f.centerZ += (f.driftDirZ * 0.65 + windDirZ * stormIntensity * 0.85) * driftSpd * safeDt;
@@ -558,7 +756,6 @@ export class DesertFalconSystem {
         }
       }
 
-      // Gently pull distant thermal centers back within visual range of player & inside desert bounds
       const dxFocus = f.centerX - focusX;
       const dzFocus = f.centerZ - focusZ;
       const distFocus = Math.hypot(dxFocus, dzFocus);
@@ -576,59 +773,217 @@ export class DesertFalconSystem {
         f.driftDirZ = -f.driftDirZ;
       }
 
-      // 2. Occasional swoops/dives vs thermal soaring (suppressed during heavy storms or deep night)
-      f.modeTimer -= safeDt;
-      if (f.mode === 'soaring') {
-        if (f.modeTimer <= 0) {
-          const allowSwoop = stormIntensity < 0.45 && nightFactor < 0.45;
-          if (allowSwoop) {
-            f.mode = 'swooping';
-            f.swoopDuration = 5.2 + (f.id % 3) * 1.1;
-            f.swoopDepthM = clamp(f.baseAltitudeAboveGround * 0.48, 12, 30);
-            f.modeTimer = f.swoopDuration;
+      // 2. Ambient Predation State Machine: soar -> lock_target -> dive -> grab -> climb_carry -> return_soar
+      f.huntCooldown = Math.max(0, f.huntCooldown - safeDt);
+      let desiredPosX = f.pos.x;
+      let desiredPosY = f.pos.y;
+      let desiredPosZ = f.pos.z;
+      let desiredTuck = 0;
+      let desiredFlare = 0;
+      let forceFlap = false;
+      let forceGlide = false;
+      let bankBias = -f.orbitSign * 0.24;
+
+      const abortToReturnSoar = (cooldownMin = 25, cooldownRange = 30): void => {
+        f.targetPreyId = null;
+        f.lowDiveAlertSent = false;
+        f.state = 'return_soar';
+        f.stateTimer = 3.2;
+        f.huntCooldown = cooldownMin + Math.random() * cooldownRange;
+        f.centerX = clamp(f.pos.x, -(WORLD_RADIUS - 40), WORLD_RADIUS - 40);
+        f.centerZ = clamp(f.pos.z, -(WORLD_RADIUS - 40), WORLD_RADIUS - 40);
+      };
+
+      if (f.state === 'soar') {
+        if (huntingWeatherClear && preyProvider && f.huntCooldown <= 0 && activeHunters < 2) {
+          const prey = preyProvider.findPreyForFalcon(
+            f.pos.x,
+            f.pos.z,
+            focusX,
+            focusZ,
+            vehX,
+            vehZ,
+            claimedPreyIds,
+          );
+          if (prey) {
+            f.targetPreyId = prey.id;
+            claimedPreyIds.add(prey.id);
+            activeHunters++;
+            f.targetPos.set(prey.x, prey.y, prey.z);
+            f.state = 'lock_target';
+            f.stateTimer = 2.6 + Math.random() * 1.1;
+            f.lowDiveAlertSent = false;
           } else {
-            f.modeTimer = 14 + (f.id % 3) * 4;
+            f.huntCooldown = 10 + Math.random() * 8;
           }
         }
-      } else {
-        if (f.modeTimer <= 0) {
-          f.mode = 'soaring';
-          f.modeTimer = 18 + (f.id % 4) * 6;
-          // Beat wings steadily for a couple seconds to climb smoothly out of swoop
-          f.isFlapping = true;
-          f.flapStateTimer = 3.2;
+      } else if (f.state === 'lock_target') {
+        f.stateTimer -= safeDt;
+        const livePrey =
+          huntingWeatherClear && preyProvider && f.targetPreyId !== null
+            ? preyProvider.getPreyWorldPosition(f.targetPreyId)
+            : null;
+        if (!livePrey || Math.hypot(livePrey.x - vehX, livePrey.z - vehZ) < 9.5) {
+          abortToReturnSoar(25, 25);
+        } else {
+          f.targetPos.set(livePrey.x, livePrey.y, livePrey.z);
+          if (f.stateTimer <= 1.2 && !f.lowDiveAlertSent) {
+            f.lowDiveAlertSent = true;
+            preyProvider?.alertPreyNearFalcon(livePrey.x, livePrey.z, 17);
+          }
+          if (f.stateTimer <= 0) {
+            f.state = 'dive';
+            f.stateTimer = 6.0; // Safety timeout if target escapes
+            f.lowDiveAlertSent = false;
+          }
+        }
+      } else if (f.state === 'dive') {
+        f.stateTimer -= safeDt;
+        const livePrey =
+          huntingWeatherClear && preyProvider && f.targetPreyId !== null
+            ? preyProvider.getPreyWorldPosition(f.targetPreyId)
+            : null;
+        if (!livePrey || f.stateTimer <= 0 || Math.hypot(livePrey.x - vehX, livePrey.z - vehZ) < 8.5) {
+          abortToReturnSoar(25, 30);
+        } else {
+          f.targetPos.set(livePrey.x, livePrey.y, livePrey.z);
+          const dxP = livePrey.x - f.pos.x;
+          const dyP = livePrey.y + 0.55 - f.pos.y;
+          const dzP = livePrey.z - f.pos.z;
+          const distP = Math.hypot(dxP, dyP, dzP) || 0.001;
+          const horizDistP = Math.hypot(dxP, dzP);
+          const groundHere = sampleDuneHeight(f.pos.x, f.pos.z);
+
+          // Alert nearby rabbits/jerboas to scatter as falcon swoops low
+          if (!f.lowDiveAlertSent && f.pos.y - groundHere < 15.0) {
+            f.lowDiveAlertSent = true;
+            preyProvider?.alertPreyNearFalcon(livePrey.x, livePrey.z, 22);
+          }
+
+          // Fast predatory stoop (26..34 m/s) with steeply tucked wings
+          const diveSpeed = clamp(24 + (1 - clamp(horizDistP / 65, 0, 1)) * 10, 24, 34);
+          const step = Math.min(distP, diveSpeed * safeDt);
+          f.pos.x += (dxP / distP) * step;
+          f.pos.y += (dyP / distP) * step;
+          f.pos.z += (dzP / distP) * step;
+
+          const minSafeY = sampleDuneHeight(f.pos.x, f.pos.z) + 0.45;
+          if (f.pos.y < minSafeY) f.pos.y = minSafeY;
+
+          desiredTuck = horizDistP > 5.5 ? 1.0 : clamp((horizDistP - 1.5) / 4.0, 0, 1);
+          desiredFlare = horizDistP < 4.5 ? 1 - clamp(horizDistP / 4.5, 0, 1) : 0;
+          forceGlide = true;
+          bankBias = 0;
+
+          // Snatch contact window: dust puff on ground skim + attach rabbit/jerboa to talonAnchor
+          if (horizDistP < 2.35 && Math.abs(f.pos.y - (livePrey.y + 0.55)) < 1.8) {
+            const skimGroundY = sampleDuneHeight(livePrey.x, livePrey.z);
+            this.spawnSkimDustBurst(livePrey.x, skimGroundY, livePrey.z);
+            preyProvider?.alertPreyNearFalcon(livePrey.x, livePrey.z, 24);
+
+            const snatched = preyProvider?.snatchPreyForFalcon(livePrey.id, f.talonAnchor) ?? false;
+            if (snatched) {
+              f.carriedPreyId = livePrey.id;
+              f.targetPreyId = null;
+              f.state = 'grab';
+              f.stateTimer = 0.58;
+              // Climb away along current dive horizontal momentum vector
+              const hDirLen = Math.hypot(dxP, dzP) || 1;
+              f.climbDirX = dxP / hDirLen;
+              f.climbDirZ = dzP / hDirLen;
+            } else {
+              abortToReturnSoar(25, 30);
+            }
+          }
+        }
+      } else if (f.state === 'grab') {
+        f.stateTimer -= safeDt;
+        desiredFlare = 1.0;
+        forceFlap = true;
+        bankBias = 0;
+
+        // Pull-up flare smoothly rising off the dune surface with carried prey
+        const pullSpeed = 14.5;
+        f.pos.x += f.climbDirX * pullSpeed * safeDt;
+        f.pos.z += f.climbDirZ * pullSpeed * safeDt;
+        f.pos.y += 6.2 * safeDt;
+        const floorY = sampleDuneHeight(f.pos.x, f.pos.z) + 1.1;
+        if (f.pos.y < floorY) f.pos.y = floorY;
+
+        if (f.stateTimer <= 0) {
+          f.state = 'climb_carry';
+          f.stateTimer = 9.5 + Math.random() * 3.0;
+        }
+      } else if (f.state === 'climb_carry') {
+        f.stateTimer -= safeDt;
+        forceFlap = true;
+        bankBias = -f.orbitSign * 0.14;
+
+        // Powerful wingbeats climbing upward and away into the desert sky carrying the prey
+        const turnAngle = f.orbitSign * 0.18 * safeDt;
+        const cA = Math.cos(turnAngle);
+        const sA = Math.sin(turnAngle);
+        const ncx = f.climbDirX * cA - f.climbDirZ * sA;
+        const ncz = f.climbDirX * sA + f.climbDirZ * cA;
+        f.climbDirX = ncx;
+        f.climbDirZ = ncz;
+
+        f.pos.x += f.climbDirX * 15.2 * safeDt;
+        f.pos.z += f.climbDirZ * 15.2 * safeDt;
+        f.pos.y += 7.2 * safeDt;
+
+        const floorY = sampleDuneHeight(f.pos.x, f.pos.z);
+        const altAbove = f.pos.y - floorY;
+        const distPlayer = Math.hypot(f.pos.x - focusX, f.pos.z - focusZ);
+        if (f.stateTimer <= 0 || altAbove > 78 || distPlayer > 155) {
+          if (f.carriedPreyId !== null) {
+            (preyProvider ?? this.lastPreyProvider)?.recycleSnatchedPrey(f.carriedPreyId);
+            f.carriedPreyId = null;
+          }
+          abortToReturnSoar(25, 30);
+        }
+      } else if (f.state === 'return_soar') {
+        f.stateTimer -= safeDt;
+        if (f.stateTimer <= 0) {
+          f.state = 'soar';
         }
       }
 
-      // 3. Advance orbital angle & compute target altitude (25..85m soaring, dipping lower during swoops/storms)
-      const swoopProgress =
-        f.mode === 'swooping'
-          ? clamp(1 - f.modeTimer / Math.max(0.5, f.swoopDuration), 0, 1)
-          : 0;
-      const swoopCurve = f.mode === 'swooping' ? Math.sin(swoopProgress * Math.PI) : 0;
-      const speedBoost = 1 + swoopCurve * 0.55;
-      const effectiveSpeed = f.speedMs * calmSpeedMult * speedBoost;
-      const angularRate = effectiveSpeed / Math.max(18, f.orbitRadius);
-      f.orbitAngle += f.orbitSign * angularRate * safeDt;
+      // 3. Orbital kinematics for soar / lock_target / return_soar
+      if (f.state === 'soar' || f.state === 'lock_target' || f.state === 'return_soar') {
+        const isLocking = f.state === 'lock_target';
+        const effectiveRadius = isLocking ? 15.5 : f.orbitRadius;
+        const effectiveCenterX = isLocking ? f.targetPos.x : f.centerX;
+        const effectiveCenterZ = isLocking ? f.targetPos.z : f.centerZ;
+        const speedBoost = isLocking ? 1.25 : 1.0;
+        const effectiveSpeed = f.speedMs * calmSpeedMult * speedBoost;
+        const angularRate = effectiveSpeed / Math.max(12, effectiveRadius);
+        f.orbitAngle += f.orbitSign * angularRate * safeDt;
 
-      // Lazy figure-elliptical organic modulation so paths never look mechanically circular
-      const radMod = 1 + 0.14 * Math.sin(f.orbitAngle * 2 + f.id * 1.7);
-      const tx = f.centerX + Math.cos(f.orbitAngle) * f.orbitRadius * radMod;
-      const tz = f.centerZ + Math.sin(f.orbitAngle) * f.orbitRadius * (2 - radMod);
+        const radMod = isLocking ? 1.0 : 1 + 0.14 * Math.sin(f.orbitAngle * 2 + f.id * 1.7);
+        desiredPosX = effectiveCenterX + Math.cos(f.orbitAngle) * effectiveRadius * radMod;
+        desiredPosZ = effectiveCenterZ + Math.sin(f.orbitAngle) * effectiveRadius * (2 - radMod);
 
-      const terrainY = sampleDuneHeight(tx, tz);
-      const thermalWave = Math.sin(elapsedSeconds * 0.38 + f.id * 2.1) * 4.2;
-      const targetAboveGround = clamp(
-        f.baseAltitudeAboveGround * stormAltFactor + thermalWave - swoopCurve * f.swoopDepthM,
-        16,
-        85,
-      );
-      const ty = terrainY + targetAboveGround;
+        const terrainY = sampleDuneHeight(desiredPosX, desiredPosZ);
+        const thermalWave = Math.sin(elapsedSeconds * 0.38 + f.id * 2.1) * 4.2;
+        const targetAboveGround = isLocking
+          ? 20.5
+          : clamp(f.baseAltitudeAboveGround * stormAltFactor + thermalWave, 20, 85);
+        desiredPosY = terrainY + targetAboveGround;
 
-      const posAlpha = 1 - Math.exp(-4.5 * safeDt);
-      f.pos.x += (tx - f.pos.x) * posAlpha;
-      f.pos.y += (ty - f.pos.y) * posAlpha;
-      f.pos.z += (tz - f.pos.z) * posAlpha;
+        const posAlpha = 1 - Math.exp(-(isLocking ? 5.2 : 4.2) * safeDt);
+        f.pos.x += (desiredPosX - f.pos.x) * posAlpha;
+        f.pos.y += (desiredPosY - f.pos.y) * posAlpha;
+        f.pos.z += (desiredPosZ - f.pos.z) * posAlpha;
+        if (isLocking) {
+          bankBias = -f.orbitSign * 0.44;
+          desiredTuck = 0.22;
+        }
+      }
+
+      // Smoothly blend wing tuck (dive) and pull-up flare (grab)
+      f.diveTuck += (desiredTuck - f.diveTuck) * (1 - Math.exp(-8.5 * safeDt));
+      f.flareBlend += (desiredFlare - f.flareBlend) * (1 - Math.exp(-10.0 * safeDt));
 
       // 4. Derive heading, dive/climb pitch, and realistic aerodynamic turn bank angle
       const vx = (f.pos.x - f.prevPos.x) / safeDt;
@@ -643,35 +998,38 @@ export class DesertFalconSystem {
           Math.sin(targetHeading - f.heading),
           Math.cos(targetHeading - f.heading),
         );
-        const turnRate = clamp(hDiff / Math.max(0.01, safeDt), -2.5, 2.5);
-        f.heading += hDiff * (1 - Math.exp(-6.5 * safeDt));
+        const turnRate = clamp(hDiff / Math.max(0.01, safeDt), -2.8, 2.8);
+        f.heading += hDiff * (1 - Math.exp(-7.5 * safeDt));
 
-        const targetPitch = clamp(Math.atan2(vy, horizSpd), -0.58, 0.44);
-        f.pitch += (targetPitch - f.pitch) * (1 - Math.exp(-5.0 * safeDt));
+        const targetPitch =
+          f.state === 'grab'
+            ? 0.42
+            : clamp(Math.atan2(vy, horizSpd), -0.82, 0.52);
+        f.pitch += (targetPitch - f.pitch) * (1 - Math.exp(-6.5 * safeDt));
 
         // Bank naturally into turns (left turn -> left wing dips -> +Z roll when facing -Z!)
-        const targetBank = clamp(
-          -f.orbitSign * (0.24 + swoopCurve * 0.24) + turnRate * 0.14,
-          -0.62,
-          0.62,
-        );
-        f.bankRoll += (targetBank - f.bankRoll) * (1 - Math.exp(-4.2 * safeDt));
+        const targetBank = clamp(bankBias + turnRate * 0.14, -0.68, 0.68);
+        f.bankRoll += (targetBank - f.bankRoll) * (1 - Math.exp(-4.8 * safeDt));
       }
 
       f.root.position.copy(f.pos);
       f.root.rotation.order = 'YXZ';
       f.root.rotation.set(f.pitch, f.heading, f.bankRoll);
 
-      // Cast subtle dune shadows when soaring/swooping low (< 36m above terrain)
-      const actualAboveGround = f.pos.y - terrainY;
-      this.setFalconShadowCasting(f, actualAboveGround < 36 && stormIntensity < 0.55);
+      // Cast subtle dune shadows when soaring/diving low (< 38m above terrain)
+      const terrainNowY = sampleDuneHeight(f.pos.x, f.pos.z);
+      const actualAboveGround = f.pos.y - terrainNowY;
+      this.setFalconShadowCasting(f, actualAboveGround < 38 && stormIntensity < 0.55);
 
       // 5. Alternate smoothly between slow deliberate wingbeats and thermal gliding
       f.flapStateTimer -= safeDt;
       if (f.flapStateTimer <= 0) {
-        if (f.mode === 'swooping') {
+        if (forceGlide) {
           f.isFlapping = false;
-          f.flapStateTimer = 1.6;
+          f.flapStateTimer = 0.8;
+        } else if (forceFlap) {
+          f.isFlapping = true;
+          f.flapStateTimer = 1.2;
         } else if (f.isFlapping) {
           // Switch to long lazy thermal glide (even longer at dawn/dusk/night)
           f.isFlapping = false;
@@ -683,66 +1041,129 @@ export class DesertFalconSystem {
         }
       }
 
-      const wantFlap =
-        f.mode === 'swooping'
-          ? 0.0
-          : f.isFlapping || vy > 1.2 || stormIntensity > 0.45
-            ? 1.0
-            : 0.0;
-      f.flapBlend += (wantFlap - f.flapBlend) * (1 - Math.exp(-3.6 * safeDt));
+      const wantFlap = forceGlide
+        ? 0.0
+        : forceFlap || f.isFlapping || vy > 1.2 || stormIntensity > 0.45
+          ? 1.0
+          : 0.0;
+      f.flapBlend += (wantFlap - f.flapBlend) * (1 - Math.exp(-4.8 * safeDt));
 
-      const wingFreq = (isCalmHour ? 4.4 : 5.6) + stormIntensity * 1.4;
+      const carryFreqBoost = f.state === 'climb_carry' || f.state === 'grab' ? 1.22 : 1.0;
+      const wingFreq = ((isCalmHour ? 4.4 : 5.6) + stormIntensity * 1.4) * carryFreqBoost;
       f.wingPhase += safeDt * wingFreq * (0.35 + f.flapBlend * 0.65);
 
-      // 6. Animate articulated procedural wings, head stabilization & tail fan (or GLB AnimationMixer)
+      // 6. Animate articulated Feather Groom wings, dive tuck, pull-up flare, wind ruffle & head stabilization
       if (f.mixer) {
-        f.mixer.timeScale = 0.25 + f.flapBlend * 0.95;
+        f.mixer.timeScale = (0.25 + f.flapBlend * 0.95) * (1 - f.diveTuck * 0.7);
         f.mixer.update(safeDt);
       } else if (f.procedural) {
         const p = f.procedural;
         const innerStroke = Math.sin(f.wingPhase);
         const outerLagStroke = Math.sin(f.wingPhase - 0.72);
 
-        // Glide dihedral (+0.08 rad slight upward V) blended smoothly with deep wingbeats
-        const flapAmp = 0.54 * f.flapBlend;
-        const dihedral = (1 - f.flapBlend) * (0.09 - swoopCurve * 0.16);
+        const flapAmp = (0.54 + f.flareBlend * 0.24) * f.flapBlend * (1 - f.diveTuck * 0.85);
+        const dihedral =
+          (1 - f.flapBlend) * (0.09 - f.diveTuck * 0.28) + f.flareBlend * 0.24;
         const innerAngle = dihedral + innerStroke * flapAmp;
         const outerAngle =
-          (1 - f.flapBlend) * (-0.05 - swoopCurve * 0.22) + outerLagStroke * (0.48 * f.flapBlend);
+          (1 - f.flapBlend) * (-0.05 - f.diveTuck * 0.34) +
+          outerLagStroke * (0.48 * f.flapBlend * (1 - f.diveTuck * 0.8));
 
-        // Tuck wings steeply back during a falcon swoop/dive
+        // Steeply tuck wings back during dive; sweep slightly forward/wide during grab pull-up flare
         // Note: leftInnerWing has scale.x = -1, so its child leftOuterWing shares rightOuterWing's local axis signs
-        const swoopSweep = swoopCurve * 0.44;
-        p.rightInnerWing.rotation.set(0, -swoopSweep, innerAngle);
-        p.leftInnerWing.rotation.set(0, swoopSweep, -innerAngle);
-        p.rightOuterWing.rotation.set(0, -swoopSweep * 0.65, outerAngle);
-        p.leftOuterWing.rotation.set(0, -swoopSweep * 0.65, outerAngle);
+        const wingSweep = f.diveTuck * 0.86 - f.flareBlend * 0.24;
+        p.rightInnerWing.rotation.set(f.flareBlend * 0.32, -wingSweep, innerAngle);
+        p.leftInnerWing.rotation.set(f.flareBlend * 0.32, wingSweep, -innerAngle);
+        p.rightOuterWing.rotation.set(0, -wingSweep * 0.62, outerAngle);
+        p.leftOuterWing.rotation.set(0, -wingSweep * 0.62, outerAngle);
 
-        // Gentle falcon head stabilization against roll & pitch
-        p.headPivot.rotation.set(-f.pitch * 0.55, 0, -f.bankRoll * 0.65);
+        // Head stabilization (locks gaze downward toward prey during lock_target & dive)
+        const headTargetPitch =
+          f.state === 'lock_target' ? -0.35 : -f.pitch * 0.55;
+        p.headPivot.rotation.set(headTargetPitch, 0, -f.bankRoll * 0.65);
 
-        // Subtle tail fan pitch & spread stabilization during glides/turns
+        // Tail fan pitch & wide braking flare during pull-up grab (streamlined during steep dive)
         p.tailPivot.rotation.set(
-          clamp(-f.pitch * 0.35 + innerStroke * 0.05 * f.flapBlend, -0.25, 0.25),
+          clamp(
+            -f.pitch * 0.35 - f.flareBlend * 0.42 + innerStroke * 0.05 * f.flapBlend,
+            -0.55,
+            0.28,
+          ),
           0,
           -f.bankRoll * 0.25,
         );
-        const tailSpread = 1.0 + (1 - swoopCurve) * 0.18 + Math.abs(f.bankRoll) * 0.22;
+        const tailSpread =
+          1.0 +
+          (1 - f.diveTuck) * 0.18 +
+          f.flareBlend * 0.55 +
+          Math.abs(f.bankRoll) * 0.22;
         p.tailPivot.scale.set(tailSpread, 1, 1);
+
+        // Feather Groom subtle aerodynamic wind ruffle across pinions, secondaries & tail tips
+        const ruffleEnergy =
+          0.45 + stormIntensity * 1.15 + f.diveTuck * 0.9 + f.flareBlend * 0.7;
+        const ruffleFreq = 13.5 + stormIntensity * 8.0 + f.diveTuck * 10.0;
+        for (let fi = 0; fi < p.featherTips.length; fi++) {
+          const ft = p.featherTips[fi];
+          const w = Math.sin(elapsedSeconds * ruffleFreq + ft.phase + f.id * 1.7);
+          ft.mesh.rotation.x = ft.baseRotX + w * ft.amp * ruffleEnergy;
+          ft.mesh.rotation.z = ft.baseRotZ + w * ft.amp * 0.55 * ruffleEnergy;
+        }
 
         // Slight body heave counter-phase to downstroke
         p.bodyTilt.position.y = -innerStroke * 0.045 * f.flapBlend;
       }
+    }
+
+    // 7. Update ground-skim InstancedMesh dust puffs
+    let anySkimDirty = false;
+    for (let i = 0; i < this.maxSkimPuffs; i++) {
+      const p = this.skimPuffs[i];
+      if (!p.active) continue;
+      anySkimDirty = true;
+      p.age += safeDt;
+      if (p.age >= p.maxAge) {
+        p.active = false;
+        this.tmpDummy.position.set(0, -999, 0);
+        this.tmpDummy.scale.setScalar(0.0001);
+        this.tmpDummy.updateMatrix();
+        this.skimMesh.setMatrixAt(i, this.tmpDummy.matrix);
+        continue;
+      }
+      p.vx *= Math.exp(-2.4 * safeDt);
+      p.vz *= Math.exp(-2.4 * safeDt);
+      p.vy += (-1.8 + 0.6 * (p.age / p.maxAge)) * safeDt;
+      p.x += p.vx * safeDt;
+      p.y = Math.max(sampleDuneHeight(p.x, p.z) + 0.06, p.y + p.vy * safeDt);
+      p.z += p.vz * safeDt;
+
+      const t = p.age / p.maxAge;
+      const sc = p.baseScale * (0.7 + t * 2.1) * (t > 0.6 ? clamp((1 - t) / 0.4, 0, 1) : 1);
+      this.tmpDummy.position.set(p.x, p.y, p.z);
+      this.tmpDummy.rotation.set(0, 0, 0);
+      this.tmpDummy.scale.setScalar(Math.max(0.001, sc));
+      this.tmpDummy.updateMatrix();
+      this.skimMesh.setMatrixAt(i, this.tmpDummy.matrix);
+    }
+    if (anySkimDirty) {
+      this.skimMesh.instanceMatrix.needsUpdate = true;
     }
   }
 
   public dispose(): void {
     this.isDisposed = true;
     for (const f of this.falcons) {
+      if (f.carriedPreyId !== null) {
+        this.lastPreyProvider?.recycleSnatchedPrey(f.carriedPreyId);
+        f.carriedPreyId = null;
+      }
       f.mixer?.stopAllAction();
       this.scene.remove(f.root);
     }
     this.falcons.length = 0;
+    this.scene.remove(this.skimMesh);
+    this.skimGeo.dispose();
+    this.skimMat.dispose();
     this.sharedAssets.dispose();
   }
 }

@@ -13,6 +13,7 @@ import {
 import type { RockObstacle } from '../lib/vehiclePhysics.ts';
 import { getHarmonizedDustColorHex } from '../scene/desertEnvironment.ts';
 import type { OnFootState } from '../scene/playerOnFoot.ts';
+import type { WeatherSnapshot } from '../scene/weatherSystem.ts';
 
 export type HorseGait = 'idle' | 'walk' | 'trot' | 'gallop';
 
@@ -33,6 +34,8 @@ export interface HorseHudState {
   gait: HorseGait;
   /** 0..1 horse stamina */
   stamina: number;
+  /** 0..1 tornado/storm agitation level of mounted horse */
+  panicLevel: number;
   nearbyHorseId: string | null;
   nearbyHorseNameAr: string;
   nearbyHorseDistM: number;
@@ -173,6 +176,15 @@ interface DesertHorseEntity {
   wanderTargetX: number;
   wanderTargetZ: number;
   wanderTimer: number;
+  /** 0..1 tornado/dust-storm panic & agitation level */
+  panicLevel: number;
+  panicJitterPhase: number;
+  panicSidestepTimer: number;
+  panicSidestepDir: number;
+  rearPulse: number;
+  spookToastSent: boolean;
+  /** Normalized base uniform scale of glbWrap (for subtle non-destructive breathing pulse) */
+  glbBaseScale: number;
   /** Set when a remote online player currently rides this horse */
   remoteRiderId: string | null;
   remoteTargetPos: THREE.Vector3;
@@ -903,11 +915,153 @@ function buildArticulatedArabianHorse(spec: HorseCoatSpec): ProceduralHorseVisua
  * - Full walk/trot/gallop riding physics, stamina bar, terrain-following pitch/roll, dust puffs & solid collisions
  * - Clean local mounting/dismounting & online Firestore multiplayer remote-rider sync
  */
+/**
+ * Lightweight procedural WebAudio horse panic cue (occasional subtle snort / whinny during
+ * sandstorms & tornadoes with a strict cooldown so audio never spams).
+ */
+class HorsePanicAudioCue {
+  private ctx: AudioContext | null = null;
+  private unlocked = false;
+  private disposed = false;
+  private cooldown = 2.0;
+
+  private readonly onUserGesture = (): void => {
+    this.unlocked = true;
+    if (this.ctx && this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+  };
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerdown', this.onUserGesture, { passive: true });
+      window.addEventListener('keydown', this.onUserGesture, { passive: true });
+    }
+  }
+
+  private ensureContext(): AudioContext | null {
+    if (this.disposed || !this.unlocked || typeof window === 'undefined') return null;
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return null;
+      try {
+        this.ctx = new AudioCtx();
+      } catch {
+        return null;
+      }
+    }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+    return this.ctx;
+  }
+
+  public tick(dt: number, maxPanic: number, nearestPanicDist: number, audioEnabled: boolean): void {
+    if (this.disposed) return;
+    this.cooldown = Math.max(0, this.cooldown - dt);
+    if (!audioEnabled || maxPanic < 0.34 || nearestPanicDist > 92 || this.cooldown > 0) return;
+
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    const distAtten = clamp(1 - nearestPanicDist / 92, 0.15, 1.0);
+    const vol = clamp(maxPanic * distAtten, 0.15, 1.0);
+    const now = ctx.currentTime;
+
+    try {
+      if (Math.random() < 0.55) {
+        // Subtle nervous horse snort / blow (short filtered noise burst)
+        const dur = 0.28;
+        const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+        const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+        const ch = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) {
+          const env = Math.sin((i / len) * Math.PI);
+          ch[i] = (Math.random() * 2 - 1) * env * 0.7;
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+
+        const filt = ctx.createBiquadFilter();
+        filt.type = 'bandpass';
+        filt.frequency.setValueAtTime(720, now);
+        filt.frequency.exponentialRampToValueAtTime(310, now + dur);
+        filt.Q.value = 1.6;
+
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.085 * vol, now + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+        src.connect(filt);
+        filt.connect(gain);
+        gain.connect(ctx.destination);
+        src.start(now);
+        src.stop(now + dur + 0.02);
+      } else {
+        // Subtle panicked Arabian whinny (vibrato formant sweep)
+        const dur = 0.62;
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(640, now);
+        osc.frequency.exponentialRampToValueAtTime(980, now + 0.14);
+        osc.frequency.exponentialRampToValueAtTime(480, now + dur);
+
+        const vib = ctx.createOscillator();
+        vib.frequency.value = 15.5;
+        const vibGain = ctx.createGain();
+        vibGain.gain.value = 42;
+        vib.connect(vibGain);
+        vibGain.connect(osc.frequency);
+
+        const formant = ctx.createBiquadFilter();
+        formant.type = 'bandpass';
+        formant.frequency.setValueAtTime(1180, now);
+        formant.frequency.exponentialRampToValueAtTime(760, now + dur);
+        formant.Q.value = 3.2;
+
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.065 * vol, now + 0.08);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+        osc.connect(formant);
+        formant.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        vib.start(now);
+        osc.stop(now + dur + 0.03);
+        vib.stop(now + dur + 0.03);
+      }
+    } catch {
+      // Ignore WebAudio restrictions cleanly
+    }
+
+    // Strict cooldown (8..15s) so panicked whinnies/snorts never spam
+    this.cooldown = 8.0 + Math.random() * 7.0;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', this.onUserGesture);
+      window.removeEventListener('keydown', this.onUserGesture);
+    }
+    if (this.ctx) {
+      void this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
+  }
+}
+
 export class DesertHorseSystem {
   private readonly scene: THREE.Scene;
   private readonly horses: DesertHorseEntity[] = [];
   private readonly dustPuffs: HoofDustPuff[] = [];
   private readonly dustGeo: THREE.SphereGeometry;
+  private readonly panicAudio = new HorsePanicAudioCue();
 
   private mountedHorse: DesertHorseEntity | null = null;
   private nearbyHorse: DesertHorseEntity | null = null;
@@ -990,6 +1144,13 @@ export class DesertHorseSystem {
         wanderTargetX: wx,
         wanderTargetZ: wz,
         wanderTimer: 2 + Math.random() * 4,
+        panicLevel: 0,
+        panicJitterPhase: Math.random() * Math.PI * 2,
+        panicSidestepTimer: 1.5 + Math.random() * 1.5,
+        panicSidestepDir: 1,
+        rearPulse: 0,
+        spookToastSent: false,
+        glbBaseScale: 1,
         remoteRiderId: null,
         remoteTargetPos: new THREE.Vector3(wx, wy, wz),
         remoteTargetYaw: heading,
@@ -1122,6 +1283,7 @@ export class DesertHorseSystem {
             const sc = HORSE_TARGET_HEIGHT_M / s.y;
             wrap.scale.setScalar(sc);
             wrap.position.set(-c.x * sc, -b.min.y * sc, -c.z * sc);
+            h.glbBaseScale = sc;
           }
           wrap.updateMatrixWorld(true);
 
@@ -1230,6 +1392,7 @@ export class DesertHorseSystem {
     heading: number;
     speedMs: number;
     gait: HorseGait;
+    panicLevel: number;
   } | null {
     const h = this.mountedHorse;
     if (!h) return null;
@@ -1240,6 +1403,7 @@ export class DesertHorseSystem {
       heading: h.heading,
       speedMs: h.speedMs,
       gait: h.gait,
+      panicLevel: h.panicLevel,
     };
   }
 
@@ -1353,11 +1517,15 @@ export class DesertHorseSystem {
     const rightX = cosH;
     const rightZ = -sinH;
 
+    const panicTremor =
+      isMounted && h.panicLevel > 0.15
+        ? Math.sin(h.idlePhase * 19.0 + h.panicJitterPhase) * 0.022 * h.panicLevel
+        : 0;
     const bounce = isMounted && speedRatio > 0.05 ? Math.sin(h.animPhase) * 0.032 * speedRatio : 0;
-    const baseSag = isMounted ? 0.145 - speedRatio * 0.065 : 0.21;
+    const baseSag = isMounted ? 0.145 - speedRatio * 0.065 - h.panicLevel * 0.03 : 0.21;
     // Steering left (+1) pulls the left rein tauter and eases the right rein; steering right (-1) reverses
-    const leftSag = clamp(baseSag - clampedSteer * 0.055 + bounce, 0.045, 0.24);
-    const rightSag = clamp(baseSag + clampedSteer * 0.055 - bounce, 0.045, 0.24);
+    const leftSag = clamp(baseSag - clampedSteer * 0.055 + bounce + panicTremor, 0.035, 0.24);
+    const rightSag = clamp(baseSag + clampedSteer * 0.055 - bounce - panicTremor, 0.035, 0.24);
 
     // Sweep midpoint slightly outward along each side of the horse's neck so reins never clip through the mane
     const sideSweep = isMounted ? 0.105 : 0.125;
@@ -1684,9 +1852,35 @@ export class DesertHorseSystem {
     const sinH = Math.sin(h.heading);
     const cosH = Math.cos(h.heading);
 
-    h.root.position.set(h.x, h.y, h.z);
+    h.idlePhase += dt;
+    const panic = h.panicLevel;
+    // Subtle rearing & restless prancing agitation applied cleanly at root/group level (never fighting SkinnedMesh bones)
+    const panicPranceY =
+      panic > 0.12 && h.gait === 'idle'
+        ? Math.abs(Math.sin(h.idlePhase * (4.8 + panic * 3.8) + h.panicJitterPhase)) * 0.055 * panic
+        : 0;
+    const panicRearPitch =
+      h.rearPulse * 0.18 +
+      (panic > 0.18 ? Math.sin(h.idlePhase * 6.2 + h.panicJitterPhase) * 0.045 * panic : 0);
+    const panicHeadTossRoll =
+      panic > 0.18 ? Math.sin(h.idlePhase * 7.4 + h.panicJitterPhase) * 0.038 * panic : 0;
+
+    h.root.position.set(h.x, h.y + panicPranceY, h.z);
     h.root.rotation.set(0, h.heading, 0);
-    h.tiltGroup.rotation.set(h.pitch, 0, h.roll);
+    h.tiltGroup.rotation.set(
+      clamp(h.pitch + panicRearPitch, -HORSE_MAX_PITCH_RAD, HORSE_MAX_PITCH_RAD + 0.14),
+      0,
+      clamp(h.roll + panicHeadTossRoll, -HORSE_MAX_ROLL_RAD, HORSE_MAX_ROLL_RAD),
+    );
+
+    if (h.glbWrap && h.glbBaseScale > 0) {
+      // Subtle non-destructive breathing heave & nervous head-shift sway on GLB wrapper
+      const breathAmp = 0.004 + panic * 0.01;
+      const breath = 1 + Math.sin(h.idlePhase * (2.2 + panic * 3.4) + h.panicJitterPhase) * breathAmp;
+      h.glbWrap.scale.set(h.glbBaseScale * breath, h.glbBaseScale * (1 + (breath - 1) * 0.45), h.glbBaseScale);
+      h.glbWrap.rotation.y =
+        panic > 0.15 ? Math.sin(h.idlePhase * 4.5 + h.panicJitterPhase) * 0.065 * panic : 0;
+    }
 
     // Determine gait from speed
     const absSpeed = Math.abs(h.speedMs);
@@ -1695,36 +1889,51 @@ export class DesertHorseSystem {
     else if (absSpeed < 8.6) h.gait = 'trot';
     else h.gait = 'gallop';
 
-    h.idlePhase += dt;
     const p = h.procedural;
 
     if (h.gait === 'idle') {
-      // Gentle breathing, alert head nod/look & soft tail swish
-      p.bodyPivot.position.y = Math.sin(h.idlePhase * 1.9) * 0.012;
-      p.bodyPivot.rotation.x = 0;
-      p.neckPivot.rotation.x = Math.sin(h.idlePhase * 1.15 + 0.4) * 0.09;
-      p.neckPivot.rotation.y = Math.sin(h.idlePhase * 0.65) * 0.14;
-      p.tailPivot.rotation.z = Math.sin(h.idlePhase * 2.4) * 0.16;
-      p.tailPivot.rotation.x = 0.06;
+      // Gentle grazing/breathing when calm -> faster head-tossing, tail swish & nervous prancing when panicked!
+      const idleRate = 1.0 + panic * 2.1;
+      p.bodyPivot.position.y = Math.sin(h.idlePhase * 1.9 * idleRate) * (0.012 + panic * 0.032);
+      p.bodyPivot.rotation.x = h.rearPulse * 0.22;
+      p.neckPivot.rotation.x =
+        -panic * 0.16 + Math.sin(h.idlePhase * (1.15 + panic * 3.4) + 0.4) * (0.09 + panic * 0.18);
+      p.neckPivot.rotation.y =
+        Math.sin(h.idlePhase * (0.65 + panic * 2.8) + h.panicJitterPhase) * (0.14 + panic * 0.28);
+      p.tailPivot.rotation.z =
+        Math.sin(h.idlePhase * (2.4 + panic * 5.2)) * (0.16 + panic * 0.34);
+      p.tailPivot.rotation.x = 0.06 + panic * 0.34;
       for (const leg of p.legs) {
-        leg.upperPivot.rotation.x *= Math.exp(-10 * dt);
-        leg.lowerPivot.rotation.x *= Math.exp(-10 * dt);
+        if (panic > 0.28) {
+          const prancePhase = h.idlePhase * 7.8 + (leg.isFront === leg.isLeft ? 0 : Math.PI);
+          const pranceLift = Math.max(0, Math.sin(prancePhase)) * 0.26 * panic;
+          leg.upperPivot.rotation.x = pranceLift;
+          leg.lowerPivot.rotation.x = leg.isFront ? -pranceLift * 1.15 : pranceLift * 0.65;
+        } else {
+          leg.upperPivot.rotation.x *= Math.exp(-10 * dt);
+          leg.lowerPivot.rotation.x *= Math.exp(-10 * dt);
+        }
       }
     } else {
-      const freq = h.gait === 'gallop' ? 14.5 : h.gait === 'trot' ? 10.2 : 6.4;
+      const freq = (h.gait === 'gallop' ? 14.5 : h.gait === 'trot' ? 10.2 : 6.4) * (1 + panic * 0.16);
       const amp = h.gait === 'gallop' ? 0.72 : h.gait === 'trot' ? 0.48 : 0.3;
       h.animPhase += dt * freq * Math.sign(h.speedMs || 1);
 
       const bounceAmp = h.gait === 'gallop' ? 0.11 : h.gait === 'trot' ? 0.055 : 0.025;
       p.bodyPivot.position.y = Math.abs(Math.sin(h.animPhase)) * bounceAmp;
-      p.bodyPivot.rotation.x = h.gait === 'gallop' ? Math.cos(h.animPhase) * 0.085 : 0;
+      p.bodyPivot.rotation.x =
+        (h.gait === 'gallop' ? Math.cos(h.animPhase) * 0.085 : 0) + h.rearPulse * 0.15;
 
-      // Dynamic head-bob & streaming tail
+      // Dynamic head-bob, nervous toss & streaming tail
       p.neckPivot.rotation.x =
-        (h.gait === 'gallop' ? 0.14 : 0.04) + Math.sin(h.animPhase) * (h.gait === 'gallop' ? 0.14 : 0.06);
-      p.neckPivot.rotation.y *= Math.exp(-6 * dt);
-      p.tailPivot.rotation.x = h.gait === 'gallop' ? 0.55 : 0.25;
-      p.tailPivot.rotation.z = Math.sin(h.animPhase * 0.5) * 0.14;
+        (h.gait === 'gallop' ? 0.14 : 0.04) +
+        Math.sin(h.animPhase) * (h.gait === 'gallop' ? 0.14 : 0.06 + panic * 0.12);
+      p.neckPivot.rotation.y =
+        panic > 0.2
+          ? Math.sin(h.idlePhase * 6.0 + h.panicJitterPhase) * 0.18 * panic
+          : p.neckPivot.rotation.y * Math.exp(-6 * dt);
+      p.tailPivot.rotation.x = h.gait === 'gallop' ? 0.55 : 0.25 + panic * 0.25;
+      p.tailPivot.rotation.z = Math.sin(h.animPhase * (0.5 + panic * 0.6)) * (0.14 + panic * 0.22);
 
       for (const leg of p.legs) {
         let phaseOffset = 0;
@@ -1751,10 +1960,11 @@ export class DesertHorseSystem {
     }
 
     if (h.mixer) {
-      // Smoothly crossfade Chewing (idle), Trot (walk/trot), and Run_Gallop (gallop) based on riding speed
+      // Smoothly crossfade Chewing (idle), Trot (walk/trot + nervous prance), and Run_Gallop (gallop)
       const blendAlpha = 1 - Math.exp(-8.5 * Math.max(dt, 0.001));
-      const targetIdle = h.gait === 'idle' ? 1 : 0;
-      const targetTrot = h.gait === 'walk' || h.gait === 'trot' ? 1 : 0;
+      const nervousPranceBlend = h.gait === 'idle' && panic > 0.26 ? panic * 0.34 : 0;
+      const targetIdle = h.gait === 'idle' ? 1 - nervousPranceBlend : 0;
+      const targetTrot = h.gait === 'walk' || h.gait === 'trot' ? 1 : nervousPranceBlend;
       const targetGallop = h.gait === 'gallop' ? 1 : 0;
 
       h.idleWeight += (targetIdle - h.idleWeight) * blendAlpha;
@@ -1768,22 +1978,68 @@ export class DesertHorseSystem {
 
       if (h.idleAction) {
         h.idleAction.setEffectiveWeight(wIdle);
-        h.idleAction.timeScale = 1.0;
+        h.idleAction.timeScale = 1.0 + panic * 0.85;
       }
       if (h.trotAction && h.trotAction !== h.idleAction) {
         h.trotAction.setEffectiveWeight(wTrot);
         const dirSign = h.speedMs < -0.15 ? -1 : 1;
-        h.trotAction.timeScale = dirSign * clamp(0.55 + (absSpeed / TROT_MAX_MS) * 0.72, 0.52, 1.35);
+        h.trotAction.timeScale =
+          dirSign * clamp(0.55 + (absSpeed / TROT_MAX_MS) * 0.72 + panic * 0.24, 0.52, 1.55);
       }
       if (h.gallopAction && h.gallopAction !== h.idleAction && h.gallopAction !== h.trotAction) {
         h.gallopAction.setEffectiveWeight(wGallop);
-        h.gallopAction.timeScale = clamp(0.95 + (absSpeed / GALLOP_MAX_MS) * 0.45, 0.95, 1.45);
+        h.gallopAction.timeScale = clamp(0.95 + (absSpeed / GALLOP_MAX_MS) * 0.45 + panic * 0.18, 0.95, 1.62);
       }
       h.mixer.update(dt);
     }
 
     // Keep the dedicated saddle mount socket locked onto the stallion's live animated spine every frame
     this.syncHorseSaddleSocket(h);
+  }
+
+  private resolveHorseObstacles(h: DesertHorseEntity, vehiclePos: { x: number; z: number }): void {
+    for (const r of DESERT_ROCKS) {
+      const dx = h.x - r.x;
+      const dz = h.z - r.z;
+      const d = Math.hypot(dx, dz);
+      const minD = r.radius + HORSE_RADIUS;
+      if (d < minD && d > 0.001) {
+        h.x = r.x + (dx / d) * minD;
+        h.z = r.z + (dz / d) * minD;
+        h.speedMs *= 0.65;
+      }
+    }
+    {
+      const dx = h.x - vehiclePos.x;
+      const dz = h.z - vehiclePos.z;
+      const d = Math.hypot(dx, dz);
+      const minD = 1.9 + HORSE_RADIUS;
+      if (d < minD && d > 0.001) {
+        h.x = vehiclePos.x + (dx / d) * minD;
+        h.z = vehiclePos.z + (dz / d) * minD;
+      }
+    }
+    for (const wall of WORKSHOP_WALL_OBSTACLES) {
+      this.resolveOrientedBox(h, wall);
+    }
+    for (const other of this.horses) {
+      if (other === h) continue;
+      const dx = h.x - other.x;
+      const dz = h.z - other.z;
+      const d = Math.hypot(dx, dz);
+      const minD = HORSE_RADIUS * 2.15;
+      if (d < minD && d > 0.001) {
+        const push = (minD - d) * 0.5;
+        h.x += (dx / d) * push;
+        h.z += (dz / d) * push;
+      }
+    }
+    const rad = Math.hypot(h.x, h.z);
+    if (rad > WORLD_RADIUS - 14) {
+      const s = (WORLD_RADIUS - 14) / rad;
+      h.x *= s;
+      h.z *= s;
+    }
   }
 
   public update(
@@ -1794,17 +2050,66 @@ export class DesertHorseSystem {
     focusZ: number,
     refHeading: number,
     vehiclePos: { x: number; z: number },
+    weather?: WeatherSnapshot,
   ): HorseHudState {
     const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 0;
     this.toastTimer = Math.max(0, this.toastTimer - safeDt);
     if (this.toastTimer <= 0) this.toastMessage = null;
 
+    const vortexPos = weather?.vortexWorldPos ?? null;
+    const tornadoInt = weather ? clamp(weather.tornadoIntensity, 0, 1.4) : 0;
+    const sandstormInt = weather ? clamp(weather.sandstormIntensity, 0, 1.1) : 0;
+    const isTornadoWarning = weather?.tornadoPhase === 'warning';
+    const windDirX = weather?.windDirX ?? 0.89;
+    const windDirZ = weather?.windDirZ ?? 0.45;
+
     let bestNearby: DesertHorseEntity | null = null;
     let bestDist = MOUNT_RANGE_M;
+    let maxHorsePanic = 0;
+    let nearestPanicDist = Infinity;
 
     for (const h of this.horses) {
+      // Compute tornado / dust-storm agitation & panic level per horse (smooth rise & calm-down decay)
+      let vortexProx = 0;
+      if (vortexPos && tornadoInt > 0.04) {
+        const distV = Math.hypot(h.x - vortexPos.x, h.z - vortexPos.z);
+        vortexProx = clamp(1 - distV / 145, 0, 1);
+      }
+      const tornadoPanic = tornadoInt > 0.04 ? clamp(tornadoInt * (0.48 + 0.72 * vortexProx), 0, 1) : 0;
+      const warningPanic = isTornadoWarning ? 0.34 : 0;
+      const sandstormPanic = sandstormInt > 0.25 ? clamp((sandstormInt - 0.2) * 0.58, 0, 0.52) : 0;
+      const targetPanic = clamp(Math.max(tornadoPanic, sandstormPanic, warningPanic), 0, 1);
+
+      const panicRate = targetPanic > h.panicLevel ? 2.6 : 0.85;
+      h.panicLevel += (targetPanic - h.panicLevel) * (1 - Math.exp(-panicRate * safeDt));
+      if (h.panicLevel < 0.008 && targetPanic === 0) h.panicLevel = 0;
+
+      // Occasional nervous rearing pulse when strongly spooked
+      h.rearPulse = Math.max(0, h.rearPulse - 1.45 * safeDt);
+      h.panicSidestepTimer -= safeDt;
+      if (h.panicSidestepTimer <= 0) {
+        h.panicSidestepTimer = 1.4 + Math.random() * 1.4;
+        h.panicSidestepDir = Math.random() < 0.5 ? -1 : 1;
+        if (h.panicLevel > 0.48 && Math.random() < 0.45) {
+          h.rearPulse = clamp(h.panicLevel * 0.85, 0.25, 0.9);
+        }
+      }
+
+      if (h.panicLevel > maxHorsePanic) maxHorsePanic = h.panicLevel;
+      if (h.panicLevel > 0.3) {
+        const dPlayer = Math.hypot(h.x - focusX, h.z - focusZ);
+        if (dPlayer < nearestPanicDist) nearestPanicDist = dPlayer;
+      }
+
       if (h === this.mountedHorse) {
-        // Active locally ridden horse physics
+        // Active locally ridden horse physics + tornado panic resistance/sidestep/adrenaline burst
+        if (h.panicLevel > 0.46 && !h.spookToastSent && tornadoInt > 0.16) {
+          h.spookToastSent = true;
+          this.showToast(`انتبه! ${h.spec.nameAr} هائج وخائف من الإعصار الرملي!`, 3.6);
+        } else if (h.panicLevel < 0.15) {
+          h.spookToastSent = false;
+        }
+
         const wantsSprint = rideInput.sprint && rideInput.moveZ > 0.15;
         if (h.exhausted && h.stamina >= 0.24) {
           h.exhausted = false;
@@ -1812,19 +2117,22 @@ export class DesertHorseSystem {
         const canGallop = wantsSprint && !h.exhausted && h.stamina > 0.02;
 
         if (canGallop) {
-          h.stamina = Math.max(0, h.stamina - 0.15 * safeDt);
+          // Slightly higher stamina drain under tornado adrenaline/stress
+          const panicDrain = 0.08 * h.panicLevel;
+          h.stamina = Math.max(0, h.stamina - (0.15 + panicDrain) * safeDt);
           if (h.stamina <= 0.01) h.exhausted = true;
         } else {
           const regen = Math.abs(h.speedMs) > 4 ? 0.11 : 0.24;
-          h.stamina = Math.min(1, h.stamina + regen * safeDt);
+          h.stamina = Math.min(1, h.stamina + regen * (1 - h.panicLevel * 0.32) * safeDt);
         }
 
-        // Gentle terrain uphill drag (Arabian horses climb dunes confidently without bogging!)
+        // Adrenaline speed burst when galloping away from a tornado
+        const adrenalineMult = 1 + h.panicLevel * 0.14;
         const targetSpeed =
           rideInput.moveZ > 0.05
             ? canGallop
-              ? GALLOP_MAX_MS
-              : TROT_MAX_MS
+              ? GALLOP_MAX_MS * adrenalineMult
+              : TROT_MAX_MS * (1 + h.panicLevel * 0.08)
             : rideInput.moveZ < -0.05
               ? -WALK_MAX_MS * 0.7
               : 0;
@@ -1833,55 +2141,91 @@ export class DesertHorseSystem {
         h.speedMs += (targetSpeed - h.speedMs) * Math.min(1, accelRate * safeDt);
         if (Math.abs(h.speedMs) < 0.05 && targetSpeed === 0) h.speedMs = 0;
 
-        // Smooth responsive steering (tighter at walk/trot, wide graceful arcs at full gallop)
+        // Smooth responsive steering + sporadic sidestepping / tug resistance when spooked by tornado
         const turnRate = h.gait === 'gallop' ? 1.65 : 2.35;
         const steerDir = h.speedMs < -0.2 ? -rideInput.steer : rideInput.steer;
-        h.heading += steerDir * turnRate * safeDt;
+        const panicYawResistance =
+          h.panicLevel > 0.25
+            ? h.panicSidestepDir *
+              h.panicLevel *
+              0.42 *
+              Math.sin(h.idlePhase * 3.1 + h.panicJitterPhase)
+            : 0;
+        h.heading += (steerDir * turnRate + panicYawResistance) * safeDt;
 
         const fwdX = -Math.sin(h.heading);
         const fwdZ = -Math.cos(h.heading);
-        h.x += fwdX * h.speedMs * safeDt;
-        h.z += fwdZ * h.speedMs * safeDt;
+        const rightX = Math.cos(h.heading);
+        const rightZ = -Math.sin(h.heading);
+        const sidestepVel =
+          h.panicLevel > 0.3
+            ? h.panicSidestepDir * h.panicLevel * 0.85 * Math.sin(h.idlePhase * 4.4 + h.panicJitterPhase)
+            : 0;
 
-        // Solid collisions: rocks, parked player vehicle, workshop walls & desert bounds
-        for (const r of DESERT_ROCKS) {
-          const dx = h.x - r.x;
-          const dz = h.z - r.z;
-          const d = Math.hypot(dx, dz);
-          const minD = r.radius + HORSE_RADIUS;
-          if (d < minD && d > 0.001) {
-            h.x = r.x + (dx / d) * minD;
-            h.z = r.z + (dz / d) * minD;
-            h.speedMs *= 0.65;
-          }
-        }
-        {
-          const dx = h.x - vehiclePos.x;
-          const dz = h.z - vehiclePos.z;
-          const d = Math.hypot(dx, dz);
-          const minD = 1.9 + HORSE_RADIUS;
-          if (d < minD && d > 0.001) {
-            h.x = vehiclePos.x + (dx / d) * minD;
-            h.z = vehiclePos.z + (dz / d) * minD;
-          }
-        }
-        for (const wall of WORKSHOP_WALL_OBSTACLES) {
-          this.resolveOrientedBox(h, wall);
-        }
+        h.x += (fwdX * h.speedMs + rightX * sidestepVel) * safeDt;
+        h.z += (fwdZ * h.speedMs + rightZ * sidestepVel) * safeDt;
 
-        const rad = Math.hypot(h.x, h.z);
-        if (rad > WORLD_RADIUS - 12) {
-          const s = (WORLD_RADIUS - 12) / rad;
-          h.x *= s;
-          h.z *= s;
-        }
+        this.resolveHorseObstacles(h, vehiclePos);
         this.updateHorseVisualTransform(h, safeDt);
       } else if (h.remoteRiderId) {
         // Driven by MultiplayerManager.applyRemoteHorseRider()
+      } else if (h.panicLevel > 0.3) {
+        // Unmounted horse panic flight: gallop/trot erratically AWAY from tornado vortex or toward stable shelter!
+        h.stamina = Math.min(1, h.stamina + 0.14 * safeDt);
+        h.exhausted = false;
+
+        let escapeX = windDirX;
+        let escapeZ = windDirZ;
+        if (vortexPos && tornadoInt > 0.08) {
+          const dxV = h.x - vortexPos.x;
+          const dzV = h.z - vortexPos.z;
+          const dV = Math.hypot(dxV, dzV) || 1;
+          escapeX = dxV / dV;
+          escapeZ = dzV / dV;
+
+          // Blend toward "إسطبل الخيول" shelter when the stable lies safely away from the vortex
+          const stableDistFromVortex = Math.hypot(
+            STABLE_ZONE.x - vortexPos.x,
+            STABLE_ZONE.z - vortexPos.z,
+          );
+          const distToStable = Math.hypot(STABLE_ZONE.x - h.x, STABLE_ZONE.z - h.z);
+          if (stableDistFromVortex > 52 && distToStable > 8 && distToStable < 110) {
+            const toStableX = (STABLE_ZONE.x - h.x) / distToStable;
+            const toStableZ = (STABLE_ZONE.z - h.z) / distToStable;
+            const shelterBlend = stableDistFromVortex > dV ? 0.62 : 0.28;
+            escapeX = escapeX * (1 - shelterBlend) + toStableX * shelterBlend;
+            escapeZ = escapeZ * (1 - shelterBlend) + toStableZ * shelterBlend;
+          }
+        }
+
+        // Add spooked erratic weave so panicked horses dart organically across the dunes
+        const weave = Math.sin(h.idlePhase * 2.1 + h.panicJitterPhase) * 0.42 * h.panicLevel;
+        const baseYaw = Math.atan2(-escapeX, -escapeZ) + weave;
+        const diff = Math.atan2(Math.sin(baseYaw - h.heading), Math.cos(baseYaw - h.heading));
+        h.heading += diff * Math.min(1, 3.8 * safeDt);
+
+        // If already sheltered at the stable corral far from vortex, pace nervously instead of bolting away
+        const shelteredAtStable =
+          Math.hypot(h.x - STABLE_ZONE.x, h.z - STABLE_ZONE.z) < 11 &&
+          (!vortexPos || Math.hypot(STABLE_ZONE.x - vortexPos.x, STABLE_ZONE.z - vortexPos.z) > 64);
+
+        const targetFlightSpeed = shelteredAtStable
+          ? 1.8 + h.panicLevel * 2.0
+          : h.panicLevel > 0.62
+            ? 8.8 + h.panicLevel * 2.6 // panicked gallop
+            : 4.5 + h.panicLevel * 3.4; // spooked trot
+        h.speedMs += (targetFlightSpeed - h.speedMs) * Math.min(1, 4.2 * safeDt);
+        h.x += -Math.sin(h.heading) * h.speedMs * safeDt;
+        h.z += -Math.cos(h.heading) * h.speedMs * safeDt;
+
+        this.resolveHorseObstacles(h, vehiclePos);
+        this.updateHorseVisualTransform(h, safeDt);
+        this.updateIdleHorseReins(h);
       } else {
-        // Peaceful unmounted corral idle/stroll AI & stamina recovery
+        // Peaceful unmounted corral idle/stroll AI & calm return toward home grazing area
         h.stamina = Math.min(1, h.stamina + 0.25 * safeDt);
         h.exhausted = false;
+        h.spookToastSent = false;
         h.wanderTimer -= safeDt;
         if (h.wanderTimer <= 0) {
           h.wanderTimer = 3.5 + Math.random() * 5.0;
@@ -1898,9 +2242,12 @@ export class DesertHorseSystem {
           const desiredYaw = Math.atan2(-dx, -dz);
           const diff = Math.atan2(Math.sin(desiredYaw - h.heading), Math.cos(desiredYaw - h.heading));
           h.heading += diff * Math.min(1, 2.5 * safeDt);
-          h.speedMs = Math.min(1.45, dist * 0.9);
+          // Gently trot back if displaced far from stable after a tornado, otherwise calm walk
+          const calmReturnSpeed = dist > 18 ? 3.8 : Math.min(1.45, dist * 0.9);
+          h.speedMs += (calmReturnSpeed - h.speedMs) * Math.min(1, 4.0 * safeDt);
           h.x += -Math.sin(h.heading) * h.speedMs * safeDt;
           h.z += -Math.cos(h.heading) * h.speedMs * safeDt;
+          this.resolveHorseObstacles(h, vehiclePos);
         } else {
           h.speedMs *= Math.exp(-8 * safeDt);
           if (h.speedMs < 0.05) h.speedMs = 0;
@@ -1919,6 +2266,14 @@ export class DesertHorseSystem {
         }
       }
     }
+
+    // Occasional subtle panicked horse whinny / snort audio cue with cooldown
+    this.panicAudio.tick(
+      safeDt,
+      maxHorsePanic,
+      nearestPanicDist,
+      weather?.tornadoConfig.audioEnabled ?? true,
+    );
 
     this.nearbyHorse = bestNearby;
     this.nearbyHorseDist = bestDist;
@@ -1956,6 +2311,7 @@ export class DesertHorseSystem {
       speedKmh: mounted ? Math.abs(mounted.speedMs) * 3.6 : 0,
       gait: mounted?.gait ?? 'idle',
       stamina: mounted?.stamina ?? 1,
+      panicLevel: mounted?.panicLevel ?? 0,
       nearbyHorseId: bestNearby?.spec.id ?? null,
       nearbyHorseNameAr: bestNearby?.spec.nameAr ?? '',
       nearbyHorseDistM: bestDist,
@@ -1968,6 +2324,7 @@ export class DesertHorseSystem {
 
   public dispose(): void {
     this.isDisposed = true;
+    this.panicAudio.dispose();
     for (const h of this.horses) {
       h.mixer?.stopAllAction();
       this.scene.remove(h.root);
