@@ -1190,14 +1190,17 @@ export function createOffroadRig(
             !/light|lamp|orange|red|ind_|mr_glass|mirror|defogger/i.test(m.name)
           ) {
             hasCabinGlassMat = true;
-            // Ensure windshield & cabin windows stay crystal clear with low specular glare from BOTH outside & inside
+            // Ensure windshield & cabin windows keep a clean neutral dark glass clearcoat with low specular glare
             if (m instanceof THREE.MeshStandardMaterial) {
               m.side = THREE.DoubleSide;
               m.transparent = true;
-              m.opacity = Math.min(m.opacity, 0.24);
+              if (m.color.r > 0.45 && m.color.g > 0.45 && m.color.b > 0.45) {
+                m.color.set('#1c2430');
+              }
+              m.opacity = Math.min(m.opacity, 0.22);
               m.metalness = Math.min(m.metalness, 0.14);
               m.roughness = Math.max(0.14, Math.min(m.roughness, 0.24));
-              m.envMapIntensity = 0.42;
+              m.envMapIntensity = 0.38;
               m.depthWrite = false;
               m.needsUpdate = true;
             }
@@ -1442,18 +1445,22 @@ export function createOffroadRig(
           const mats = Array.isArray(node.material) ? node.material : [node.material];
           for (const m of mats) {
             if (!(m instanceof THREE.MeshStandardMaterial)) continue;
-            // Gloss up painted exterior panels subtly when wet without disturbing chrome or matte tires
+            if (m.userData?.isVehicleLampMat) continue;
+            // Gloss up painted exterior panels subtly when wet without disturbing chrome, lamp lenses, or matte tires
             if (m.metalness > 0.14 && m.metalness < 0.45 && m.roughness < 0.65 && !m.transparent) {
               m.roughness = Math.max(0.12, wetRough);
               m.envMapIntensity = ((isBlack ? 0.95 : 1.25) + clamped * 0.38) * envIntensityScale;
-            } else if (m.transparent) {
-              // Restrained specular reflection on cabin glass so windows NEVER wash out milky white in cockpit or night
-              m.opacity = isCockpitViewActive ? Math.min(m.opacity, 0.1) : Math.min(m.opacity, 0.24);
+            } else if (
+              m.transparent &&
+              !/light|lamp|orange|red|ind_|brake|tail|drl|rev/i.test(m.name)
+            ) {
+              // Restrained neutral dark glass clearcoat on cabin windows so cockpit & night visibility stay crisp
+              m.opacity = isCockpitViewActive ? Math.min(m.opacity, 0.1) : Math.min(m.opacity, 0.22);
               m.metalness = Math.min(m.metalness, 0.14);
               m.roughness = Math.max(0.14, 0.22 - clamped * 0.06);
               m.envMapIntensity = isCockpitViewActive
-                ? 0.16
-                : Math.min(0.56, (0.36 + clamped * 0.12) * envIntensityScale);
+                ? 0.14
+                : Math.min(0.48, (0.34 + clamped * 0.1) * envIntensityScale);
             } else if (m.metalness >= 0.72) {
               // Keep chrome grilles & alloy rims reflecting the live environment probe crisply
               m.envMapIntensity = (1.45 + clamped * 0.25) * envIntensityScale;

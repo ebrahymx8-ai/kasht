@@ -421,7 +421,7 @@ export function applyVehicleCustomization(
           (mat.transparent && mat.opacity < 0.96 && !INTERIOR_MAT_PATTERN.test(mat.name)));
 
       // Windows, sunroof glazing, headlights, and taillights are ALWAYS untouched
-      if (isGlassOrLightMat) {
+      if (isGlassOrLightMat || mat.userData?.isVehicleLampMat) {
         return mat;
       }
 

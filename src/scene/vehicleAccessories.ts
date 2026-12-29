@@ -267,10 +267,15 @@ export interface VehicleLightsRig {
 }
 
 /**
- * Builds vehicle lighting & blinker/hazard rig (headlights off/low/high with clamped SpotLights,
- * tail/brake lights, white reverse lights, and left/right/hazard amber blinkers with 1.5 Hz cadence).
- * Anchors ALL SpotLights, PointLights, and emissive lamp lenses directly inside the vehicle's own
- * local chassis/lamp `Box3` geometry (ZERO detached floating sprites/halos ahead of the bumper!).
+ * Builds vehicle lighting & blinker/hazard rig (headlights off/low/high with lens-origin SpotLights,
+ * tail/brake lights, white reverse lights, and left/right/hazard amber blinkers at 1.5 Hz cadence).
+ *
+ * - ZERO flat emissive overlay planes, volumetric beam cones, additive billboards, or decal quads.
+ * - Drives clamped `emissiveIntensity` strictly on the actual native GLB lamp lens meshes (splitting
+ *   merged front+rear lamp meshes like `2021_ram_1500_trx.glb`'s `Light_Geo_lodA` and `defender_130.glb`'s
+ *   `light___tinted` cleanly along `center.z` so front lenses glow warm white and rear lenses glow red).
+ * - Parents left/right `SpotLight`s directly at the measured headlamp housing lens planes so real
+ *   headlight beams project forward onto the desert terrain with soft penumbra & tuned shadow bias.
  */
 export function buildVehicleLightsRig(
   parent: THREE.Object3D,
@@ -287,22 +292,33 @@ export function buildVehicleLightsRig(
   const center = bounds.getCenter(new THREE.Vector3());
   const invParent = new THREE.Matrix4().copy(parent.matrixWorld).invert();
   const tmpBox = new THREE.Box3();
+  const meshToParent = new THREE.Matrix4();
+  const normalMat = new THREE.Matrix3();
+  const vA = new THREE.Vector3();
+  const vB = new THREE.Vector3();
+  const vC = new THREE.Vector3();
+  const nA = new THREE.Vector3();
 
-  // Default fallback lamp housing positions flush inside the chassis Box3 (used when a GLB lacks named lamp meshes)
-  const fallbackFrontZ = bounds.min.z + Math.min(0.06, size.z * 0.015);
-  const fallbackRearZ = bounds.max.z - Math.min(0.06, size.z * 0.015);
-  const fallbackLampX = Math.max(0.46, size.x * 0.31);
-  const fallbackFrontY = bounds.min.y + size.y * 0.45;
-  const fallbackRearY = bounds.min.y + size.y * 0.48;
+  // Fallback headlamp/taillight anchor coordinates inside chassis bounds (used only for SpotLight/PointLight
+  // placement on GLBs that have zero named lamp meshes; NEVER spawns flat emissive planes!)
+  const fallbackFrontZ = bounds.min.z + Math.min(0.08, size.z * 0.018);
+  const fallbackRearZ = bounds.max.z - Math.min(0.08, size.z * 0.018);
+  const fallbackLampX = Math.max(0.5, size.x * 0.34);
+  const fallbackFrontY = bounds.min.y + size.y * 0.48;
+  const fallbackRearY = bounds.min.y + size.y * 0.5;
 
   const disposables: Array<{ dispose(): void }> = [];
 
-  // 1. Inspect native GLB lamp meshes in parent (stagedGroup) local space to capture exact lens coordinates
-  //    AND clone lamp materials so emissiveIntensity is driven directly on the vehicle's own lenses.
+  // 1. Inspect native GLB lamp meshes in parent (stagedGroup) local space to:
+  //    a) extract exact 3D left/right headlamp & taillight housing bounds,
+  //    b) split merged front+rear lamp meshes cleanly along Z, and
+  //    c) clone materials per lamp role so emissiveIntensity glows strictly on actual GLB lenses.
   const nativeHeadMats: THREE.MeshStandardMaterial[] = [];
   const nativeBrakeMats: THREE.MeshStandardMaterial[] = [];
   const nativeRevMats: THREE.MeshStandardMaterial[] = [];
   const nativeBlinkMats: THREE.MeshStandardMaterial[] = [];
+  const nativeLeftBlinkMats: THREE.MeshStandardMaterial[] = [];
+  const nativeRightBlinkMats: THREE.MeshStandardMaterial[] = [];
 
   const leftHeadBox = new THREE.Box3();
   const rightHeadBox = new THREE.Box3();
@@ -310,79 +326,299 @@ export function buildVehicleLightsRig(
   const rightTailBox = new THREE.Box3();
   const revBox = new THREE.Box3();
 
+  const cloneLampMat = (
+    src: THREE.MeshStandardMaterial,
+    role: 'head' | 'brake' | 'rev' | 'blink' | 'blink_l' | 'blink_r',
+    cache: Map<string, THREE.MeshStandardMaterial>,
+  ): THREE.MeshStandardMaterial => {
+    const key = `${src.uuid}:${role}`;
+    const existing = cache.get(key);
+    if (existing) return existing;
+    const copy = src.clone();
+    copy.userData = { ...copy.userData, isVehicleLampMat: true };
+    cache.set(key, copy);
+    disposables.push(copy);
+    if (role === 'head') nativeHeadMats.push(copy);
+    else if (role === 'brake') nativeBrakeMats.push(copy);
+    else if (role === 'rev') nativeRevMats.push(copy);
+    else if (role === 'blink_l') nativeLeftBlinkMats.push(copy);
+    else if (role === 'blink_r') nativeRightBlinkMats.push(copy);
+    else nativeBlinkMats.push(copy);
+    return copy;
+  };
+
+  /** Accumulates outer-corner vertices of a mesh into left/right front headlamp or rear taillight boxes */
+  const expandCornerBoxesFromVertices = (
+    mesh: THREE.Mesh,
+    isFront: boolean,
+  ): void => {
+    const posAttr = mesh.geometry?.getAttribute('position');
+    if (!posAttr || posAttr.count === 0) return;
+    meshToParent.multiplyMatrices(invParent, mesh.matrixWorld);
+    const minOuterX = size.x * 0.16;
+    const zThreshold = size.z * 0.22;
+    const step = Math.max(1, Math.floor(posAttr.count / 1200));
+    for (let i = 0; i < posAttr.count; i += step) {
+      vA.fromBufferAttribute(posAttr, i).applyMatrix4(meshToParent);
+      if (Math.abs(vA.x - center.x) < minOuterX) continue;
+      if (isFront) {
+        if (vA.z < center.z - zThreshold) {
+          if (vA.x < center.x) leftHeadBox.expandByPoint(vA);
+          else rightHeadBox.expandByPoint(vA);
+        }
+      } else {
+        if (vA.z > center.z + zThreshold) {
+          if (vA.x < center.x) leftTailBox.expandByPoint(vA);
+          else rightTailBox.expandByPoint(vA);
+        }
+      }
+    }
+  };
+
+  /**
+   * Splits a merged front+rear lamp mesh (such as `2021_ram_1500_trx.glb`'s `Light_Geo_lodA`
+   * or `defender_130.glb`'s `light___tinted`) cleanly into front headlamp geometry (`cz < center.z`)
+   * and rear taillight geometry (`cz >= center.z`), preserving original normals, UVs, and textures.
+   */
+  const splitMergedFrontRearLampMesh = (
+    srcMesh: THREE.Mesh,
+    roleCache: Map<string, THREE.MeshStandardMaterial>,
+  ): boolean => {
+    const srcGeo = srcMesh.geometry;
+    const posAttr = srcGeo?.getAttribute('position');
+    if (!posAttr || posAttr.count < 3) return false;
+
+    meshToParent.multiplyMatrices(invParent, srcMesh.matrixWorld);
+    normalMat.getNormalMatrix(meshToParent);
+    const normAttr = srcGeo.getAttribute('normal');
+    const uvAttr = srcGeo.getAttribute('uv');
+    const idxAttr = srcGeo.index;
+    const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
+    if (triCount === 0) return false;
+
+    const groups =
+      srcGeo.groups && srcGeo.groups.length > 0
+        ? srcGeo.groups
+        : [{ start: 0, count: triCount * 3, materialIndex: 0 }];
+
+    type Bucket = { pos: number[]; norm: number[]; uv: number[] };
+    const frontBuckets = new Map<number, Bucket>();
+    const rearBuckets = new Map<number, Bucket>();
+    const minOuterX = size.x * 0.16;
+    const zThreshold = size.z * 0.22;
+
+    for (const grp of groups) {
+      const matIdx = grp.materialIndex ?? 0;
+      const startTri = Math.floor(grp.start / 3);
+      const endTri = Math.min(triCount, Math.floor((grp.start + grp.count) / 3));
+
+      for (let t = startTri; t < endTri; t++) {
+        const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3;
+        const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1;
+        const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2;
+
+        vA.fromBufferAttribute(posAttr, i0).applyMatrix4(meshToParent);
+        vB.fromBufferAttribute(posAttr, i1).applyMatrix4(meshToParent);
+        vC.fromBufferAttribute(posAttr, i2).applyMatrix4(meshToParent);
+
+        const cx = (vA.x + vB.x + vC.x) / 3;
+        const cz = (vA.z + vB.z + vC.z) / 3;
+        const isFront = cz < center.z;
+        const targetMap = isFront ? frontBuckets : rearBuckets;
+
+        let b = targetMap.get(matIdx);
+        if (!b) {
+          b = { pos: [], norm: [], uv: [] };
+          targetMap.set(matIdx, b);
+        }
+        b.pos.push(vA.x, vA.y, vA.z, vB.x, vB.y, vB.z, vC.x, vC.y, vC.z);
+
+        if (Math.abs(cx - center.x) >= minOuterX) {
+          if (isFront && cz < center.z - zThreshold) {
+            const box = cx < center.x ? leftHeadBox : rightHeadBox;
+            box.expandByPoint(vA);
+            box.expandByPoint(vB);
+            box.expandByPoint(vC);
+          } else if (!isFront && cz > center.z + zThreshold) {
+            const box = cx < center.x ? leftTailBox : rightTailBox;
+            box.expandByPoint(vA);
+            box.expandByPoint(vB);
+            box.expandByPoint(vC);
+          }
+        }
+
+        if (normAttr) {
+          for (const vi of [i0, i1, i2]) {
+            nA.fromBufferAttribute(normAttr, vi).applyMatrix3(normalMat).normalize();
+            b.norm.push(nA.x, nA.y, nA.z);
+          }
+        }
+        if (uvAttr) {
+          for (const vi of [i0, i1, i2]) {
+            b.uv.push(uvAttr.getX(vi), uvAttr.getY(vi));
+          }
+        }
+      }
+    }
+
+    if (frontBuckets.size === 0 || rearBuckets.size === 0) return false;
+
+    const srcMats = Array.isArray(srcMesh.material) ? srcMesh.material : [srcMesh.material];
+    const emitBucket = (buckets: Map<number, Bucket>, role: 'head' | 'brake'): void => {
+      for (const [matIdx, data] of buckets.entries()) {
+        if (data.pos.length < 9) continue;
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(data.pos, 3));
+        if (data.norm.length === data.pos.length) {
+          geo.setAttribute('normal', new THREE.Float32BufferAttribute(data.norm, 3));
+        } else {
+          geo.computeVertexNormals();
+        }
+        if (data.uv.length === (data.pos.length / 3) * 2) {
+          geo.setAttribute('uv', new THREE.Float32BufferAttribute(data.uv, 2));
+        }
+        const rawMat = srcMats[matIdx] ?? srcMats[0];
+        const mat =
+          rawMat instanceof THREE.MeshStandardMaterial
+            ? cloneLampMat(rawMat, role, roleCache)
+            : rawMat;
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.name = `${srcMesh.name}_${role}`;
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+        group.add(mesh);
+        disposables.push(geo);
+      }
+    };
+
+    emitBucket(frontBuckets, 'head');
+    emitBucket(rearBuckets, 'brake');
+    srcMesh.visible = false;
+    return true;
+  };
+
   if (nativeModel) {
-    const clonedByUuid = new Map<string, THREE.MeshStandardMaterial>();
+    const roleCache = new Map<string, THREE.MeshStandardMaterial>();
+    const meshesToInspect: THREE.Mesh[] = [];
     nativeModel.traverse((n) => {
-      if (!(n instanceof THREE.Mesh) || !n.visible) return;
+      if (n instanceof THREE.Mesh && n.visible) {
+        meshesToInspect.push(n);
+      }
+    });
+
+    for (const n of meshesToInspect) {
       const nn = n.name.toLowerCase();
       const srcMats = Array.isArray(n.material) ? n.material : [n.material];
+
+      // Compute mesh bounds in stagedGroup local space to disambiguate front vs rear vs merged lamps
+      if (n.geometry && !n.geometry.boundingBox) n.geometry.computeBoundingBox();
+      const hasBox = Boolean(n.geometry?.boundingBox);
+      if (hasBox && n.geometry.boundingBox) {
+        tmpBox.copy(n.geometry.boundingBox).applyMatrix4(n.matrixWorld).applyMatrix4(invParent);
+      } else {
+        tmpBox.makeEmpty();
+      }
+      const lc = hasBox ? tmpBox.getCenter(new THREE.Vector3()) : center.clone();
+      const ls = hasBox ? tmpBox.getSize(new THREE.Vector3()) : new THREE.Vector3();
+      const spansFrontAndRear =
+        hasBox &&
+        tmpBox.min.z < center.z - size.z * 0.25 &&
+        tmpBox.max.z > center.z + size.z * 0.25;
+
+      // Detect merged front+rear lamp geometry (e.g. RAM TRX `Light_Geo_lodA`, Defender `light___tinted`)
+      const isMergedGenericLamp =
+        spansFrontAndRear &&
+        srcMats.some((m) => {
+          const mn = m.name.toLowerCase();
+          return (
+            (/lighta_material|light___tinted|vehiclelights/i.test(mn) ||
+              /^light_geo/i.test(nn)) &&
+            !/window|glass|body|paint|grille|interior|wheel|tire|chrome|indicator|orange|red/i.test(mn)
+          );
+        });
+
+      if (isMergedGenericLamp && splitMergedFrontRearLampMesh(n, roleCache)) {
+        continue;
+      }
+
+      // Skip cabin window meshes & body panels even if parent container had `MI_Light` in LC300 trunk
+      const isTinyCenterGrilleLens =
+        hasBox && Math.abs(lc.x - center.x) < size.x * 0.14 && ls.x < size.x * 0.24 && lc.z < center.z;
+
       let replaced = false;
       let meshLampKind: 'head' | 'brake' | 'rev' | 'blink' | null = null;
 
       const nextMats = srcMats.map((m) => {
         if (!(m instanceof THREE.MeshStandardMaterial)) return m;
         const mn = m.name.toLowerCase();
-        let targetList: THREE.MeshStandardMaterial[] | null = null;
-        if (/headlight|front_light|drl|fog_?light|head_?lamp/i.test(nn) || /headlight|drl|head_?lamp/i.test(mn)) {
-          targetList = nativeHeadMats;
-          meshLampKind = 'head';
-        } else if (
-          /brakelight|break_light|taillight|tail_lamp|rear_light/i.test(nn) ||
-          /brakelight|taillight|tail_lamp|rear_lamp/i.test(mn)
-        ) {
-          targetList = nativeBrakeMats;
-          meshLampKind = 'brake';
-        } else if (/reversinglight|reverse_light|rev_lamp/i.test(nn) || /reverse_light|rev_lamp/i.test(mn)) {
-          targetList = nativeRevMats;
-          meshLampKind = 'rev';
-        } else if (/indicator|blinker|turn_signal/i.test(nn) || /indicator|blinker|turn_signal/i.test(mn)) {
-          targetList = nativeBlinkMats;
-          meshLampKind = 'blink';
-        }
-        if (!targetList) return m;
 
-        let copy = clonedByUuid.get(m.uuid);
-        if (!copy) {
-          copy = m.clone();
-          clonedByUuid.set(m.uuid, copy);
-          targetList.push(copy);
-          disposables.push(copy);
+        // Never mistake cabin glass, paint, body, chrome, or tires for lamp lenses
+        if (
+          /window|windshield|sunroof|moonroof|tmi_glass_011|clear_glass|dark_glass|body|paint|grille|exhaust|logo|leather|cabin|interior|tire|tyre|wheel|rim/i.test(
+            mn,
+          ) &&
+          !/orange_glass|red_glass|glass_light|ind_glass/i.test(mn)
+        ) {
+          return m;
         }
+
+        let role: 'head' | 'brake' | 'rev' | 'blink' | 'blink_l' | 'blink_r' | null = null;
+
+        if (/reversinglight|reverse_light|rev_lamp/i.test(nn) || /reverse_light|rev_lamp/i.test(mn)) {
+          role = 'rev';
+        } else if (
+          /indicator|blinker|turn_signal|sidemirror.*light/i.test(nn) ||
+          /indicator|blinker|turn_signal|orange_glass|ind_glass/i.test(mn)
+        ) {
+          if (/(?:_l|_lf|_lr|sidemirror_l)(?:[._\d]|$)/i.test(nn)) role = 'blink_l';
+          else if (/(?:_r|_rf|_rr|sidemirror_r)(?:[._\d]|$)/i.test(nn)) role = 'blink_r';
+          else role = 'blink';
+        } else if (
+          /brakelight|break_light|taillight|tail_lamp|rear_light|sm_light_b/i.test(nn) ||
+          /brakelight|break_light|taillight|tail_lamp|rear_lamp|red_glass|red_part|inner_light/i.test(
+            mn,
+          ) ||
+          (/sk_trunk.*mi_light/i.test(nn) && /tmi_light|phong1/i.test(mn))
+        ) {
+          role = 'brake';
+        } else if (
+          !isTinyCenterGrilleLens &&
+          (/headlight|front_light|drl|fog_?light|head_?lamp|sm_light_f/i.test(nn) ||
+            /headlight|drl|head_?lamp|glass_light/i.test(mn) ||
+            (/tmi_light/i.test(mn) && lc.z < center.z - size.z * 0.15))
+        ) {
+          role = 'head';
+        }
+
+        if (!role) return m;
         replaced = true;
-        return copy;
+        meshLampKind = role === 'blink_l' || role === 'blink_r' ? 'blink' : role;
+        return cloneLampMat(m, role, roleCache);
       });
 
       if (replaced) {
         n.material = Array.isArray(n.material) ? nextMats : nextMats[0];
-        if (meshLampKind && n.geometry) {
-          if (!n.geometry.boundingBox) n.geometry.computeBoundingBox();
-          if (n.geometry.boundingBox) {
-            tmpBox.copy(n.geometry.boundingBox).applyMatrix4(n.matrixWorld).applyMatrix4(invParent);
-            const lc = tmpBox.getCenter(new THREE.Vector3());
-            if (meshLampKind === 'head' && lc.z < center.z) {
-              if (lc.x <= center.x) leftHeadBox.union(tmpBox);
-              else rightHeadBox.union(tmpBox);
-            } else if (meshLampKind === 'brake' && lc.z > center.z) {
-              if (lc.x <= center.x) leftTailBox.union(tmpBox);
-              else rightTailBox.union(tmpBox);
-            } else if (meshLampKind === 'rev' && lc.z > center.z) {
-              revBox.union(tmpBox);
-            }
-          }
+        if (meshLampKind === 'head') {
+          expandCornerBoxesFromVertices(n, true);
+        } else if (meshLampKind === 'brake') {
+          expandCornerBoxesFromVertices(n, false);
+        } else if (meshLampKind === 'rev' && hasBox && lc.z > center.z) {
+          revBox.union(tmpBox);
         }
       }
-    });
+    }
   }
 
-  // Resolve exact local left/right headlamp & taillight lens positions (clamped safely inside chassis bounds)
+  // Resolve exact local left/right headlamp & taillight lens positions (strictly inside chassis Box3)
   const clampLensPos = (box: THREE.Box3, fallback: THREE.Vector3, isFront: boolean): THREE.Vector3 => {
     if (box.isEmpty()) return fallback.clone();
     const c = box.getCenter(new THREE.Vector3());
+    // Anchor right at the outer face of the actual lens geometry
     const zPlane = isFront ? box.min.z : box.max.z;
     return new THREE.Vector3(
-      Math.max(bounds.min.x + 0.08, Math.min(bounds.max.x - 0.08, c.x)),
-      Math.max(bounds.min.y + size.y * 0.28, Math.min(bounds.max.y - size.y * 0.18, c.y)),
-      Math.max(bounds.min.z, Math.min(bounds.max.z, zPlane)),
+      Math.max(bounds.min.x + 0.1, Math.min(bounds.max.x - 0.1, c.x)),
+      Math.max(bounds.min.y + size.y * 0.3, Math.min(bounds.max.y - size.y * 0.18, c.y)),
+      Math.max(bounds.min.z + 0.01, Math.min(bounds.max.z - 0.01, zPlane)),
     );
   };
 
@@ -408,173 +644,112 @@ export function buildVehicleLightsRig(
   );
   const rearCenterY = (leftTailPos.y + rightTailPos.y) * 0.5;
   const rearCenterZ = Math.max(leftTailPos.z, rightTailPos.z);
-  const frontCenterY = (leftHeadPos.y + rightHeadPos.y) * 0.5;
-  const frontCenterZ = Math.min(leftHeadPos.z, rightHeadPos.z);
   const revCenterPos = revBox.isEmpty()
     ? new THREE.Vector3(center.x, rearCenterY - 0.05, rearCenterZ)
     : revBox.getCenter(new THREE.Vector3());
 
-  // 2. If a vehicle GLB has NO named native headlamp/taillight materials, seat slim flush emissive
-  //    lens strips directly inside the chassis fascia (ZERO detached floating additive sprites!)
-  let fallbackHeadLensMat: THREE.MeshStandardMaterial | null = null;
-  let fallbackTailLensMat: THREE.MeshStandardMaterial | null = null;
-  let fallbackLeftBlinkMat: THREE.MeshStandardMaterial | null = null;
-  let fallbackRightBlinkMat: THREE.MeshStandardMaterial | null = null;
-
-  if (nativeHeadMats.length === 0) {
-    fallbackHeadLensMat = new THREE.MeshStandardMaterial({
-      color: '#f2eadc',
-      emissive: '#ffefd0',
-      emissiveIntensity: 0,
-      roughness: 0.25,
-      metalness: 0.1,
-    });
-    const lensGeo = new THREE.PlaneGeometry(0.24, 0.11);
-    lensGeo.rotateY(Math.PI); // Face forward along -Z
-    disposables.push(fallbackHeadLensMat, lensGeo);
-    for (const lp of [leftHeadPos, rightHeadPos]) {
-      const m = new THREE.Mesh(lensGeo, fallbackHeadLensMat);
-      m.position.set(lp.x, lp.y, lp.z - 0.008);
-      group.add(m);
-    }
-  }
-
-  if (nativeBrakeMats.length === 0) {
-    fallbackTailLensMat = new THREE.MeshStandardMaterial({
-      color: '#5a1414',
-      emissive: '#ff1e1e',
-      emissiveIntensity: 0,
-      roughness: 0.28,
-      metalness: 0.1,
-    });
-    const tailGeo = new THREE.PlaneGeometry(0.24, 0.12);
-    disposables.push(fallbackTailLensMat, tailGeo);
-    for (const rp of [leftTailPos, rightTailPos]) {
-      const m = new THREE.Mesh(tailGeo, fallbackTailLensMat);
-      m.position.set(rp.x, rp.y, rp.z + 0.008);
-      group.add(m);
-    }
-  }
-
-  if (nativeBlinkMats.length === 0) {
-    fallbackLeftBlinkMat = new THREE.MeshStandardMaterial({
-      color: '#5e390c',
-      emissive: '#ff9814',
-      emissiveIntensity: 0,
-      roughness: 0.3,
-    });
-    fallbackRightBlinkMat = new THREE.MeshStandardMaterial({
-      color: '#5e390c',
-      emissive: '#ff9814',
-      emissiveIntensity: 0,
-      roughness: 0.3,
-    });
-    const blkFrontGeo = new THREE.PlaneGeometry(0.11, 0.085);
-    blkFrontGeo.rotateY(Math.PI);
-    const blkRearGeo = new THREE.PlaneGeometry(0.11, 0.085);
-    disposables.push(fallbackLeftBlinkMat, fallbackRightBlinkMat, blkFrontGeo, blkRearGeo);
-
-    const lf = new THREE.Mesh(blkFrontGeo, fallbackLeftBlinkMat);
-    lf.position.set(leftHeadPos.x - 0.08, leftHeadPos.y - 0.02, leftHeadPos.z - 0.008);
-    const lr = new THREE.Mesh(blkRearGeo, fallbackLeftBlinkMat);
-    lr.position.set(leftTailPos.x - 0.08, leftTailPos.y + 0.02, leftTailPos.z + 0.008);
-    const rf = new THREE.Mesh(blkFrontGeo, fallbackRightBlinkMat);
-    rf.position.set(rightHeadPos.x + 0.08, rightHeadPos.y - 0.02, rightHeadPos.z - 0.008);
-    const rr = new THREE.Mesh(blkRearGeo, fallbackRightBlinkMat);
-    rr.position.set(rightTailPos.x + 0.08, rightTailPos.y + 0.02, rightTailPos.z + 0.008);
-    group.add(lf, lr, rf, rr);
-  }
-
-  // 3. Clamped real SpotLights & PointLights parented directly inside chassis lamp housing coordinates
+  // 2. True Lens-Origin SpotLights & PointLights parented directly inside headlamp/taillight housings.
+  //    ZERO flat emissive planes, volumetric beam cones, additive billboards, or decal quads!
   const spots: THREE.SpotLight[] = [];
   const spotTargets: THREE.Object3D[] = [];
+  const headPositions = [leftHeadPos, rightHeadPos];
   let brakePoint: THREE.PointLight | null = null;
   let reversePoint: THREE.PointLight | null = null;
   let leftBlinkPoint: THREE.PointLight | null = null;
   let rightBlinkPoint: THREE.PointLight | null = null;
 
   if (enableSpotlights) {
-    const headPositions = [leftHeadPos, rightHeadPos];
     for (let i = 0; i < 2; i++) {
       const hp = headPositions[i];
-      const spot = new THREE.SpotLight('#fff1d6', 0, 44, 0.56, 0.65, 1.5);
+      // Physically grounded automotive beam: narrow-to-medium cone, soft penumbra, smooth distance decay
+      const spot = new THREE.SpotLight('#fff0d4', 0, 54, 0.4, 0.74, 1.65);
       spot.castShadow = false;
-      // Start right at the headlamp lens plane (tiny 2.5cm forward bias only to avoid chassis self-occlusion)
-      spot.position.set(hp.x, hp.y, hp.z - 0.025);
+      spot.shadow.mapSize.set(512, 512);
+      spot.shadow.bias = -0.0006;
+      spot.shadow.normalBias = 0.038;
+      spot.shadow.camera.near = 0.35;
+      spot.shadow.camera.far = 68;
+      spot.shadow.focus = 1;
+
+      // Seated right at the headlamp housing lens plane (4.5cm forward bias only to prevent lens/bezel self-shadowing)
+      spot.position.set(hp.x, hp.y, hp.z - 0.045);
+
       const target = new THREE.Object3D();
-      target.position.set(hp.x * 0.78, hp.y - 1.35, hp.z - 18);
+      target.position.set(hp.x * 0.92, hp.y - 1.55, hp.z - 19);
       group.add(spot, target);
       spot.target = target;
       spots.push(spot);
       spotTargets.push(target);
     }
 
-    brakePoint = new THREE.PointLight('#ff2020', 0, 4.8, 1.9);
-    brakePoint.position.set(center.x, rearCenterY, rearCenterZ + 0.06);
+    brakePoint = new THREE.PointLight('#ff2020', 0, 5.2, 2.0);
+    brakePoint.position.set(center.x, rearCenterY, rearCenterZ + 0.08);
     group.add(brakePoint);
 
-    reversePoint = new THREE.PointLight('#edf4ff', 0, 6.8, 1.8);
-    reversePoint.position.set(revCenterPos.x, revCenterPos.y, rearCenterZ + 0.08);
+    reversePoint = new THREE.PointLight('#edf4ff', 0, 7.5, 1.9);
+    reversePoint.position.set(revCenterPos.x, revCenterPos.y, rearCenterZ + 0.09);
     group.add(reversePoint);
 
-    // Anchor blinker lights right at the front corner headlamp lenses (NEVER next to cabin side glass!)
-    leftBlinkPoint = new THREE.PointLight('#ff9a18', 0, 3.6, 2.0);
-    leftBlinkPoint.position.set(leftHeadPos.x - 0.04, leftHeadPos.y, leftHeadPos.z - 0.03);
-    rightBlinkPoint = new THREE.PointLight('#ff9a18', 0, 3.6, 2.0);
-    rightBlinkPoint.position.set(rightHeadPos.x + 0.04, rightHeadPos.y, rightHeadPos.z - 0.03);
+    // Corner turn-signal point lights anchored at the front headlamp housings (never beside side windows)
+    leftBlinkPoint = new THREE.PointLight('#ff9a18', 0, 3.8, 2.0);
+    leftBlinkPoint.position.set(leftHeadPos.x - 0.05, leftHeadPos.y, leftHeadPos.z - 0.05);
+    rightBlinkPoint = new THREE.PointLight('#ff9a18', 0, 3.8, 2.0);
+    rightBlinkPoint.position.set(rightHeadPos.x + 0.05, rightHeadPos.y, rightHeadPos.z - 0.05);
     group.add(leftBlinkPoint, rightBlinkPoint);
   }
 
   return {
     group,
     update(acc, braking, reversing, elapsedSeconds) {
-      // 1. Headlights (Off / Low / High) — ACESFilmicToneMapping safe
+      // 1. Headlights (Off / Low / High) — True lens-origin projection onto desert dunes
       const hlOn = acc.headlights !== 'off';
-      const spotPower = acc.headlights === 'high' ? 11.2 : acc.headlights === 'low' ? 5.6 : 0;
-      const spotDist = acc.headlights === 'high' ? 62 : 38;
-      const spotAngle = acc.headlights === 'high' ? 0.66 : 0.54;
-      const aimY = acc.headlights === 'high' ? frontCenterY - 0.38 : frontCenterY - 1.5;
-      const aimZ = acc.headlights === 'high' ? frontCenterZ - 26 : frontCenterZ - 16;
+      const isHigh = acc.headlights === 'high';
+      const spotPower = isHigh ? 86 : hlOn ? 42 : 0;
+      const spotDist = isHigh ? 80 : 54;
+      const spotAngle = isHigh ? 0.5 : 0.4;
+      const spotPenumbra = isHigh ? 0.68 : 0.74;
 
       for (let i = 0; i < spots.length; i++) {
-        spots[i].intensity = spotPower;
-        spots[i].distance = spotDist;
-        spots[i].angle = spotAngle;
-        spots[i].color.set(acc.headlights === 'high' ? '#fffaf0' : '#ffefd0');
-        spotTargets[i].position.y = aimY;
-        spotTargets[i].position.z = aimZ;
+        const hp = headPositions[i];
+        const spot = spots[i];
+        spot.intensity = spotPower;
+        spot.distance = spotDist;
+        spot.angle = spotAngle;
+        spot.penumbra = spotPenumbra;
+        spot.castShadow = hlOn;
+        spot.color.set(isHigh ? '#fff8eb' : '#ffecd0');
+
+        spotTargets[i].position.set(
+          hp.x * (isHigh ? 0.96 : 0.92),
+          hp.y - (isHigh ? 0.62 : 1.55),
+          hp.z - (isHigh ? 34 : 19),
+        );
       }
 
-      const nativeHlEmit = acc.headlights === 'high' ? 2.4 : acc.headlights === 'low' ? 1.45 : 0.02;
+      // Clamped emissive intensity strictly on native GLB headlamp lenses (never clips to flat white boxes)
+      const nativeHlEmit = isHigh ? 1.28 : hlOn ? 0.85 : 0.0;
       for (const m of nativeHeadMats) {
-        m.emissive.set(acc.headlights === 'high' ? '#fffaf0' : '#ffefd0');
+        m.emissive.set(isHigh ? '#fff6e5' : '#ffe8c2');
         m.emissiveIntensity = nativeHlEmit;
-      }
-      if (fallbackHeadLensMat) {
-        fallbackHeadLensMat.emissive.set(acc.headlights === 'high' ? '#fffaf0' : '#ffefd0');
-        fallbackHeadLensMat.emissiveIntensity = nativeHlEmit;
       }
 
       // 2. Tail & Brake lights
       if (brakePoint) {
-        brakePoint.intensity = braking ? 1.6 : hlOn ? 0.3 : 0;
+        brakePoint.intensity = braking ? 3.2 : hlOn ? 0.65 : 0;
       }
-      const nativeTailEmit = braking ? 2.25 : hlOn ? 0.82 : 0.03;
+      const nativeTailEmit = braking ? 1.35 : hlOn ? 0.52 : 0.0;
       for (const m of nativeBrakeMats) {
         m.emissive.set('#ff1e1e');
         m.emissiveIntensity = nativeTailEmit;
       }
-      if (fallbackTailLensMat) {
-        fallbackTailLensMat.emissiveIntensity = nativeTailEmit;
-      }
 
       // 3. Reverse lights
       if (reversePoint) {
-        reversePoint.intensity = reversing ? 1.7 : 0;
+        reversePoint.intensity = reversing ? 3.8 : 0;
       }
       for (const m of nativeRevMats) {
         m.emissive.set('#eef6ff');
-        m.emissiveIntensity = reversing ? 1.9 : 0.02;
+        m.emissiveIntensity = reversing ? 1.15 : 0.0;
       }
 
       // 4. Blinkers & Hazards (1.5 Hz automotive flasher cadence)
@@ -582,16 +757,21 @@ export function buildVehicleLightsRig(
       const leftActive = (acc.blinker === 'left' || acc.blinker === 'hazard') && blinkOn;
       const rightActive = (acc.blinker === 'right' || acc.blinker === 'hazard') && blinkOn;
 
-      if (leftBlinkPoint) leftBlinkPoint.intensity = leftActive ? 1.25 : 0;
-      if (rightBlinkPoint) rightBlinkPoint.intensity = rightActive ? 1.25 : 0;
+      if (leftBlinkPoint) leftBlinkPoint.intensity = leftActive ? 2.4 : 0;
+      if (rightBlinkPoint) rightBlinkPoint.intensity = rightActive ? 2.4 : 0;
 
-      if (fallbackLeftBlinkMat) fallbackLeftBlinkMat.emissiveIntensity = leftActive ? 2.0 : 0.02;
-      if (fallbackRightBlinkMat) fallbackRightBlinkMat.emissiveIntensity = rightActive ? 2.0 : 0.02;
-
+      for (const m of nativeLeftBlinkMats) {
+        m.emissive.set('#ff9814');
+        m.emissiveIntensity = leftActive ? 1.35 : 0.0;
+      }
+      for (const m of nativeRightBlinkMats) {
+        m.emissive.set('#ff9814');
+        m.emissiveIntensity = rightActive ? 1.35 : 0.0;
+      }
       const anyBlinkActive = leftActive || rightActive;
       for (const m of nativeBlinkMats) {
         m.emissive.set('#ff9814');
-        m.emissiveIntensity = anyBlinkActive ? 2.05 : 0.02;
+        m.emissiveIntensity = anyBlinkActive ? 1.35 : 0.0;
       }
     },
     dispose() {

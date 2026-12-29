@@ -644,6 +644,11 @@ function createVortexFunnelLayer(
  * with multi-layered swirling funnel shaders, airborne sand particles, camera-tied wind streaks,
  * crosswind physics vectors, HUD countdown/warnings, and optional procedural WebAudio cue.
  */
+const SAND_DAY_STREAK_COLOR = new THREE.Color('#d8a368');
+const SAND_NIGHT_STREAK_COLOR = new THREE.Color('#384254');
+const AIRBORNE_DAY_COLOR = new THREE.Color('#dfb076');
+const AIRBORNE_NIGHT_COLOR = new THREE.Color('#3b4658');
+
 export class DesertWeatherSystem {
   private readonly scene: THREE.Scene;
   private preset: WeatherPreset = 'auto';
@@ -716,6 +721,7 @@ export class DesertWeatherSystem {
     uOpacity: { value: number };
     uNightFactor: { value: number };
     uCameraPos: { value: THREE.Vector3 };
+    uFocusPos: { value: THREE.Vector3 };
     uWorkshopPos: { value: THREE.Vector2 };
     uWorkshopRadius: { value: number };
     uColorLight: { value: THREE.Color };
@@ -732,6 +738,7 @@ export class DesertWeatherSystem {
     uOpacity: { value: number };
     uNightFactor: { value: number };
     uCameraPos: { value: THREE.Vector3 };
+    uFocusPos: { value: THREE.Vector3 };
     uWorkshopPos: { value: THREE.Vector2 };
     uWorkshopRadius: { value: number };
     uColor: { value: THREE.Color };
@@ -1007,6 +1014,7 @@ export class DesertWeatherSystem {
       uOpacity: { value: 0 },
       uNightFactor: { value: 0 },
       uCameraPos: { value: new THREE.Vector3(0, 4, 10) },
+      uFocusPos: { value: new THREE.Vector3(0, 0, 0) },
       uWorkshopPos: { value: new THREE.Vector2(WORKSHOP_ZONE.x, WORKSHOP_ZONE.z) },
       uWorkshopRadius: { value: WORKSHOP_ZONE.radius + 3.0 },
       uColorLight: { value: safiLightColor },
@@ -1044,6 +1052,7 @@ export class DesertWeatherSystem {
         uniform float uOpacity;
         uniform float uNightFactor;
         uniform vec3 uCameraPos;
+        uniform vec3 uFocusPos;
         uniform vec2 uWorkshopPos;
         uniform float uWorkshopRadius;
         uniform vec3 uColorLight;
@@ -1065,9 +1074,10 @@ export class DesertWeatherSystem {
           float wispB = texture2D(uMap, uvB).a;
           float wisp = clamp(wispA * 0.68 + wispB * 0.52, 0.0, 1.0);
 
-          // Camera proximity feather: keep safi lighter near the camera so vehicle, ruts & wildlife stay clear
+          // Camera & vehicle/windshield proximity clear-zone: never render a bright flat sheet in front of the windshield or headlights
           float camDist = length(uCameraPos - vWorldPos);
-          float nearFade = smoothstep(4.2, 13.8, camDist);
+          float focusDist = length(uFocusPos.xz - vWorldPos.xz);
+          float nearFade = smoothstep(7.0, 18.0, camDist) * smoothstep(4.8, 11.8, focusDist);
           float farFade = 1.0 - smoothstep(32.0, 56.0, camDist);
 
           // Shelter inside enclosed workshop bay
@@ -1078,8 +1088,8 @@ export class DesertWeatherSystem {
           if (alpha < 0.004) discard;
 
           vec3 dayCol = mix(uColorWarm, uColorLight, clamp(wispA * 0.75 + 0.15, 0.0, 1.0));
-          vec3 nightCol = dayCol * vec3(0.34, 0.39, 0.5);
-          vec3 col = mix(dayCol, nightCol, clamp(uNightFactor * 0.8, 0.0, 0.8));
+          vec3 nightCol = dayCol * vec3(0.24, 0.29, 0.38);
+          vec3 col = mix(dayCol, nightCol, clamp(uNightFactor * 0.88, 0.0, 0.88));
           gl_FragColor = vec4(col, alpha);
         }
       `,
@@ -1119,6 +1129,7 @@ export class DesertWeatherSystem {
       uOpacity: { value: 0 },
       uNightFactor: { value: 0 },
       uCameraPos: { value: new THREE.Vector3(0, 4, 10) },
+      uFocusPos: { value: new THREE.Vector3(0, 0, 0) },
       uWorkshopPos: { value: new THREE.Vector2(WORKSHOP_ZONE.x, WORKSHOP_ZONE.z) },
       uWorkshopRadius: { value: WORKSHOP_ZONE.radius + 2.5 },
       uColor: { value: safiLightColor.clone() },
@@ -1145,6 +1156,7 @@ export class DesertWeatherSystem {
         uniform float uOpacity;
         uniform float uNightFactor;
         uniform vec3 uCameraPos;
+        uniform vec3 uFocusPos;
         uniform vec2 uWorkshopPos;
         uniform float uWorkshopRadius;
         uniform vec3 uColor;
@@ -1154,7 +1166,8 @@ export class DesertWeatherSystem {
         void main() {
           float texAlpha = texture2D(uMap, vUv).a;
           float camDist = length(uCameraPos - vWorldPos);
-          float nearFade = smoothstep(3.6, 10.5, camDist);
+          float focusDist = length(uFocusPos.xz - vWorldPos.xz);
+          float nearFade = smoothstep(5.4, 13.5, camDist) * smoothstep(3.8, 8.8, focusDist);
           float farFade = 1.0 - smoothstep(26.0, 46.0, camDist);
           float wsDist = length(vWorldPos.xz - uWorkshopPos);
           float wsFade = smoothstep(uWorkshopRadius - 3.0, uWorkshopRadius + 3.5, wsDist);
@@ -1162,8 +1175,8 @@ export class DesertWeatherSystem {
           float alpha = texAlpha * nearFade * farFade * wsFade * uOpacity;
           if (alpha < 0.005) discard;
 
-          vec3 nightCol = uColor * vec3(0.36, 0.42, 0.54);
-          vec3 col = mix(uColor, nightCol, clamp(uNightFactor * 0.78, 0.0, 0.78));
+          vec3 nightCol = uColor * vec3(0.26, 0.31, 0.42);
+          vec3 col = mix(uColor, nightCol, clamp(uNightFactor * 0.85, 0.0, 0.85));
           gl_FragColor = vec4(col, alpha);
         }
       `,
@@ -1763,11 +1776,19 @@ export class DesertWeatherSystem {
     this.airbornePoints.visible = showSand && !this.isScoped;
 
     if (showSand) {
+      const camX = cameraPos ? cameraPos.x : focusX;
+      const camY = cameraPos ? cameraPos.y : focusY + 3.6;
+      const camZ = cameraPos ? cameraPos.z : focusZ + 8.5;
       const gustSpeedMult = 0.6 + effectiveDust * 0.75 + this.tornadoIntensity * 0.45;
+      // Darken blowing dust streaks & airborne grains cleanly at night so they never glow like bright flat sheets
+      const nightTintMix = clamp(nightFactor * 0.84, 0, 0.84);
+      this.sandMat.color.copy(SAND_DAY_STREAK_COLOR).lerp(SAND_NIGHT_STREAK_COLOR, nightTintMix);
       this.sandMat.opacity = clamp(
-        (effectiveDust * 0.34 + this.tornadoIntensity * 0.14) * (this.isScoped ? 0.22 : 1.0),
+        (effectiveDust * 0.3 + this.tornadoIntensity * 0.12) *
+          (this.isScoped ? 0.22 : 1.0) *
+          (1 - nightFactor * 0.32),
         0,
-        0.48,
+        0.42,
       );
       const halfSpan = 29;
       const windYaw = Math.atan2(windDirX, windDirZ);
@@ -1786,13 +1807,23 @@ export class DesertWeatherSystem {
         const floorY = sampleDuneHeight(s.x, s.z);
         const yWorld = floorY + s.y + Math.sin(elapsedSeconds * 2.8 + s.phase) * 0.55;
 
+        // Exclude dust streak quads near the camera, windshield, or headlight beam origin
+        const camDist = Math.hypot(s.x - camX, yWorld - camY, s.z - camZ);
+        const focusDist = Math.hypot(s.x - focusX, s.z - focusZ);
+        const nearClear =
+          smoothstep01((camDist - 8.5) / 8.0) * smoothstep01((focusDist - 5.8) / 6.2);
+
         this.tmpDummy.position.set(s.x, yWorld, s.z);
         this.tmpDummy.rotation.set(0, windYaw + Math.PI * 0.5, 0.07);
-        this.tmpDummy.scale.set(
-          s.scaleX * (0.85 + effectiveDust * 0.72 + this.tornadoIntensity * 0.3),
-          s.scaleY * (0.68 + effectiveDust * 0.48),
-          1,
-        );
+        if (nearClear < 0.02) {
+          this.tmpDummy.scale.set(0.0001, 0.0001, 0.0001);
+        } else {
+          this.tmpDummy.scale.set(
+            s.scaleX * (0.85 + effectiveDust * 0.72 + this.tornadoIntensity * 0.3) * nearClear,
+            s.scaleY * (0.68 + effectiveDust * 0.48) * nearClear,
+            1,
+          );
+        }
         this.tmpDummy.updateMatrix();
         this.sandMesh.setMatrixAt(i, this.tmpDummy.matrix);
       }
@@ -1802,10 +1833,11 @@ export class DesertWeatherSystem {
         const grainPos = (this.airborneGeo.attributes.position as THREE.BufferAttribute)
           .array as Float32Array;
         const gSpan = 23;
+        this.airborneMat.color.copy(AIRBORNE_DAY_COLOR).lerp(AIRBORNE_NIGHT_COLOR, nightTintMix);
         this.airborneMat.opacity = clamp(
-          effectiveDust * 0.36 + this.tornadoIntensity * 0.26,
+          (effectiveDust * 0.34 + this.tornadoIntensity * 0.24) * (1 - nightFactor * 0.28),
           0,
-          0.62,
+          0.56,
         );
         for (let i = 0; i < this.airborneCount; i++) {
           const g = this.airborneGrains[i];
@@ -1821,8 +1853,11 @@ export class DesertWeatherSystem {
           if (g.y < 0.35 || g.y > 15.5) g.y = 0.6 + Math.random() * 12;
 
           const floorY = sampleDuneHeight(g.x, g.z);
+          const gy = floorY + g.y;
+          const camDist = Math.hypot(g.x - camX, gy - camY, g.z - camZ);
           grainPos[i * 3] = g.x;
-          grainPos[i * 3 + 1] = floorY + g.y;
+          // Push grains inside the 7.5m camera/windshield bubble out of view so no large bright sprite blooms on the glass
+          grainPos[i * 3 + 1] = camDist < 7.5 ? -999 : gy;
           grainPos[i * 3 + 2] = g.z;
         }
         (this.airborneGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
@@ -1863,6 +1898,7 @@ export class DesertWeatherSystem {
       this.safiSheetUniforms.uTime.value = elapsedSeconds * (0.85 + this.safiIntensity * 0.45);
       this.safiSheetUniforms.uNightFactor.value = nightFactor;
       this.safiSheetUniforms.uCameraPos.value.set(camX, camY, camZ);
+      this.safiSheetUniforms.uFocusPos.value.set(focusX, focusY, focusZ);
       // Kept translucent & strongly clamped inside منظار so terrain, ruts & wildlife stay clear
       this.safiSheetUniforms.uOpacity.value = this.isScoped
         ? clamp(this.safiIntensity * 0.11, 0, 0.14)
@@ -1911,6 +1947,7 @@ export class DesertWeatherSystem {
       const grainSpan = 38;
       this.safiGrainUniforms.uNightFactor.value = nightFactor;
       this.safiGrainUniforms.uCameraPos.value.set(camX, camY, camZ);
+      this.safiGrainUniforms.uFocusPos.value.set(focusX, focusY, focusZ);
       this.safiGrainUniforms.uOpacity.value = this.isScoped
         ? clamp(this.safiIntensity * 0.08, 0, 0.1)
         : clamp(this.safiIntensity * 0.54, 0, 0.62);
