@@ -429,6 +429,90 @@
 
       <!-- Dedicated Mobile / Touch Control Deck (coarse/touch devices ONLY; hidden on desktop) -->
       <div id="mobile-touch-controls" class="mobile-touch-controls" hidden aria-hidden="true" aria-label="أزرار اللمس للجوال">
+        <!-- Left-Side 3-Line Hamburger Menu Button (Mobile Only) -->
+        <button
+          type="button"
+          id="btn-mobile-menu"
+          class="mobile-menu-trigger"
+          aria-label="قائمة التحكم"
+          aria-expanded="false"
+          aria-controls="mobile-menu-drawer"
+        >
+          <span class="mobile-menu-bars" aria-hidden="true">
+            <span></span>
+            <span></span>
+            <span></span>
+          </span>
+          <span id="mobile-menu-online-dot" class="mobile-menu-online-dot hidden" aria-hidden="true"></span>
+        </button>
+
+        <!-- Collapsible Left-Side Drawer Backdrop & Panel (Mobile Only) -->
+        <div id="mobile-menu-backdrop" class="mobile-menu-backdrop hidden" aria-hidden="true"></div>
+        <nav id="mobile-menu-drawer" class="mobile-menu-drawer hidden" dir="rtl" aria-label="قائمة تحكم الجوال">
+          <div class="mobile-menu-header">
+            <span class="mobile-menu-title">القائمة</span>
+            <button type="button" id="btn-mobile-menu-close" class="mobile-menu-close" aria-label="إغلاق القائمة">✕</button>
+          </div>
+          <div class="mobile-menu-list">
+            <button type="button" id="mmenu-btn-mp" class="mobile-menu-item mobile-menu-item-online">
+              <span class="mobile-menu-label">الأونلاين</span>
+              <span id="mmenu-mp-status" class="mobile-menu-status">4 لاعبين</span>
+            </button>
+            <button type="button" id="mmenu-btn-tow" class="mobile-menu-item">
+              <span class="mobile-menu-label">الواير</span>
+              <span id="mmenu-tow-status" class="mobile-menu-status">ربط الواير</span>
+            </button>
+            <button type="button" id="mmenu-btn-onfoot" class="mobile-menu-item">
+              <span class="mobile-menu-label">نزول / ركوب</span>
+              <span id="mmenu-onfoot-status" class="mobile-menu-status">نزول</span>
+            </button>
+            <button type="button" id="mmenu-btn-camera" class="mobile-menu-item">
+              <span class="mobile-menu-label">منظور داخل / خارج</span>
+              <span id="mmenu-camera-status" class="mobile-menu-status">خارج السيارة</span>
+            </button>
+            <button type="button" id="mmenu-btn-scope" class="mobile-menu-item">
+              <span class="mobile-menu-label">منظار</span>
+              <span id="mmenu-scope-status" class="mobile-menu-status">للخارج</span>
+            </button>
+            <button type="button" id="mmenu-btn-garage" class="mobile-menu-item">
+              <span class="mobile-menu-label">الورشة</span>
+              <span id="mmenu-garage-status" class="mobile-menu-status">الكراج</span>
+            </button>
+            <div class="mobile-menu-group">
+              <button type="button" id="mmenu-btn-lights-doors" class="mobile-menu-item" aria-expanded="false">
+                <span class="mobile-menu-label">الأنوار والأبواب</span>
+                <span id="mmenu-lights-chevron" class="mobile-menu-status">▾</span>
+              </button>
+              <div id="mmenu-lights-subpanel" class="mobile-menu-subpanel hidden">
+                <div class="mobile-menu-subgrid">
+                  <button type="button" id="mmenu-veh-lights" class="mobile-menu-subbtn">
+                    <span id="mmenu-lbl-veh-lights">الأنوار: مطفي</span>
+                  </button>
+                  <button type="button" id="mmenu-veh-hazard" class="mobile-menu-subbtn">فلشر</button>
+                  <button type="button" id="mmenu-veh-blink-l" class="mobile-menu-subbtn">إشارة يسار</button>
+                  <button type="button" id="mmenu-veh-blink-r" class="mobile-menu-subbtn">إشارة يمين</button>
+                  <button type="button" id="mmenu-veh-hood" class="mobile-menu-subbtn">الكبوت</button>
+                  <button type="button" id="mmenu-veh-trunk" class="mobile-menu-subbtn">الشنطة</button>
+                  <button type="button" id="mmenu-veh-door-fl" class="mobile-menu-subbtn">باب السائق</button>
+                  <button type="button" id="mmenu-veh-door-fr" class="mobile-menu-subbtn">باب الراكب</button>
+                </div>
+              </div>
+            </div>
+            <button type="button" id="mmenu-btn-recover" class="mobile-menu-item">
+              <span class="mobile-menu-label">تعديل</span>
+              <span class="mobile-menu-status">الوضع الطبيعي</span>
+            </button>
+            <button type="button" id="mmenu-btn-fullscreen" class="mobile-menu-item">
+              <span class="mobile-menu-label">ملء الشاشة</span>
+              <span id="mmenu-fs-status" class="mobile-menu-status">تفعيل</span>
+            </button>
+            <button type="button" id="mmenu-btn-reset" class="mobile-menu-item mobile-menu-item-danger">
+              <span class="mobile-menu-label">إعادة</span>
+              <span class="mobile-menu-status">بداية</span>
+            </button>
+          </div>
+        </nav>
+
         <!-- Left Thumb Zone: Compact Forward / Reverse Pedals -->
         <div class="touch-zone-left" dir="ltr">
           <div class="touch-pedals">

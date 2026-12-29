@@ -50,6 +50,7 @@ export interface HudActions {
   onSelectCharacter(id: CharacterId): void;
   onSelectGraphicsPreset(preset: GraphicsQualityPreset): void;
   onToggleCockpitCamera(): void;
+  onReset(): void;
 }
 
 export class HudController {
@@ -151,6 +152,41 @@ export class HudController {
   private readonly graphicsBtns: Record<GraphicsQualityPreset, HTMLButtonElement | null>;
   private readonly cameraModeBtnEl: HTMLButtonElement | null;
   private readonly cameraModeLabelEl: HTMLElement | null;
+  // Left-side mobile hamburger menu elements
+  private readonly mobileMenuTriggerEl: HTMLButtonElement | null;
+  private readonly mobileMenuOnlineDotEl: HTMLElement | null;
+  private readonly mobileMenuBackdropEl: HTMLElement | null;
+  private readonly mobileMenuDrawerEl: HTMLElement | null;
+  private readonly mobileMenuCloseEl: HTMLButtonElement | null;
+  private readonly mmenuMpBtnEl: HTMLButtonElement | null;
+  private readonly mmenuMpStatusEl: HTMLElement | null;
+  private readonly mmenuTowBtnEl: HTMLButtonElement | null;
+  private readonly mmenuTowStatusEl: HTMLElement | null;
+  private readonly mmenuOnFootBtnEl: HTMLButtonElement | null;
+  private readonly mmenuOnFootStatusEl: HTMLElement | null;
+  private readonly mmenuCameraBtnEl: HTMLButtonElement | null;
+  private readonly mmenuCameraStatusEl: HTMLElement | null;
+  private readonly mmenuScopeBtnEl: HTMLButtonElement | null;
+  private readonly mmenuScopeStatusEl: HTMLElement | null;
+  private readonly mmenuGarageBtnEl: HTMLButtonElement | null;
+  private readonly mmenuGarageStatusEl: HTMLElement | null;
+  private readonly mmenuLightsToggleBtnEl: HTMLButtonElement | null;
+  private readonly mmenuLightsChevronEl: HTMLElement | null;
+  private readonly mmenuLightsSubpanelEl: HTMLElement | null;
+  private readonly mmenuVehLightsBtnEl: HTMLButtonElement | null;
+  private readonly mmenuVehLightsLblEl: HTMLElement | null;
+  private readonly mmenuVehHazardBtnEl: HTMLButtonElement | null;
+  private readonly mmenuVehBlinkLBtnEl: HTMLButtonElement | null;
+  private readonly mmenuVehBlinkRBtnEl: HTMLButtonElement | null;
+  private readonly mmenuVehHoodBtnEl: HTMLButtonElement | null;
+  private readonly mmenuVehTrunkBtnEl: HTMLButtonElement | null;
+  private readonly mmenuVehDoorFLBtnEl: HTMLButtonElement | null;
+  private readonly mmenuVehDoorFRBtnEl: HTMLButtonElement | null;
+  private readonly mmenuRecoverBtnEl: HTMLButtonElement | null;
+  private readonly mmenuFullscreenBtnEl: HTMLButtonElement | null;
+  private readonly mmenuFullscreenStatusEl: HTMLElement | null;
+  private readonly mmenuResetBtnEl: HTMLButtonElement | null;
+  private mobileMenuOpen = false;
   private weatherToastMessage: string | null = null;
 
   private readonly onAirDownClick: () => void;
@@ -310,6 +346,123 @@ export class HudController {
       this.cameraModeBtnEl?.blur();
     });
 
+    // Left-side mobile hamburger menu elements & actions
+    this.mobileMenuTriggerEl = document.getElementById('btn-mobile-menu') as HTMLButtonElement | null;
+    this.mobileMenuOnlineDotEl = document.getElementById('mobile-menu-online-dot');
+    this.mobileMenuBackdropEl = document.getElementById('mobile-menu-backdrop');
+    this.mobileMenuDrawerEl = document.getElementById('mobile-menu-drawer');
+    this.mobileMenuCloseEl = document.getElementById('btn-mobile-menu-close') as HTMLButtonElement | null;
+    this.mmenuMpBtnEl = document.getElementById('mmenu-btn-mp') as HTMLButtonElement | null;
+    this.mmenuMpStatusEl = document.getElementById('mmenu-mp-status');
+    this.mmenuTowBtnEl = document.getElementById('mmenu-btn-tow') as HTMLButtonElement | null;
+    this.mmenuTowStatusEl = document.getElementById('mmenu-tow-status');
+    this.mmenuOnFootBtnEl = document.getElementById('mmenu-btn-onfoot') as HTMLButtonElement | null;
+    this.mmenuOnFootStatusEl = document.getElementById('mmenu-onfoot-status');
+    this.mmenuCameraBtnEl = document.getElementById('mmenu-btn-camera') as HTMLButtonElement | null;
+    this.mmenuCameraStatusEl = document.getElementById('mmenu-camera-status');
+    this.mmenuScopeBtnEl = document.getElementById('mmenu-btn-scope') as HTMLButtonElement | null;
+    this.mmenuScopeStatusEl = document.getElementById('mmenu-scope-status');
+    this.mmenuGarageBtnEl = document.getElementById('mmenu-btn-garage') as HTMLButtonElement | null;
+    this.mmenuGarageStatusEl = document.getElementById('mmenu-garage-status');
+    this.mmenuLightsToggleBtnEl = document.getElementById('mmenu-btn-lights-doors') as HTMLButtonElement | null;
+    this.mmenuLightsChevronEl = document.getElementById('mmenu-lights-chevron');
+    this.mmenuLightsSubpanelEl = document.getElementById('mmenu-lights-subpanel');
+    this.mmenuVehLightsBtnEl = document.getElementById('mmenu-veh-lights') as HTMLButtonElement | null;
+    this.mmenuVehLightsLblEl = document.getElementById('mmenu-lbl-veh-lights');
+    this.mmenuVehHazardBtnEl = document.getElementById('mmenu-veh-hazard') as HTMLButtonElement | null;
+    this.mmenuVehBlinkLBtnEl = document.getElementById('mmenu-veh-blink-l') as HTMLButtonElement | null;
+    this.mmenuVehBlinkRBtnEl = document.getElementById('mmenu-veh-blink-r') as HTMLButtonElement | null;
+    this.mmenuVehHoodBtnEl = document.getElementById('mmenu-veh-hood') as HTMLButtonElement | null;
+    this.mmenuVehTrunkBtnEl = document.getElementById('mmenu-veh-trunk') as HTMLButtonElement | null;
+    this.mmenuVehDoorFLBtnEl = document.getElementById('mmenu-veh-door-fl') as HTMLButtonElement | null;
+    this.mmenuVehDoorFRBtnEl = document.getElementById('mmenu-veh-door-fr') as HTMLButtonElement | null;
+    this.mmenuRecoverBtnEl = document.getElementById('mmenu-btn-recover') as HTMLButtonElement | null;
+    this.mmenuFullscreenBtnEl = document.getElementById('mmenu-btn-fullscreen') as HTMLButtonElement | null;
+    this.mmenuFullscreenStatusEl = document.getElementById('mmenu-fs-status');
+    this.mmenuResetBtnEl = document.getElementById('mmenu-btn-reset') as HTMLButtonElement | null;
+
+    this.mobileMenuTriggerEl?.addEventListener('click', () => {
+      this.toggleMobileMenu();
+      this.mobileMenuTriggerEl?.blur();
+    });
+    this.mobileMenuCloseEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+      this.mobileMenuCloseEl?.blur();
+    });
+    this.mobileMenuBackdropEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+    });
+    this.mmenuMpBtnEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+      actions.onOpenMultiplayer();
+    });
+    this.mmenuTowBtnEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+      actions.onPrimaryRescueAction();
+    });
+    this.mmenuOnFootBtnEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+      actions.onToggleOnFoot();
+    });
+    this.mmenuCameraBtnEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+      actions.onToggleCockpitCamera();
+    });
+    this.mmenuScopeBtnEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+      actions.onToggleScope();
+    });
+    this.mmenuGarageBtnEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+      actions.onToggleGarage();
+    });
+    this.mmenuLightsToggleBtnEl?.addEventListener('click', () => {
+      if (!this.mmenuLightsSubpanelEl) return;
+      const willOpen = this.mmenuLightsSubpanelEl.classList.contains('hidden');
+      this.mmenuLightsSubpanelEl.classList.toggle('hidden', !willOpen);
+      this.mmenuLightsToggleBtnEl?.classList.toggle('is-active', willOpen);
+      this.mmenuLightsToggleBtnEl?.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      if (this.mmenuLightsChevronEl) {
+        this.mmenuLightsChevronEl.textContent = willOpen ? '▴' : '▾';
+      }
+    });
+    this.mmenuVehLightsBtnEl?.addEventListener('click', () => {
+      actions.onCycleHeadlights();
+    });
+    this.mmenuVehHazardBtnEl?.addEventListener('click', () => {
+      actions.onToggleBlinker('hazard');
+    });
+    this.mmenuVehBlinkLBtnEl?.addEventListener('click', () => {
+      actions.onToggleBlinker('left');
+    });
+    this.mmenuVehBlinkRBtnEl?.addEventListener('click', () => {
+      actions.onToggleBlinker('right');
+    });
+    this.mmenuVehHoodBtnEl?.addEventListener('click', () => {
+      actions.onTogglePanel('hood');
+    });
+    this.mmenuVehTrunkBtnEl?.addEventListener('click', () => {
+      actions.onTogglePanel('trunk');
+    });
+    this.mmenuVehDoorFLBtnEl?.addEventListener('click', () => {
+      actions.onTogglePanel('doorFL');
+    });
+    this.mmenuVehDoorFRBtnEl?.addEventListener('click', () => {
+      actions.onTogglePanel('doorFR');
+    });
+    this.mmenuRecoverBtnEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+      actions.onRecoverUpright();
+    });
+    this.mmenuFullscreenBtnEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+      actions.onToggleFullscreen();
+    });
+    this.mmenuResetBtnEl?.addEventListener('click', () => {
+      this.closeMobileMenu();
+      actions.onReset();
+    });
+
     this.vehDrawerBtnEl?.addEventListener('click', () => {
       this.toggleVehicleDrawer();
       this.vehDrawerBtnEl?.blur();
@@ -420,6 +573,28 @@ export class HudController {
   public setFullscreenState(isFullscreen: boolean): void {
     this.fullscreenBtn.classList.toggle('is-active', isFullscreen);
     this.fullscreenLabelEl.textContent = isFullscreen ? 'خروج من الملء' : 'ملء الشاشة';
+    this.mmenuFullscreenBtnEl?.classList.toggle('is-active', isFullscreen);
+    if (this.mmenuFullscreenStatusEl) {
+      this.mmenuFullscreenStatusEl.textContent = isFullscreen ? 'مفعّل' : 'تفعيل';
+    }
+  }
+
+  public toggleMobileMenu(force?: boolean): void {
+    const next = typeof force === 'boolean' ? force : !this.mobileMenuOpen;
+    this.mobileMenuOpen = next;
+    this.mobileMenuDrawerEl?.classList.toggle('hidden', !next);
+    this.mobileMenuBackdropEl?.classList.toggle('hidden', !next);
+    this.mobileMenuTriggerEl?.classList.toggle('is-open', next);
+    this.mobileMenuTriggerEl?.setAttribute('aria-expanded', next ? 'true' : 'false');
+  }
+
+  public closeMobileMenu(): void {
+    if (!this.mobileMenuOpen) return;
+    this.toggleMobileMenu(false);
+  }
+
+  public isMobileMenuOpen(): boolean {
+    return this.mobileMenuOpen;
   }
 
   public setInstallAvailable(available: boolean): void {
@@ -443,13 +618,17 @@ export class HudController {
     this.indLightsEl?.classList.toggle('is-low', acc.headlights === 'low');
     this.indLightsEl?.classList.toggle('is-high', acc.headlights === 'high');
 
+    const lightsLabel =
+      acc.headlights === 'high'
+        ? 'الأنوار: عالي'
+        : acc.headlights === 'low'
+          ? 'الأنوار: واطي'
+          : 'الأنوار: مطفي';
     if (this.vehLightsLblEl) {
-      this.vehLightsLblEl.textContent =
-        acc.headlights === 'high'
-          ? 'الأنوار: عالي'
-          : acc.headlights === 'low'
-            ? 'الأنوار: واطي'
-            : 'الأنوار: مطفي';
+      this.vehLightsLblEl.textContent = lightsLabel;
+    }
+    if (this.mmenuVehLightsLblEl) {
+      this.mmenuVehLightsLblEl.textContent = lightsLabel;
     }
     this.vehLightsBtnEl?.classList.toggle('is-active', acc.headlights !== 'off');
     this.vehHazardBtnEl?.classList.toggle('is-active', acc.blinker === 'hazard');
@@ -459,6 +638,15 @@ export class HudController {
     this.vehTrunkBtnEl?.classList.toggle('is-active', acc.trunkOpen);
     this.vehDoorFLBtnEl?.classList.toggle('is-active', acc.doorFLOpen);
     this.vehDoorFRBtnEl?.classList.toggle('is-active', acc.doorFROpen);
+
+    this.mmenuVehLightsBtnEl?.classList.toggle('is-active', acc.headlights !== 'off');
+    this.mmenuVehHazardBtnEl?.classList.toggle('is-active', acc.blinker === 'hazard');
+    this.mmenuVehBlinkLBtnEl?.classList.toggle('is-active', acc.blinker === 'left');
+    this.mmenuVehBlinkRBtnEl?.classList.toggle('is-active', acc.blinker === 'right');
+    this.mmenuVehHoodBtnEl?.classList.toggle('is-active', acc.hoodOpen);
+    this.mmenuVehTrunkBtnEl?.classList.toggle('is-active', acc.trunkOpen);
+    this.mmenuVehDoorFLBtnEl?.classList.toggle('is-active', acc.doorFLOpen);
+    this.mmenuVehDoorFRBtnEl?.classList.toggle('is-active', acc.doorFROpen);
   }
 
   public setWeatherToast(msg: string | null): void {
@@ -563,11 +751,23 @@ export class HudController {
   }
 
   public syncCameraMode(isCockpit: boolean, visible: boolean): void {
-    if (!this.cameraModeBtnEl) return;
-    this.cameraModeBtnEl.classList.toggle('hidden', !visible);
-    this.cameraModeBtnEl.classList.toggle('is-active', isCockpit);
-    if (this.cameraModeLabelEl) {
-      this.cameraModeLabelEl.textContent = isCockpit ? 'خارج السيارة' : 'داخل السيارة';
+    if (this.cameraModeBtnEl) {
+      this.cameraModeBtnEl.classList.toggle('hidden', !visible);
+      this.cameraModeBtnEl.classList.toggle('is-active', isCockpit);
+      if (this.cameraModeLabelEl) {
+        this.cameraModeLabelEl.textContent = isCockpit ? 'خارج السيارة' : 'داخل السيارة';
+      }
+    }
+    if (this.mmenuCameraBtnEl) {
+      this.mmenuCameraBtnEl.disabled = !visible;
+      this.mmenuCameraBtnEl.classList.toggle('is-active', visible && isCockpit);
+    }
+    if (this.mmenuCameraStatusEl) {
+      this.mmenuCameraStatusEl.textContent = !visible
+        ? 'داخل المركبة'
+        : isCockpit
+          ? 'داخل السيارة'
+          : 'خارج السيارة';
     }
   }
 
@@ -903,6 +1103,62 @@ export class HudController {
       this.touchMpBtnEl.textContent = multiplayer.connected
         ? `أونلاين ${multiplayer.players.length}/4`
         : 'أونلاين';
+    }
+
+    // Sync left-side mobile hamburger menu live badges & states
+    if (multiplayer) {
+      this.mobileMenuOnlineDotEl?.classList.toggle('hidden', !multiplayer.connected);
+      this.mmenuMpBtnEl?.classList.toggle('is-online', multiplayer.connected);
+      if (this.mmenuMpStatusEl) {
+        this.mmenuMpStatusEl.textContent = multiplayer.connected
+          ? `${multiplayer.players.length}/4 · ${multiplayer.roomCode}`
+          : '4 لاعبين';
+      }
+    }
+    if (tow && this.mmenuTowBtnEl) {
+      this.mmenuTowBtnEl.disabled = this.towBtnEl.disabled;
+      this.mmenuTowBtnEl.classList.toggle('is-active', tow.isTowAttached || tow.isServicing);
+      if (this.mmenuTowStatusEl) {
+        this.mmenuTowStatusEl.textContent = this.towLabelEl.textContent ?? 'الواير';
+      }
+    }
+    if (this.mmenuOnFootBtnEl) {
+      this.mmenuOnFootBtnEl.disabled = Boolean(
+        tow && !tow.canToggleOnFoot && !isHorseMounted && !hasHorseMountPrompt && !isPassenger && !offer,
+      );
+      this.mmenuOnFootBtnEl.classList.toggle('is-active', isOnFoot || isHorseMounted || isPassenger);
+      if (this.mmenuOnFootStatusEl) {
+        this.mmenuOnFootStatusEl.textContent = isHorseMounted
+          ? 'نزول من الخيل'
+          : isPassenger
+            ? 'نزول من الراكب'
+            : hasHorseMountPrompt
+              ? 'ركوب الخيل'
+              : offer
+                ? 'ركوب مع صديق'
+                : isOnFoot
+                  ? 'ركوب'
+                  : 'نزول';
+      }
+    }
+    if (this.mmenuScopeBtnEl) {
+      this.mmenuScopeBtnEl.disabled = !isOnFoot;
+      this.mmenuScopeBtnEl.classList.toggle('is-active', isBinocularsActive);
+      if (this.mmenuScopeStatusEl) {
+        this.mmenuScopeStatusEl.textContent = isBinocularsActive
+          ? 'مفعّل'
+          : isOnFoot
+            ? 'جاهز'
+            : 'للخارج';
+      }
+    }
+    if (workshop && this.mmenuGarageBtnEl) {
+      this.mmenuGarageBtnEl.classList.toggle('is-active', workshop.inWorkshopBay);
+      if (this.mmenuGarageStatusEl) {
+        this.mmenuGarageStatusEl.textContent = workshop.inWorkshopBay
+          ? 'داخل الورشة'
+          : `${workshop.distanceM} م`;
+      }
     }
   }
 

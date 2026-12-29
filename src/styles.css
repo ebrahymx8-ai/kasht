@@ -2165,12 +2165,254 @@ html.is-touch-device .camera-mode-pill kbd {
   display: none !important;
 }
 
+/* Left-Side Mobile Hamburger Trigger & Collapsible Drawer (Mobile Touch Layer ONLY) */
+.mobile-menu-trigger {
+  position: fixed;
+  top: max(40px, calc(env(safe-area-inset-top) + 34px));
+  left: max(10px, env(safe-area-inset-left));
+  z-index: 36;
+  width: 42px;
+  height: 38px;
+  padding: 0;
+  border-radius: 11px;
+  border: 1px solid rgba(244, 198, 128, 0.45);
+  background: rgba(18, 15, 12, 0.8);
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.mobile-menu-trigger:active,
+.mobile-menu-trigger.is-open {
+  transform: scale(0.95);
+  border-color: rgba(244, 198, 128, 0.92);
+  background: rgba(34, 27, 19, 0.92);
+}
+
+.mobile-menu-bars {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  width: 18px;
+  height: 13px;
+}
+
+.mobile-menu-bars span {
+  display: block;
+  width: 100%;
+  height: 2.2px;
+  border-radius: 999px;
+  background: var(--accent-gold);
+}
+
+.mobile-menu-online-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
+}
+
+.mobile-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  background: rgba(8, 6, 4, 0.52);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  pointer-events: auto;
+}
+
+.mobile-menu-drawer {
+  position: fixed;
+  top: max(8px, env(safe-area-inset-top));
+  left: max(8px, env(safe-area-inset-left));
+  bottom: max(8px, env(safe-area-inset-bottom));
+  z-index: 46;
+  width: min(272px, 78vw);
+  max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid rgba(244, 198, 128, 0.42);
+  background: rgba(16, 13, 10, 0.94);
+  color: var(--text-primary);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  pointer-events: auto;
+  overflow: hidden;
+}
+
+.mobile-menu-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(244, 198, 128, 0.2);
+  flex-shrink: 0;
+}
+
+.mobile-menu-title {
+  font-family: var(--font-arabic);
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--accent-gold);
+}
+
+.mobile-menu-close {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid rgba(244, 198, 128, 0.3);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.mobile-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mobile-menu-item {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(244, 198, 128, 0.24);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-primary);
+  font-family: var(--font-arabic);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: right;
+  cursor: pointer;
+  touch-action: pan-y;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.mobile-menu-item:active {
+  background: rgba(240, 180, 84, 0.22);
+  border-color: rgba(240, 180, 84, 0.72);
+}
+
+.mobile-menu-item.is-active {
+  background: rgba(240, 180, 84, 0.24);
+  border-color: rgba(240, 180, 84, 0.84);
+  color: #fef3c7;
+}
+
+.mobile-menu-item.is-online {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(52, 211, 153, 0.72);
+  color: #d1fae5;
+}
+
+.mobile-menu-item.mobile-menu-item-danger {
+  border-color: rgba(239, 68, 68, 0.34);
+  background: rgba(239, 68, 68, 0.09);
+}
+
+.mobile-menu-item:disabled {
+  opacity: 0.5;
+}
+
+.mobile-menu-label {
+  white-space: nowrap;
+}
+
+.mobile-menu-status {
+  font-size: 10px;
+  font-weight: 700;
+  color: rgba(244, 224, 192, 0.78);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.32);
+  white-space: nowrap;
+  max-width: 122px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mobile-menu-item.is-online .mobile-menu-status {
+  color: #6ee7b7;
+  background: rgba(6, 78, 59, 0.55);
+}
+
+.mobile-menu-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mobile-menu-subpanel {
+  padding: 7px;
+  border-radius: 10px;
+  border: 1px solid rgba(244, 198, 128, 0.22);
+  background: rgba(0, 0, 0, 0.28);
+}
+
+.mobile-menu-subgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.mobile-menu-subbtn {
+  appearance: none;
+  padding: 7px 6px;
+  border-radius: 8px;
+  border: 1px solid rgba(244, 198, 128, 0.24);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-primary);
+  font-family: var(--font-arabic);
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.mobile-menu-subbtn.is-active {
+  background: rgba(240, 180, 84, 0.28);
+  border-color: rgba(240, 180, 84, 0.85);
+  color: #fef3c7;
+}
+
 html.is-touch-device .mobile-touch-controls:not([hidden]) {
   display: block;
 }
 
 html.is-touch-device #controls-hint,
-html.is-touch-device #hunting-bar {
+html.is-touch-device #hunting-bar,
+html.is-touch-device .camera-mode-pill {
   display: none !important;
 }
 
@@ -2183,7 +2425,8 @@ html.is-touch-device #hunting-bar {
   }
 
   #controls-hint,
-  #hunting-bar {
+  #hunting-bar,
+  .camera-mode-pill {
     display: none !important;
   }
 
@@ -2320,17 +2563,17 @@ html.is-touch-device #hunting-bar {
     font-size: 10px;
   }
 
-  /* Dock top alerts cleanly in top-left/center safe zone so they never overlap top-right telemetry */
+  /* Dock top alerts cleanly clear of left hamburger button and top-right telemetry */
   .flip-alert,
   .trap-alert,
   .distress-banner,
   .rescue-toast,
   .workshop-banner {
     top: max(6px, env(safe-area-inset-top));
-    left: max(10px, env(safe-area-inset-left));
+    left: max(62px, calc(env(safe-area-inset-left) + 56px));
     right: auto;
     transform: none;
-    max-width: calc(100dvw - 176px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    max-width: calc(100dvw - 224px - env(safe-area-inset-left) - env(safe-area-inset-right));
     padding: 5px 10px;
     font-size: 11px;
     gap: 7px;

@@ -710,10 +710,12 @@ function bootstrap(): void {
     },
   });
 
+  let hudRef: HudController | null = null;
   const isAnyModalOpen = (): boolean => garage.isOpen() || Boolean(mpModal?.isOpen());
   const closeAllModals = (): void => {
     garage.close();
     mpModal?.close();
+    hudRef?.closeMobileMenu();
   };
 
   const handleOpenMultiplayer = (): void => {
@@ -915,7 +917,9 @@ function bootstrap(): void {
       cockpitLookPitch = 0;
       userOrbitYaw = 0;
     },
+    onReset: resetRig,
   });
+  hudRef = hud;
   hud.syncCharacter(initialCharacterId);
 
   // PWA install prompt support ("تثبيت كاشت")
