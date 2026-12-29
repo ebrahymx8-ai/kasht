@@ -155,4 +155,68 @@ describe('VehiclePhysics', () => {
     }
     expect(minPitch).toBeLessThan(pitchBeforeBrake);
   });
+
+  it('builds rockMomentum via alternating R/D reversals to escape heavy bogging vs single-gear spinning', () => {
+    const softBowl = steepDuneSampler(0.24, 0.94);
+
+    // Prepare two identically heavily bogged vehicles (aired down + diffLock engaged for breakout)
+    const singleGear = new VehiclePhysics({}, softBowl);
+    const rockingRig = new VehiclePhysics({}, softBowl);
+    for (const rig of [singleGear, rockingRig]) {
+      rig.setTirePressure(14);
+      rig.setDiffLock(true);
+      rig.state.bogging = 0.88;
+    }
+
+    const fwd: VehicleInput = { throttle: 1, reverse: 0, steer: 0, brake: false };
+    const rev: VehicleInput = { throttle: 0, reverse: 1, steer: 0, brake: false };
+
+    // Rig A: blindly holds forward throttle continuously for 3.6s
+    for (let i = 0; i < 216; i++) {
+      singleGear.update(1 / 60, fwd);
+    }
+
+    // Rig B: alternates R <-> D (3 clean reversals with brief pause) then surges forward
+    for (let i = 0; i < 24; i++) rockingRig.update(1 / 60, rev);
+    for (let i = 0; i < 6; i++) rockingRig.update(1 / 60, IDLE_INPUT);
+    for (let i = 0; i < 24; i++) rockingRig.update(1 / 60, fwd);
+    for (let i = 0; i < 6; i++) rockingRig.update(1 / 60, IDLE_INPUT);
+    for (let i = 0; i < 24; i++) rockingRig.update(1 / 60, rev);
+    for (let i = 0; i < 6; i++) rockingRig.update(1 / 60, IDLE_INPUT);
+    for (let i = 0; i < 126; i++) rockingRig.update(1 / 60, fwd);
+
+    expect(singleGear.state.bogRockState.reversals).toBe(0);
+    expect(singleGear.state.bogRockState.singleGearSpinSec).toBeGreaterThan(1.0);
+    expect(rockingRig.state.bogRockState.reversals).toBeGreaterThanOrEqual(2);
+    expect(rockingRig.state.bogging).toBeLessThan(singleGear.state.bogging - 0.15);
+  });
+
+  it('increases mud-rut drag and bogging under rain wetness while staying zero-bog inside workshop', () => {
+    const wetDune = steepDuneSampler(0.18, 0.85);
+    const dryRig = new VehiclePhysics({}, wetDune);
+    const wetRig = new VehiclePhysics({}, wetDune);
+    dryRig.setTirePressure(26);
+    wetRig.setTirePressure(26);
+
+    const climb: VehicleInput = { throttle: 1, reverse: 0, steer: 0, brake: false };
+    for (let i = 0; i < 60; i++) {
+      dryRig.setWeatherEffects(0, 0, 0, 0);
+      wetRig.setWeatherEffects(0, 0, 0, 1.0);
+      dryRig.update(1 / 60, climb);
+      wetRig.update(1 / 60, climb);
+    }
+
+    expect(wetRig.state.bogging).toBeGreaterThan(dryRig.state.bogging);
+    expect(wetRig.state.speedKmh).toBeLessThan(dryRig.state.speedKmh);
+
+    // Concrete workshop surface (softness <= 0.05) stays completely free of bogging even in heavy rain
+    const workshopRig = new VehiclePhysics({}, flatSoftSand(0.0));
+    workshopRig.setTirePressure(38);
+    workshopRig.setWeatherEffects(0, 0, 1.0, 1.0);
+    for (let i = 0; i < 90; i++) {
+      workshopRig.update(1 / 60, climb);
+    }
+    expect(workshopRig.state.bogging).toBe(0);
+    expect(workshopRig.state.bogRockState.active).toBe(false);
+  });
 });

@@ -1213,7 +1213,12 @@ function bootstrap(): void {
         onFoot.state.active || Boolean(doorAnim) || isAnyModalOpen()
           ? { throttle: 0, reverse: 0, steer: 0, brake: true, digging: false }
           : inputController.getVehicleInput();
-      physics.setWeatherEffects(lastWindForceX, lastWindForceZ, lastWeatherBogBoost);
+      physics.setWeatherEffects(
+        lastWindForceX,
+        lastWindForceZ,
+        lastWeatherBogBoost,
+        environment.getGroundWetness(),
+      );
       physics.update(frameDt, vehicleInput);
     } catch (err) {
       logSubsystemError('tick-physics', 'VehiclePhysics.update failed:', err);

@@ -615,12 +615,18 @@ export class HudController {
     this.diffHintEl.textContent = !diffAllowed
       ? 'غير متاح · افتحه من الكراج (G)'
       : state.diffLock
-        ? state.needsSteerSaw
-          ? 'لف يمين ويسار مع الدعس للخروج'
-          : 'دفع رباعي مقفول · عزم إخراج عالي'
+        ? state.bogRockState.active
+          ? state.bogRockState.surgeActive
+            ? 'اندفاع الخروج نشط! واصل الدعس'
+            : 'رجوع وتقدم (R / D) + لف يمين ويسار'
+          : state.needsSteerSaw
+            ? 'لف يمين ويسار مع الدعس للخروج'
+            : 'دفع رباعي مقفول · عزم إخراج عالي'
         : state.diffLockTrapped
           ? 'تغريز شديد! فعّل قفل الدفرنس (L) للخروج'
-          : 'دفرنس مفتوح · توجيه سلس';
+          : state.bogRockState.active
+            ? 'رجوع وتقدم (R / D) أو فعّل الدفرنس'
+            : 'دفرنس مفتوح · دفع خلفي فقط';
 
     // Bogging % (نسبة التغريز)
     const bogPct = Math.round(clamp(state.bogging * 100, 0, 100));
@@ -638,18 +644,28 @@ export class HudController {
       this.bogEl.style.color = '#f7efe2';
     }
 
-    // Flip recovery & deep-bog alerts (diff-lock trap vs steering-saw breakout hint)
+    // Flip recovery & deep-bog alerts (diff-lock trap, alternating R/D rock-out, & steering-saw breakout)
     this.flipAlertEl.classList.toggle('hidden', !state.flipped);
-    const showTrapBanner = !state.flipped && (state.diffLockTrapped || state.needsSteerSaw);
+    const showRockHint = !state.flipped && state.bogRockState.active;
+    const showTrapBanner =
+      !state.flipped && (state.diffLockTrapped || state.needsSteerSaw || showRockHint);
     this.trapAlertEl.classList.toggle('hidden', !showTrapBanner);
-    this.trapAlertEl.classList.toggle('saw-hint', state.needsSteerSaw);
+    this.trapAlertEl.classList.toggle(
+      'saw-hint',
+      !state.diffLockTrapped && (state.needsSteerSaw || showRockHint),
+    );
     if (state.diffLockTrapped) {
       this.trapTextEl.innerHTML = config.diffLockAllowed
-        ? 'تغريز شديد! فعّل قفل الدفرنس <kbd dir="ltr">L</kbd> للخروج'
-        : 'تغريز شديد! افتح قفل الدفرنس من الكراج <kbd dir="ltr">G</kbd> أو اضغط <kbd dir="ltr">R</kbd>';
-    } else if (state.needsSteerSaw) {
+        ? 'مغرز بقوة — فعّل الدفرنس <kbd dir="ltr">L</kbd> ثم ارجع وتقدم (<kbd dir="ltr">R</kbd> / <kbd dir="ltr">D</kbd>) أو استخدم الواير'
+        : 'مغرز بقوة — افتح الدفرنس من الكراج <kbd dir="ltr">G</kbd> أو استخدم الواير / <kbd dir="ltr">R</kbd>';
+    } else if (state.bogRockState.active && state.bogRockState.surgeActive) {
+      this.trapTextEl.innerHTML = 'اندفاع الخروج نشط! واصل الدعس للخروج من التغريزة';
+    } else if (state.bogRockState.active && state.bogRockState.reversals > 0) {
+      const rockPct = Math.round(clamp(state.bogRockState.rockMomentum * 100, 0, 100));
+      this.trapTextEl.innerHTML = `رجوع وتقدم (${rockPct}%) — واصل التبديل (<kbd dir="ltr">R</kbd> / <kbd dir="ltr">D</kbd>) أو استخدم الواير`;
+    } else if (state.bogRockState.active || state.needsSteerSaw) {
       this.trapTextEl.innerHTML =
-        'لف يمين ويسار <kbd dir="ltr">A</kbd>/<kbd dir="ltr">D</kbd> مع الدعس للخروج من التغريز!';
+        'مغرز بقوة — ارجع وتقدم (<kbd dir="ltr">R</kbd> / <kbd dir="ltr">D</kbd>) أو استخدم الواير';
     }
     this.recoverBtn.classList.toggle('urgent', state.flipped);
 

@@ -217,7 +217,10 @@ export const HUNTING_SHOP_ZONE: WorkshopZone = {
   radius: 10.5,
 };
 
-/** Physical 3D Arabian Desert Stable ("إسطبل الخيول") & shaded horse corral near the starting basin */
+/** Canonical Arabic name for the Arabian Desert Stable landmark & tornado horse shelter */
+export const STABLE_NAME_AR = 'مهبط الوحي';
+
+/** Physical 3D Arabian Desert Stable ("مهبط الوحي") & shaded horse corral near the starting basin */
 export const STABLE_ZONE: WorkshopZone = {
   x: 32,
   z: 18,

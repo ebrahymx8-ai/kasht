@@ -7,6 +7,7 @@ import {
   sampleDuneNormal,
   sampleSandSoftness,
   sampleTerrain,
+  STABLE_NAME_AR,
   STABLE_ZONE,
   WORKSHOP_RAMP_HALF_W,
   WORKSHOP_RAMP_LENGTH,
@@ -679,7 +680,7 @@ function createWorkshopSignTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Builds the Arabian Desert Stable ("إسطبل الخيول") landmark grounded cleanly on the terrain heightmap:
+ * Builds the Arabian Desert Stable ("مهبط الوحي") landmark grounded cleanly on the terrain heightmap:
  * mud-brick Najdi shelter with stall dividers, timber shade roof, fenced corral with wide open gate,
  * golden hay bales, stone water trough, hitching posts, warm glowing lanterns, tall banner, and Arabic signage.
  */
@@ -717,7 +718,7 @@ function createDesertStable(
     emissiveIntensity: 1.5,
     roughness: 0.2,
   });
-  const signTex = createArabicSignTexture('إسطبل الخيول', '#f5b041', '#23170d');
+  const signTex = createArabicSignTexture(STABLE_NAME_AR, '#f5b041', '#23170d');
   const signMat = new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.5, metalness: 0.1 });
 
   // Grounded packed-earth stable floor pad (embedded slightly into sand so zero edge floats)
@@ -781,7 +782,7 @@ function createDesertStable(
     group.add(beam);
   }
 
-  // Prominent Arabic signboard ("إسطبل الخيول") on front fascia & rear
+  // Prominent Arabic signboard ("مهبط الوحي") on front fascia & rear
   const signGeo = new THREE.PlaneGeometry(4.4, 1.15);
   const signFront = new THREE.Mesh(signGeo, signMat);
   signFront.position.set(0, 3.92, -1.35);
@@ -2219,13 +2220,13 @@ export function createDesertEnvironment(
   scene.add(terrainMesh);
   disposables.push(terrainGeo, terrainMat);
 
-  // Physical 3D Desert Workshop ("ورشة الكراج") & "إسطبل الخيول" Stable (sell-catch booth removed)
+  // Physical 3D Desert Workshop ("ورشة الكراج") & "مهبط الوحي" Stable (sell-catch booth removed)
   const workshop = createWorkshopBuilding(scene, disposables);
   let desertStable: { update(time: number): void } | null = null;
   try {
     desertStable = createDesertStable(scene, disposables);
   } catch (err) {
-    console.error('[desert-offroad] Failed to initialize "إسطبل الخيول" stable; continuing without stable mesh.', err);
+    console.error('[desert-offroad] Failed to initialize "مهبط الوحي" stable; continuing without stable mesh.', err);
     desertStable = null;
   }
 

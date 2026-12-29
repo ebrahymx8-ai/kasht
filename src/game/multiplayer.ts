@@ -396,6 +396,14 @@ function makeSyntheticVehicleState(
     flipped: false,
     diffLockTrapped: false,
     needsSteerSaw: false,
+    bogRockState: {
+      active: false,
+      rockMomentum: 0,
+      reversals: 0,
+      lastDir: 0,
+      singleGearSpinSec: 0,
+      surgeActive: false,
+    },
     collisionImpact: 0,
   };
 }

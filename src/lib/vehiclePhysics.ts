@@ -43,6 +43,21 @@ export interface WheelContact {
   softness: number;
 }
 
+export interface BogRockState {
+  /** True when deeply bogged (bogging >= 0.62) and alternating R <-> D helps compact an escape ramp */
+  active: boolean;
+  /** Accumulated 0..1 rocking momentum / compacted sand-ramp breakout energy */
+  rockMomentum: number;
+  /** Number of clean reverse <-> forward gear reversals achieved inside the rocking window */
+  reversals: number;
+  /** Last engaged gear direction while deeply bogged (-1 = R, +1 = D, 0 = neutral) */
+  lastDir: -1 | 0 | 1;
+  /** Seconds spent continuously spinning in one gear without reversing (digs ruts & heats tires) */
+  singleGearSpinSec: number;
+  /** True while a freshly compacted breakout surge is actively propelling the rig out of the bog */
+  surgeActive: boolean;
+}
+
 export interface VehicleState {
   position: Vec3;
   velocity: Vec3;
@@ -93,8 +108,10 @@ export interface VehicleState {
   digging: boolean;
   /** True when bogging >= 85% with open diff (diffLock off) — requires engaging diffLock (L) to break free */
   diffLockTrapped: boolean;
-  /** True when bogging >= 85% with diffLock ON — requires sawing steering left/right ("لف يمين ويسار") to break free */
+  /** True when bogging >= 85% with diffLock ON — requires sawing steering left/right ("لف يمين ويسار") or rocking R/D to break free */
   needsSteerSaw: boolean;
+  /** Alternating reverse-forward ("رجوع وتقدم") rock-out momentum state when deeply bogged */
+  bogRockState: BogRockState;
   /** True when vehicle has tipped/flipped past the high roll threshold (press R to recover) */
   flipped: boolean;
   /** Decaying 0..1 collision bump intensity for feedback */
@@ -232,6 +249,14 @@ export function createInitialVehicleState(
     digging: false,
     diffLockTrapped: false,
     needsSteerSaw: false,
+    bogRockState: {
+      active: false,
+      rockMomentum: 0,
+      reversals: 0,
+      lastDir: 0,
+      singleGearSpinSec: 0,
+      surgeActive: false,
+    },
     flipped: false,
     collisionImpact: 0,
   };
@@ -249,16 +274,21 @@ export class VehiclePhysics {
   private weatherWindX = 0;
   private weatherWindZ = 0;
   private weatherBoggingDragBoost = 0;
+  private weatherWetness = 0;
   private accumulator = 0;
   private prevCompressions: WheelTuple<number> = [0, 0, 0, 0];
   private prevForwardSpeed = 0;
   private prevLateralSpeed = 0;
   private extremeRollExposure = 0;
-  /** Extra sinkage accumulated strictly from manual W+S wheelspin digging (0..0.10m) */
+  /** Extra sinkage accumulated from manual W+S digging or stubborn single-gear wheelspin (0..0.11m) */
   private manualDigDepth = 0;
   /** Tracks left/right steering alternation ("sawing") for deep-sand breakout */
   private lastSteerSign = 0;
   private steerSawEnergy = 0;
+  /** Timers for alternating reverse <-> forward ("رجوع وتقدم") rock-out window */
+  private rockWindowTimer = 0;
+  private rockDirHoldSec = 0;
+  private rockSurgeTimer = 0;
 
   constructor(
     config: Partial<VehicleConfig> = {},
@@ -299,11 +329,15 @@ export class VehiclePhysics {
     this.manualDigDepth = 0;
     this.lastSteerSign = 0;
     this.steerSawEnergy = 0;
+    this.rockWindowTimer = 0;
+    this.rockDirHoldSec = 0;
+    this.rockSurgeTimer = 0;
     this.externalForceX = 0;
     this.externalForceZ = 0;
     this.weatherWindX = 0;
     this.weatherWindZ = 0;
     this.weatherBoggingDragBoost = 0;
+    this.weatherWetness = 0;
   }
 
   /**
@@ -315,15 +349,21 @@ export class VehiclePhysics {
   }
 
   /**
-   * Injects directional dust-tornado crosswind force (world-space Newtons baseline) and
-   * peak-gust sand bogging drag boost (0..1.4) for the current frame.
+   * Injects directional dust-tornado crosswind force (world-space Newtons baseline),
+   * peak-gust sand bogging drag boost (0..1.4), and rain ground wetness (0..1 for slick mud-rut drag).
    */
-  public setWeatherEffects(windForceX: number, windForceZ: number, boggingDragBoost: number): void {
+  public setWeatherEffects(
+    windForceX: number,
+    windForceZ: number,
+    boggingDragBoost: number,
+    groundWetness = 0,
+  ): void {
     this.weatherWindX = Number.isFinite(windForceX) ? windForceX : 0;
     this.weatherWindZ = Number.isFinite(windForceZ) ? windForceZ : 0;
     this.weatherBoggingDragBoost = Number.isFinite(boggingDragBoost)
       ? clamp(boggingDragBoost, 0, 1.5)
       : 0;
+    this.weatherWetness = Number.isFinite(groundWetness) ? clamp(groundWetness, 0, 1) : 0;
   }
 
   /**
@@ -426,12 +466,13 @@ export class VehiclePhysics {
     const vLat = s.velocity.x * rightX + s.velocity.z * rightZ;
     const horizSpeed = Math.hypot(vFwd, vLat);
 
-    // 2. Smooth steering response (slightly reduced max angle at higher speed for stability)
+    // 2. Tighter steering-under-load response (heavier in deep sand, bogging, and locked 4x4)
     const prevSteerAngle = s.steerAngle;
-    const speedSteerScale = 1 / (1 + horizSpeed * 0.032);
-    const targetSteer = input.steer * cfg.maxSteerAngle * speedSteerScale;
-    // Diff-lock adds slight steering weight/resistance
-    const steerRate = s.diffLock ? 4.8 : 6.4;
+    const speedSteerScale = 1 / (1 + horizSpeed * 0.036);
+    const loadSteerDamp = 1 - clamp(s.bogging * 0.24, 0, 0.24);
+    const targetSteer = input.steer * cfg.maxSteerAngle * speedSteerScale * loadSteerDamp;
+    // Diff-lock and soft sand load add realistic steering weight/resistance
+    const steerRate = (s.diffLock ? 4.2 : 6.1) * (1 - s.bogging * 0.22);
     s.steerAngle += (targetSteer - s.steerAngle) * Math.min(1, steerRate * dt);
     if (Math.abs(input.steer) < 0.01 && Math.abs(s.steerAngle) < 0.002) {
       s.steerAngle = 0;
@@ -472,14 +513,16 @@ export class VehiclePhysics {
     // Decay collision impact feedback smoothly
     s.collisionImpact = Math.max(0, s.collisionImpact - 2.6 * dt);
 
-    // Low-PSI high-speed sidewall flex & tire overheating risk
+    // Low-PSI high-speed sidewall flex & tire overheating risk + 4x4 heavy-load heat trade-off
     const speedKmhCurrent = horizSpeed * 3.6;
     const lowPsiFactor = clamp((22 - s.tirePressure) / 12, 0, 1); // Active below 22 PSI
-    const highSpeedFactor = clamp((speedKmhCurrent - 42) / 38, 0, 1);
-    const heatRate = lowPsiFactor * highSpeedFactor * 0.42;
-    const coolRate = 0.14 + (1 - highSpeedFactor) * 0.12;
+    const highSpeedFactor = clamp((speedKmhCurrent - 40) / 36, 0, 1);
+    const lockedLoadHeat =
+      s.diffLock && s.bogging > 0.35 && activeDrivePedal ? 0.055 * s.bogging : 0;
+    const heatRate = lowPsiFactor * highSpeedFactor * 0.48 + lockedLoadHeat;
+    const coolRate = 0.13 + (1 - highSpeedFactor) * 0.11;
     s.tireHeat = clamp(s.tireHeat + (heatRate - coolRate) * dt, 0, 1);
-    s.sidewallWarning = lowPsiFactor > 0.25 && (speedKmhCurrent > 48 || s.tireHeat > 0.35);
+    s.sidewallWarning = lowPsiFactor > 0.25 && (speedKmhCurrent > 48 || s.tireHeat > 0.32);
 
     // Inside enclosed workshop bay: zero sand bogging, zero sinkage, solid concrete traction regardless of PSI
     const inWorkshopBay = isInsideWorkshopBay(s.position.x, s.position.z);
@@ -491,10 +534,10 @@ export class VehiclePhysics {
     const diggingActive = !inWorkshopBay && isDiggingInput && !s.flipped && Math.abs(vFwd) < 4.5;
     s.digging = diggingActive;
 
-    // Separate manual W+S digging depth from passive driving bogging, with a strict hard cap
-    const MAX_PASSIVE_SINK = 0.16; // Passive bogging never buries more than ~1/3 of tire radius
-    const MAX_MANUAL_DIG_EXTRA = 0.1; // W+S digging adds up to +0.10m -> hard total cap = 0.26m
-    const MAX_TOTAL_SINK = 0.26;
+    // Separate manual/wheelspin digging depth from passive driving bogging, with a strict hard chassis floor cap
+    const MAX_PASSIVE_SINK = 0.2; // Deeper soft-dune sinkage while keeping chassis rockers above sand
+    const MAX_MANUAL_DIG_EXTRA = 0.11; // W+S digging / stubborn single-gear spin adds up to +0.11m
+    const MAX_TOTAL_SINK = 0.28;
 
     if (inWorkshopBay) {
       this.manualDigDepth = 0;
@@ -560,9 +603,10 @@ export class VehiclePhysics {
       const isSolidSurface = inWorkshopBay || sample.softness <= 0.05;
       let targetSink = 0;
       if (!isSolidSurface) {
-        // Bounded passive sinkage (high PSI > 24 sinks noticeably more than low PSI, capped at MAX_PASSIVE_SINK)
-        const psiSinkScale = 0.014 + 0.075 * Math.pow(psiNorm, 1.35) + 0.048 * overPsi;
-        const passiveBogSink = s.bogging * (0.042 + 0.032 * psiNorm);
+        // Harsher sand sinkage on soft dunes & wet mud bowls (aired-down low PSI maintains strong flotation advantage)
+        const wetSinkMult = 1 + this.weatherWetness * 0.22;
+        const psiSinkScale = (0.015 + 0.095 * Math.pow(psiNorm, 1.38) + 0.062 * overPsi) * wetSinkMult;
+        const passiveBogSink = s.bogging * (0.056 + 0.042 * psiNorm);
         const passiveSink = clamp(
           psiSinkScale * sample.softness * (0.68 + 0.32 * loadFactor) + passiveBogSink,
           0,
@@ -870,34 +914,37 @@ export class VehiclePhysics {
       s.roll = clamp(s.roll + s.rollVel * dt, -1.95, 1.95);
     }
 
-    // 6. Sand slope, stronger bogging/trapping mechanics, diffLock recovery & forces
-    // Gravity component projected onto dune plane
+    // 6. Harsher Sand Bogging, RWD vs 4x4 Climbing, Wet-Mud Drag & Alternating Rock-Out Escape (R <-> D)
     const gravityFwd = -cfg.gravity * uphillSlope * cfg.mass;
     const gravityLat = -cfg.gravity * lateralSlope * cfg.mass;
+    const wetSand = this.weatherWetness;
 
-    // Traction grip factor from grounded wheel distribution & diffLock
+    // Traction grip factor from grounded wheel distribution & diffLock (4x4 vs RWD)
     const loadSum = s.wheelLoads[0] + s.wheelLoads[1] + s.wheelLoads[2] + s.wheelLoads[3];
     const minWheelLoad = Math.min(...s.wheelLoads);
     const maxWheelLoad = Math.max(...s.wheelLoads);
 
+    // Solid concrete workshop floor check: disable sand bogging & maintain crisp concrete traction regardless of PSI
+    const onSolidConcrete = inWorkshopBay || (groundedCount > 0 && avgSoftness <= 0.05);
+    const steepUphill = clamp((uphillSlope - 0.06) / 0.21, 0, 1);
+
     let tractionEfficiency: number;
     let recoveryBoost = 1.0;
     if (s.diffLock) {
-      tractionEfficiency = clamp(loadSum / 3.4, 0, 1.18);
-      // Strong low-range recovery torque when locked to break free from deep >= 85% bogging
-      recoveryBoost = 1.32 + 0.42 * s.bogging;
+      tractionEfficiency = clamp(loadSum / 3.25, 0, 1.22);
+      // Strong low-range 4x4 climbing pull & recovery torque when locked
+      recoveryBoost = 1.38 + 0.46 * s.bogging;
     } else {
-      const openDiffPenalty = clamp((maxWheelLoad - minWheelLoad) * 0.52, 0, 0.62);
-      tractionEfficiency = clamp((loadSum / 4.0) * (1 - openDiffPenalty), 0, 1.0);
+      const openDiffPenalty = clamp((maxWheelLoad - minWheelLoad) * 0.58, 0, 0.68);
+      // RWD (diffLock OFF) is noticeably harder on steep soft-sand inclines
+      const rwdSlopePenalty = onSolidConcrete ? 1.0 : 1 - steepUphill * avgSoftness * 0.24;
+      tractionEfficiency = clamp((loadSum / 4.0) * (1 - openDiffPenalty) * rwdSlopePenalty, 0, 1.0);
     }
 
-    // Solid concrete workshop floor check: disable sand bogging & maintain crisp concrete traction regardless of PSI
-    const onSolidConcrete = inWorkshopBay || (groundedCount > 0 && avgSoftness <= 0.05);
-
-    // Tire pressure sand grip: on concrete slab always full solid traction; on sand aired-down grips better
+    // Tire pressure sand grip: stronger air-down (تنسيم) floatation benefit on soft sand vs high-PSI slice-in
     const sandGripFromPsi = onSolidConcrete
       ? 1.12
-      : 0.54 + 0.68 * flotation - 0.14 * overPsi;
+      : (0.48 + 0.76 * flotation - 0.16 * overPsi) * (1 - wetSand * 0.11);
 
     // Determine drive command (cut drive power if flipped; hold in place when manually digging)
     const effectiveThrottle = s.flipped || diggingActive ? 0 : input.throttle;
@@ -915,34 +962,126 @@ export class VehiclePhysics {
     // High tire pressure (> 24 PSI) or slow/steep soft-dune climbing with diffLock off rapidly digs in
     // and saps traction until the player airs down (Q) and/or engages diffLock (L).
     // Holding W+S (diggingActive) manually churns the sand in place to rapidly build bogging & sinkage!
-    const steepUphill = clamp((uphillSlope - 0.075) / 0.22, 0, 1);
-    const lowMomentum = 1 - clamp(Math.abs(vFwd) / 13.0, 0, 1);
-    const highPsiSinkRisk = 0.24 + 1.2 * Math.pow(psiNorm, 1.15) + 0.92 * overPsi;
+    // 6b. Alternating Reverse-Forward Rock-Out ("رجوع وتقدم") Momentum Tracker when deeply bogged
+    const rock = s.bogRockState;
+    const rockThreshold = 0.62;
+    const isDeepForRock = !onSolidConcrete && !s.flipped && !diggingActive && s.bogging >= rockThreshold;
+    const commandedDir: -1 | 0 | 1 =
+      effectiveThrottle > 0.15 && effectiveReverse <= 0.05
+        ? 1
+        : effectiveReverse > 0.15 && effectiveThrottle <= 0.05
+          ? -1
+          : 0;
+
+    let singleGearDigExtra = 0;
+    let rockImpulseFwd = 0;
+
+    if (
+      onSolidConcrete ||
+      s.flipped ||
+      (!isDeepForRock && this.rockSurgeTimer <= 0 && rock.rockMomentum <= 0.02)
+    ) {
+      rock.active = false;
+      rock.rockMomentum = 0;
+      rock.reversals = 0;
+      rock.lastDir = 0;
+      rock.singleGearSpinSec = 0;
+      rock.surgeActive = false;
+      this.rockWindowTimer = 0;
+      this.rockDirHoldSec = 0;
+      this.rockSurgeTimer = 0;
+    } else {
+      rock.active = isDeepForRock || this.rockSurgeTimer > 0;
+      this.rockWindowTimer += dt;
+      if (this.rockSurgeTimer > 0) {
+        this.rockSurgeTimer = Math.max(0, this.rockSurgeTimer - dt);
+      }
+
+      if (commandedDir !== 0) {
+        if (rock.lastDir === 0) {
+          rock.lastDir = commandedDir;
+          this.rockDirHoldSec = dt;
+          this.rockWindowTimer = 0;
+        } else if (commandedDir !== rock.lastDir) {
+          const validRockSwitch = this.rockWindowTimer <= 4.5 && this.rockDirHoldSec >= 0.08;
+          rock.lastDir = commandedDir;
+          rock.singleGearSpinSec = 0;
+          this.rockDirHoldSec = dt;
+
+          if (validRockSwitch) {
+            rock.reversals = Math.min(6, rock.reversals + 1);
+            const setupBonus =
+              (flotation > 0.62 ? 1.24 : 1.0) * (s.diffLock ? 1.18 : 0.92);
+            rock.rockMomentum = clamp(rock.rockMomentum + 0.35 * setupBonus, 0, 1);
+            this.manualDigDepth = Math.max(0, this.manualDigDepth - 0.026);
+            rockImpulseFwd = commandedDir * (0.45 + 0.7 * rock.rockMomentum);
+            s.pitchVel = clamp(s.pitchVel + commandedDir * 0.24, -1.6, 1.6);
+
+            if (rock.reversals >= 2 && rock.rockMomentum >= 0.62) {
+              this.rockSurgeTimer = Math.max(this.rockSurgeTimer, 1.65);
+            }
+          }
+          this.rockWindowTimer = 0;
+        } else {
+          this.rockDirHoldSec += dt;
+          if (isDeepForRock && Math.abs(vFwd) < 2.1 && this.rockSurgeTimer <= 0) {
+            rock.singleGearSpinSec += dt;
+            if (rock.singleGearSpinSec > 0.85) {
+              const overSpin = clamp((rock.singleGearSpinSec - 0.85) / 2.2, 0.15, 1.0);
+              singleGearDigExtra =
+                (0.16 + 0.22 * avgSoftness) * (0.55 + 0.6 * psiNorm) * overSpin;
+              this.manualDigDepth = clamp(
+                this.manualDigDepth + 0.022 * avgSoftness * overSpin * dt,
+                0,
+                MAX_MANUAL_DIG_EXTRA,
+              );
+              s.tireHeat = clamp(s.tireHeat + 0.14 * overSpin * dt, 0, 1);
+              rock.rockMomentum = Math.max(0, rock.rockMomentum - 0.22 * dt);
+            }
+          } else if (Math.abs(vFwd) >= 2.1) {
+            rock.singleGearSpinSec = Math.max(0, rock.singleGearSpinSec - 1.5 * dt);
+          }
+        }
+      } else {
+        rock.singleGearSpinSec = Math.max(0, rock.singleGearSpinSec - 0.8 * dt);
+      }
+
+      if (this.rockWindowTimer > 5.0 && this.rockSurgeTimer <= 0) {
+        rock.reversals = 0;
+        rock.rockMomentum = Math.max(0, rock.rockMomentum - 0.35 * dt);
+      } else if (this.rockSurgeTimer <= 0) {
+        rock.rockMomentum = Math.max(0, rock.rockMomentum - 0.055 * dt);
+      }
+      rock.surgeActive = this.rockSurgeTimer > 0 && rock.rockMomentum >= 0.45;
+    }
+
+    const lowMomentum = 1 - clamp(Math.abs(vFwd) / 14.2, 0, 1);
+    const highPsiSinkRisk = 0.28 + 1.32 * Math.pow(psiNorm, 1.15) + 1.05 * overPsi;
     const wheelSpinEffort = Math.abs(driveCmd);
 
     let boggingBuild = 0;
     if (groundedCount > 0 && diggingActive) {
-      // Manual wheelspin sand-digging steadily buries the tires in sand
-      boggingBuild = (0.34 + 0.26 * avgSoftness) * (0.72 + 0.55 * psiNorm);
-    } else if (groundedCount > 0 && wheelSpinEffort > 0.12 && isForwardDrive) {
-      // Climbing soft sand slowly or at high PSI digs tires deeply into the dune
-      boggingBuild =
-        steepUphill * lowMomentum * avgSoftness * highPsiSinkRisk * wheelSpinEffort * 1.65;
+      boggingBuild = (0.38 + 0.28 * avgSoftness) * (0.72 + 0.58 * psiNorm);
+    } else if (groundedCount > 0 && wheelSpinEffort > 0.12) {
+      if (isForwardDrive) {
+        boggingBuild =
+          steepUphill * lowMomentum * avgSoftness * highPsiSinkRisk * wheelSpinEffort * 1.55;
 
-      // High pressure (> 24 PSI) on soft sand at low speed bogs even on gentler dune flanks
-      if (overPsi > 0.05 && avgSoftness > 0.54 && Math.abs(vFwd) < 7.5) {
-        const slowFactor = 1 - clamp(Math.abs(vFwd) / 7.5, 0, 1);
-        boggingBuild += overPsi * avgSoftness * slowFactor * wheelSpinEffort * 0.72;
+        if ((overPsi > 0.05 || !s.diffLock) && avgSoftness > 0.5 && Math.abs(vFwd) < 8.5) {
+          const slowFactor = 1 - clamp(Math.abs(vFwd) / 8.5, 0, 1);
+          const openRwdRisk = s.diffLock ? 0 : 0.18;
+          boggingBuild +=
+            (overPsi * 0.65 + openRwdRisk) * avgSoftness * slowFactor * wheelSpinEffort;
+        }
       }
 
-      // DiffLock strongly resists single-wheel digging and sand trapping
+      boggingBuild += singleGearDigExtra;
+
       if (s.diffLock) {
-        boggingBuild *= 0.38;
+        boggingBuild *= 0.36;
       }
-      // Peak dust_tornado gusts slightly increase soft-sand bogging buildup
-      if (this.weatherBoggingDragBoost > 0.01) {
-        boggingBuild *= 1 + this.weatherBoggingDragBoost * 0.16;
-      }
+      const weatherBogMult = 1 + this.weatherBoggingDragBoost * 0.18 + wetSand * 0.24;
+      boggingBuild *= weatherBogMult;
     }
 
     // Bogging recovery:
@@ -952,30 +1091,46 @@ export class VehiclePhysics {
     //   ("لف يمين ويسار") gives strong fresh-sand bite and works bogging down below 85% to break free!
     const wasDeepBogged = s.bogging >= 0.85;
     const deepLockedPhase = wasDeepBogged && s.diffLock && !diggingActive;
+    const stubbornSingleGear =
+      rock.active && !rock.surgeActive && rock.singleGearSpinSec > 0.85 && this.steerSawEnergy < 0.2;
 
-    const momentumRecovery = clamp((Math.abs(vFwd) - 6.0) / 8.0, 0, 1) * 0.62;
-    const downhillRecovery = uphillSlope < -0.05 ? 0.58 : 0;
+    const momentumRecovery = clamp((Math.abs(vFwd) - 6.5) / 8.0, 0, 1) * 0.58;
+    const downhillRecovery = uphillSlope < -0.05 ? 0.54 : 0;
+    const activeBreakoutSignal = Math.max(this.steerSawEnergy, rock.rockMomentum);
     const airedDownRecovery =
       deepLockedPhase
-        ? Math.max(0, flotation - 0.35) * (0.06 + 0.32 * this.steerSawEnergy)
-        : Math.max(0, flotation - 0.35) * 0.62;
+        ? Math.max(0, flotation - 0.35) * (0.04 + 0.36 * activeBreakoutSignal)
+        : stubbornSingleGear
+          ? Math.max(0, flotation - 0.35) * 0.08
+          : Math.max(0, flotation - 0.35) * 0.58;
     const diffLockRecovery =
       s.diffLock && wheelSpinEffort > 0.1
         ? deepLockedPhase
-          ? 0.045 + 0.68 * this.steerSawEnergy
-          : 0.56
+          ? 0.035 + 0.72 * activeBreakoutSignal
+          : stubbornSingleGear
+            ? 0.09
+            : 0.52
         : 0;
-    const idleRecovery = wheelSpinEffort < 0.08 && !diggingActive ? (wasDeepBogged ? 0.01 : 0.08) : 0;
+    const idleRecovery = wheelSpinEffort < 0.08 && !diggingActive ? (wasDeepBogged ? 0.008 : 0.065) : 0;
     const reverseEscapeRecovery =
       effectiveReverse > 0.1
         ? deepLockedPhase
-          ? 0.04 + 0.36 * this.steerSawEnergy
-          : uphillSlope > 0.04
-            ? 0.56
-            : 0.34
+          ? 0.03 + 0.42 * activeBreakoutSignal
+          : stubbornSingleGear
+            ? 0.05
+            : uphillSlope > 0.04
+              ? 0.52
+              : 0.28
         : 0;
     const steerSawRecovery =
-      s.diffLock && !diggingActive && wheelSpinEffort > 0.1 ? this.steerSawEnergy * 0.42 : 0;
+      s.diffLock && !diggingActive && wheelSpinEffort > 0.1 ? this.steerSawEnergy * 0.44 : 0;
+    const rockOutRecovery =
+      rock.active && wheelSpinEffort > 0.1 && rock.rockMomentum > 0.25
+        ? rock.rockMomentum *
+          (rock.surgeActive ? 0.88 : 0.48) *
+          (s.diffLock ? 1.25 : 0.82) *
+          (0.72 + 0.52 * flotation)
+        : 0;
 
     const boggingDecay =
       (momentumRecovery +
@@ -984,7 +1139,8 @@ export class VehiclePhysics {
         diffLockRecovery +
         idleRecovery +
         reverseEscapeRecovery +
-        steerSawRecovery) *
+        steerSawRecovery +
+        rockOutRecovery) *
       (diggingActive ? 0.08 : 1.0);
 
     if (onSolidConcrete) {
@@ -992,8 +1148,12 @@ export class VehiclePhysics {
       s.bogging = 0;
       s.diffLockTrapped = false;
       s.needsSteerSaw = false;
+      rock.active = false;
+      rock.rockMomentum = 0;
+      rock.reversals = 0;
+      rock.surgeActive = false;
     } else {
-      let nextBogging = clamp(s.bogging + (boggingBuild - boggingDecay * 0.52) * dt, 0, 1);
+      let nextBogging = clamp(s.bogging + (boggingBuild - boggingDecay * 0.5) * dt, 0, 1);
 
       // 85% Bogging Diff-Lock Trap Rule:
       // Once bogging >= 0.85 with open diff (diffLock OFF), airing down alone cannot drop bogging below 85%
@@ -1008,14 +1168,20 @@ export class VehiclePhysics {
     const diffLockTrapped = s.diffLockTrapped;
     const needsSteerSaw = s.needsSteerSaw;
 
-    // Engine / Drive force curve
-    const topSpeedMs = s.diffLock ? 21.5 : 30.5;
-    const speedRatio = clamp(Math.abs(vFwd) / topSpeedMs, 0, 1.15);
+    // Engine / Drive force curve (stronger air-down high-speed penalty on hardpack vs floatation on deep dunes)
+    const hardpackFactor = clamp(1 - avgSoftness * 1.15, 0, 1);
+    const lowPsiTopSpeedPenalty = lowPsiFactor * hardpackFactor * 3.8;
+    const topSpeedMs = (s.diffLock ? 21.0 : 30.5) - lowPsiTopSpeedPenalty;
+    const speedRatio = clamp(Math.abs(vFwd) / Math.max(14, topSpeedMs), 0, 1.15);
     const torqueCurve = clamp(1.12 - 0.78 * speedRatio * speedRatio, 0.12, 1.12);
 
     let driveForce = 0;
     if (groundedCount > 0 && !s.flipped) {
-      const sawBiteBoost = needsSteerSaw ? 1.0 + 0.36 * this.steerSawEnergy : 1.0;
+      const breakoutEnergy = Math.max(this.steerSawEnergy, rock.rockMomentum);
+      const breakoutBiteBoost =
+        needsSteerSaw || rock.active
+          ? 1.0 + 0.42 * breakoutEnergy + (rock.surgeActive ? 0.55 * rock.rockMomentum : 0)
+          : 1.0;
       if (effectiveThrottle > 0.02 && vFwd >= -0.8) {
         driveForce =
           effectiveThrottle *
@@ -1024,27 +1190,30 @@ export class VehiclePhysics {
           tractionEfficiency *
           sandGripFromPsi *
           recoveryBoost *
-          sawBiteBoost;
+          breakoutBiteBoost;
       } else if (effectiveReverse > 0.02 && vFwd <= 0.8) {
         driveForce =
           -effectiveReverse *
           cfg.maxReverseForce *
           tractionEfficiency *
           sandGripFromPsi *
-          (s.diffLock ? 1.28 : 1.0) *
-          sawBiteBoost;
+          (s.diffLock ? 1.32 : 1.0) *
+          breakoutBiteBoost;
       }
     }
 
-    // Traction scale:
-    // - >= 85% & diffLock OFF: trapped (0.04)
-    // - >= 85% & diffLock ON: heavily labored straight-line crawl (0.20) rising with left-right steering sawing (up to 0.68)
-    // - < 85%: smooth progressive recovery
+    const rockBreakoutSignal = Math.max(this.steerSawEnergy, rock.rockMomentum);
     const boggingThrustScale = diffLockTrapped
       ? 0.04
       : needsSteerSaw
-        ? 0.2 + 0.48 * this.steerSawEnergy
-        : 1 - s.bogging * (s.diffLock ? 0.34 : 0.88);
+        ? 0.16 + 0.58 * rockBreakoutSignal + (rock.surgeActive ? 0.24 : 0)
+        : clamp(
+            1 -
+              s.bogging * (s.diffLock ? 0.36 : 0.9) +
+              (rock.surgeActive ? 0.38 * rock.rockMomentum : 0),
+            0.12,
+            1.25,
+          );
     driveForce *= boggingThrustScale;
 
     // Braking force (Spacebar, opposing pedal, holding in place while digging, or flipped friction)
@@ -1066,16 +1235,18 @@ export class VehiclePhysics {
 
     // Sand rolling resistance + deep sinkage plowing drag + heavy bogging trapping drag
     // Inside concrete workshop bay: low paved-concrete rolling resistance and zero bogging/sink drag
-    const stormSandDragMult = onSolidConcrete ? 1.0 : 1.0 + this.weatherBoggingDragBoost * 0.2;
+    const stormSandDragMult = onSolidConcrete
+      ? 1.0
+      : 1.0 + this.weatherBoggingDragBoost * 0.22 + wetSand * 0.26;
     const sandRollingCoeff = onSolidConcrete
       ? 0.022
-      : (0.042 +
-          avgSoftness * (0.045 + 0.19 * Math.pow(psiNorm, 1.25) + 0.14 * overPsi) +
-          avgSink * 0.72) *
+      : (0.048 +
+          avgSoftness * (0.068 + 0.23 * Math.pow(psiNorm, 1.25) + 0.18 * overPsi) +
+          avgSink * 0.88) *
         stormSandDragMult;
     const boggingDragCoeff = onSolidConcrete
       ? 0
-      : s.bogging * (0.52 + 0.46 * psiNorm + 0.34 * overPsi) * stormSandDragMult;
+      : s.bogging * (0.62 + 0.52 * psiNorm + 0.38 * overPsi) * stormSandDragMult;
     const rollingDrag =
       groundedCount > 0
         ? -Math.sign(vFwd) *
@@ -1085,9 +1256,9 @@ export class VehiclePhysics {
           (sandRollingCoeff + boggingDragCoeff)
         : 0;
 
-    // Extra quadratic plowing & aerodynamic drag
-    const flexDrag = lowPsiFactor * 0.45;
-    const aeroAndPlowDrag = -(0.65 + avgSink * 7.5 + flexDrag) * vFwd * Math.abs(vFwd);
+    // Extra quadratic plowing & aerodynamic drag (low-PSI hardpack flex drag)
+    const flexDrag = lowPsiFactor * (0.52 + hardpackFactor * 0.32);
+    const aeroAndPlowDrag = -(0.68 + avgSink * 8.4 + flexDrag) * vFwd * Math.abs(vFwd);
 
     // Directional dust_tornado crosswind force:
     // Stronger on lighter/taller builds, dampened by diffLock and aired-down low tire pressure,
@@ -1120,15 +1291,24 @@ export class VehiclePhysics {
       extFwdForce +
       windFwdForce;
 
-    // Lateral tire grip on sand with real Coulomb static friction (stiction) so parked rig NEVER drifts right!
-    const sidewallSquirm = lowPsiFactor * highSpeedFactor * 0.32;
+    // Lateral tire grip on sand (slicker when wet during مطر) with real Coulomb stiction so parked rig NEVER drifts right!
+    const sidewallSquirm = lowPsiFactor * highSpeedFactor * 0.36;
+    const wetSlickScale = onSolidConcrete ? 1.0 : 1 - wetSand * 0.18;
     const lateralGrip =
       groundedCount > 0
-        ? cfg.mass * (5.2 - 1.75 * avgSoftness) * (1 - sidewallSquirm) * clamp(loadSum / 3.8, 0.22, 1.1)
+        ? cfg.mass *
+          (5.2 - 1.85 * avgSoftness) *
+          (1 - sidewallSquirm) *
+          wetSlickScale *
+          clamp(loadSum / 3.8, 0.22, 1.1)
         : 0;
     const handbrakeDriftScale = input.brake ? 0.38 : 1.0;
     const maxLatFriction =
-      cfg.mass * cfg.gravity * (0.66 + 0.18 * flotation - 0.1 * avgSoftness) * handbrakeDriftScale;
+      cfg.mass *
+      cfg.gravity *
+      (0.66 + 0.18 * flotation - 0.12 * avgSoftness) *
+      wetSlickScale *
+      handbrakeDriftScale;
 
     const flexWobbleForce =
       s.sidewallWarning && groundedCount > 0 && !s.flipped
@@ -1163,8 +1343,8 @@ export class VehiclePhysics {
         effectiveWindLat;
     }
 
-    // Integrate horizontal velocity in local frame, then transform back to world XZ
-    let newVFwd = vFwd + (totalFwdForce / cfg.mass) * dt;
+    // Integrate horizontal velocity in local frame (plus crisp rock-out ramp kick on clean R <-> D switch)
+    let newVFwd = vFwd + (totalFwdForce / cfg.mass) * dt + (diffLockTrapped ? 0 : rockImpulseFwd);
     let newVLat =
       groundedCount >= 2 && Math.abs(vLat) < 0.22 && totalLatForce === 0
         ? 0
@@ -1176,18 +1356,27 @@ export class VehiclePhysics {
       newVLat *= Math.exp(-10.0 * dt);
     } else if (diffLockTrapped && groundedCount > 0) {
       // Trapped in deep sand with open diff: allow only tiny futile wiggle until diffLock (L) is engaged
-      newVFwd = clamp(newVFwd * Math.exp(-11.0 * dt), -0.35, 0.35);
+      newVFwd = clamp(newVFwd * Math.exp(-11.0 * dt), -0.32, 0.32);
       newVLat *= Math.exp(-10.0 * dt);
     } else if (needsSteerSaw && groundedCount > 0) {
-      // Labored heavy sand crawl: straight throttle alone barely inches forward; sawing left/right steadily frees the rig
-      const maxCrawlMs = 0.75 + 2.6 * this.steerSawEnergy;
-      newVFwd = clamp(newVFwd * Math.exp(-(4.2 - 2.6 * this.steerSawEnergy) * dt), -maxCrawlMs, maxCrawlMs);
+      // Labored heavy sand crawl: single-gear throttle barely inches forward; rocking R <-> D or sawing A/D frees the rig!
+      const breakoutEnergy = Math.max(this.steerSawEnergy, rock.rockMomentum);
+      const maxCrawlMs = 0.65 + 3.2 * breakoutEnergy + (rock.surgeActive ? 1.8 : 0);
+      const dragDecay = Math.max(0.8, 4.4 - 3.1 * breakoutEnergy);
+      newVFwd = clamp(newVFwd * Math.exp(-dragDecay * dt), -maxCrawlMs, maxCrawlMs);
+    } else if (stubbornSingleGear && groundedCount > 0) {
+      // Stubborn continuous single-gear throttle in deep bog (>= 62%) allows only tiny micro-shifts until rocking R <-> D
+      newVFwd = clamp(newVFwd * Math.exp(-6.5 * dt), -0.85, 0.85);
     }
 
-    // Subtle crosswind body-roll nudge during peak dust_tornado gusts (clamped safely below flip threshold)
-    if (!s.flipped && !inWorkshopBay && Math.abs(windLatForce) > 250) {
-      const windRollNudge = clamp((-windLatForce / Math.max(900, cfg.mass)) * cfg.cogHeight * 0.04, -0.06, 0.06);
-      s.roll = clamp(s.roll + windRollNudge * dt * 3.0, -0.36, 0.36);
+    // Subtle crosswind & tornado gust body-roll + torque-steer yaw feedback (clamped safely below flip threshold)
+    if (!s.flipped && !inWorkshopBay && Math.abs(windLatForce) > 200) {
+      const windRollNudge = clamp(
+        (-windLatForce / Math.max(900, cfg.mass)) * cfg.cogHeight * 0.055,
+        -0.085,
+        0.085,
+      );
+      s.roll = clamp(s.roll + windRollNudge * dt * 3.4, -0.36, 0.36);
     }
 
     // Clean stationary parking hold when idle/parked on flat or mild slopes (zero phantom creep or rightward drift)
@@ -1213,19 +1402,31 @@ export class VehiclePhysics {
       newVFwd = 0;
     }
 
-    // 7. Yaw / Steering kinematics (bicycle model blended with sand drift)
+    // 7. Yaw / Steering kinematics (bicycle model blended with sand drift, load torque-steer & crosswind push)
     const wheelbase = Math.abs(cfg.frontAxleZ) + Math.abs(cfg.rearAxleZ);
-    const diffLockTurnPenalty = s.diffLock ? 0.78 : 1.0;
-    const bogTurnPenalty = 1 - s.bogging * 0.45;
+    const diffLockTurnPenalty = s.diffLock ? 0.74 : 1.0;
+    const bogTurnPenalty = 1 - s.bogging * 0.48;
     const groundedFactor = groundedCount / 4;
+
+    const loadImbalance = (s.wheelLoads[0] - s.wheelLoads[1]) * (s.diffLock ? 0.14 : 0.05);
+    const torqueSteerYaw =
+      groundedCount >= 2 && Math.abs(newVFwd) > 0.6 && wheelSpinEffort > 0.25 && !onSolidConcrete
+        ? clamp(loadImbalance * wheelSpinEffort * avgSoftness, -0.18, 0.18)
+        : 0;
+    const windYawNudge =
+      !inWorkshopBay && Math.abs(newVFwd) > 0.8 && Math.abs(windLatForce) > 450
+        ? clamp((-windLatForce / Math.max(900, cfg.mass)) * 0.06, -0.14, 0.14)
+        : 0;
 
     const targetYawRate =
       groundedCount > 0
         ? (newVFwd / wheelbase) *
-          Math.tan(s.steerAngle) *
-          diffLockTurnPenalty *
-          bogTurnPenalty *
-          (input.brake ? 1.35 : 1.0)
+            Math.tan(s.steerAngle) *
+            diffLockTurnPenalty *
+            bogTurnPenalty *
+            (input.brake ? 1.35 : 1.0) +
+          torqueSteerYaw +
+          windYawNudge
         : 0;
 
     // Smooth yaw response so sand sliding feels weighty and controllable (zero phantom yaw when parked)

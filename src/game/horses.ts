@@ -41,7 +41,7 @@ export interface HorseHudState {
   nearbyHorseNameAr: string;
   nearbyHorseDistM: number;
   nearbyHorseOccupiedByRemote: boolean;
-  /** Distance & relative heading arrow to the Desert Stable landmark ("إسطبل الخيول") */
+  /** Distance & relative heading arrow to the Desert Stable landmark ("مهبط الوحي") */
   stableDistanceM: number;
   stableRelativeAngleRad: number;
   toastMessage: string | null;
@@ -2211,7 +2211,7 @@ export class DesertHorseSystem {
           escapeX = dxV / dV;
           escapeZ = dzV / dV;
 
-          // Blend toward "إسطبل الخيول" shelter when the stable lies safely away from the vortex
+          // Blend toward "مهبط الوحي" shelter when the stable lies safely away from the vortex
           const stableDistFromVortex = Math.hypot(
             STABLE_ZONE.x - vortexPos.x,
             STABLE_ZONE.z - vortexPos.z,
