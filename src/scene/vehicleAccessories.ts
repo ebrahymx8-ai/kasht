@@ -24,7 +24,10 @@ export function createDefaultAccessoryState(): VehicleAccessoryState {
 }
 
 export interface SplitWheelCorner {
+  /** Tire, alloy rim, spokes, lug bolts & center-cap meshes that spin & steer together */
   meshes: THREE.Mesh[];
+  /** Brake caliper/rotor meshes that steer & travel with hub suspension without spinning */
+  caliperMeshes: THREE.Mesh[];
   center: THREE.Vector3;
   box: THREE.Box3;
 }
@@ -65,7 +68,7 @@ export function splitMergedGlbWheelsIntoFourCorners(
     return parts.join(' ').toLowerCase();
   };
 
-  const candidateMeshes: THREE.Mesh[] = [];
+  const candidateMeshes: Array<{ mesh: THREE.Mesh; isCaliper: boolean }> = [];
   const tmpMeshBox = new THREE.Box3();
   const tmpMeshCenter = new THREE.Vector3();
   const tmpMeshSize = new THREE.Vector3();
@@ -74,17 +77,16 @@ export function splitMergedGlbWheelsIntoFourCorners(
     if (!(node instanceof THREE.Mesh) || !node.visible) return;
     const name = node.name.toLowerCase();
     const chain = getAncestorChain(node);
+    // Use word-boundary matching for `fender` so `23defender` is NEVER mistakenly excluded!
     if (
       chain.includes('spare') ||
       chain.includes('steering') ||
       chain.includes('arch') ||
-      chain.includes('fender') ||
+      /(?:^|[^a-z])fender(?:[^a-z]|$)/i.test(chain) ||
       chain.includes('bodypaint') ||
       chain.includes('bumper') ||
       chain.includes('door') ||
       chain.includes('window') ||
-      chain.includes('caliper') ||
-      chain.includes('calliper') ||
       chain.includes('mudflap') ||
       chain.includes('bonnet') ||
       chain.includes('shadow') ||
@@ -96,7 +98,15 @@ export function splitMergedGlbWheelsIntoFourCorners(
       return;
     }
 
-    const insideWheelAssembly = /20-?inch|diamond\s*turned|style\s*5095|wheel1a|3dwheel/i.test(chain);
+    const mats = Array.isArray(node.material) ? node.material : [node.material];
+    const isCaliper =
+      chain.includes('caliper') ||
+      chain.includes('calliper') ||
+      mats.some((m) => /caliper|calliper/i.test(m.name));
+
+    // GLTFLoader sanitizes spaces to underscores (`20-inch_Style_5095,_Gloss_Dark_Grey,_Diamond_Turned_77`)
+    const insideWheelAssembly =
+      /20-?inch|diamond[\s_]*turned|style[\s_]*5095|wheel1a|3dwheel/i.test(chain);
     const nameMatches =
       /^(?:tyre|tire|blk_rim|wheel_rim)[_\-\s]?\d*$/i.test(node.name) ||
       /^\[?wheel[_\-\s]?[a-z0-9\]_]*$/i.test(node.name) ||
@@ -104,23 +114,20 @@ export function splitMergedGlbWheelsIntoFourCorners(
       /(?:_|^)(?:wheel\d*[a-z]?|3dwheel\d*[a-z]?|tire\d*|tyre\d*|rim\d*)(?:_|$)/i.test(name) ||
       insideWheelAssembly;
 
-    const mats = Array.isArray(node.material) ? node.material : [node.material];
     const matMatches = mats.some((m) => {
       const mn = m.name.toLowerCase();
-      if (
-        mn.includes('caliper') ||
-        mn.includes('calliper') ||
-        mn.includes('steering') ||
-        mn.includes('spare') ||
-        mn.includes('arch') ||
-        mn.includes('shadow')
-      ) {
+      if (mn.includes('steering') || mn.includes('spare') || mn.includes('arch') || mn.includes('shadow')) {
         return false;
       }
-      if (insideWheelAssembly && /^(?:tyre|tyre_0|tire|wheel_rim|blk_rim|crome|chrome|bolt|badge)$/i.test(mn)) {
+      if (
+        insideWheelAssembly &&
+        /^(?:tyre|tyre_0|tire|wheel_rim|blk_rim|crome|chrome|bolt|badge|caliper|calliper)$/i.test(mn)
+      ) {
         return true;
       }
-      return /(?:3dwheel|wheel\d*[a-z]?|tyrewall|tire|tyre|blk_rim|wheel_rim|rimmi)/i.test(mn);
+      return /(?:3dwheel|wheel\d*[a-z]?|tyrewall|tire|tyre|blk_rim|wheel_rim|rimmi|caliper|calliper)/i.test(
+        mn,
+      );
     });
 
     if (!nameMatches && !matMatches) return;
@@ -146,12 +153,13 @@ export function splitMergedGlbWheelsIntoFourCorners(
       }
     }
 
-    candidateMeshes.push(node);
+    candidateMeshes.push({ mesh: node, isCaliper });
   });
 
   if (candidateMeshes.length === 0) return null;
 
   const cornerMeshes: [THREE.Mesh[], THREE.Mesh[], THREE.Mesh[], THREE.Mesh[]] = [[], [], [], []];
+  const cornerCalipers: [THREE.Mesh[], THREE.Mesh[], THREE.Mesh[], THREE.Mesh[]] = [[], [], [], []];
   const cornerBoxes: [THREE.Box3, THREE.Box3, THREE.Box3, THREE.Box3] = [
     new THREE.Box3(),
     new THREE.Box3(),
@@ -173,7 +181,7 @@ export function splitMergedGlbWheelsIntoFourCorners(
   const maxDrivingWheelY = carBounds.min.y + carSize.y * 0.56;
   const maxDrivingWheelZ = carBounds.max.z - carSize.z * 0.08;
 
-  for (const srcMesh of candidateMeshes) {
+  for (const { mesh: srcMesh, isCaliper } of candidateMeshes) {
     const srcGeo = srcMesh.geometry;
     const posAttr = srcGeo.getAttribute('position');
     if (!posAttr || posAttr.count < 3) continue;
@@ -186,14 +194,12 @@ export function splitMergedGlbWheelsIntoFourCorners(
     const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
     if (triCount === 0) continue;
 
-    // Preserve multi-material groups if present by mapping triangle index -> materialIndex
     const groups =
       srcGeo.groups && srcGeo.groups.length > 0
         ? srcGeo.groups
         : [{ start: 0, count: triCount * 3, materialIndex: 0 }];
 
     type TriBucket = { pos: number[]; norm: number[]; uv: number[] };
-    // Bucket triangles per [quadrant 0..3][materialIndex] + static remainder (tailgate spare rim/bolts/badge)
     const buckets: Array<Map<number, TriBucket>> = [
       new Map(),
       new Map(),
@@ -261,9 +267,12 @@ export function splitMergedGlbWheelsIntoFourCorners(
         const isRight = cx >= carCenter.x;
         const qi = (isRear ? 2 : 0) + (isRight ? 1 : 0);
         pushTriangle(buckets[qi], matIdx, i0, i1, i2);
-        cornerBoxes[qi].expandByPoint(vA);
-        cornerBoxes[qi].expandByPoint(vB);
-        cornerBoxes[qi].expandByPoint(vC);
+        // Compute exact rolling pivot center strictly from the spinning tire+rim (not off-center calipers!)
+        if (!isCaliper) {
+          cornerBoxes[qi].expandByPoint(vA);
+          cornerBoxes[qi].expandByPoint(vB);
+          cornerBoxes[qi].expandByPoint(vC);
+        }
       }
     }
 
@@ -296,9 +305,17 @@ export function splitMergedGlbWheelsIntoFourCorners(
 
     for (let qi = 0; qi < 4; qi++) {
       for (const [matIdx, data] of buckets[qi].entries()) {
-        const slicedMesh = buildMeshFromBucket(data, matIdx, `corner_${qi}`);
+        const slicedMesh = buildMeshFromBucket(
+          data,
+          matIdx,
+          isCaliper ? `caliper_${qi}` : `corner_${qi}`,
+        );
         if (!slicedMesh) continue;
-        cornerMeshes[qi].push(slicedMesh);
+        if (isCaliper) {
+          cornerCalipers[qi].push(slicedMesh);
+        } else {
+          cornerMeshes[qi].push(slicedMesh);
+        }
         createdAnyForMesh = true;
       }
     }
@@ -317,9 +334,10 @@ export function splitMergedGlbWheelsIntoFourCorners(
 
   // Validate all 4 corners have valid original wheel geometry & proper axle/track separation
   const rollback = (): null => {
-    for (const m of candidateMeshes) m.visible = true;
+    for (const c of candidateMeshes) c.mesh.visible = true;
     for (let k = 0; k < 4; k++) {
       for (const sm of cornerMeshes[k]) sm.geometry.dispose();
+      for (const cm of cornerCalipers[k]) cm.geometry.dispose();
     }
     for (const sm of staticMeshes) sm.geometry.dispose();
     return null;
@@ -335,6 +353,7 @@ export function splitMergedGlbWheelsIntoFourCorners(
   for (let qi = 0; qi < 4; qi++) {
     corners.push({
       meshes: cornerMeshes[qi],
+      caliperMeshes: cornerCalipers[qi],
       center: cornerBoxes[qi].getCenter(new THREE.Vector3()),
       box: cornerBoxes[qi],
     });

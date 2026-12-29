@@ -659,64 +659,7 @@ function findFourUnifiedWheelClusters(
   return clusters;
 }
 
-/**
- * Hides any baked-in merged/static wheel, tire, or rim meshes on GLBs without 4 separate wheel
- * nodes (e.g. Defender 130, 2021 RAM 1500 TRX `polySurface*_Wheel1A_*`) and returns their exact
- * measured bounds so 4 clean unified runtime wheel assemblies align 1:1 with zero duplicate layers.
- */
-function hideMergedWheelMeshes(model: THREE.Object3D): THREE.Box3 | null {
-  const mergedBounds = new THREE.Box3();
-  let foundAny = false;
-  model.updateMatrixWorld(true);
-
-  model.traverse((node) => {
-    if (!node.visible) return;
-    const name = node.name.toLowerCase();
-    if (
-      name.includes('spare') ||
-      name.includes('steering') ||
-      name.includes('arch') ||
-      name.includes('fender') ||
-      name.includes('body') ||
-      name.includes('bumper') ||
-      name.includes('door') ||
-      name.includes('window') ||
-      name.includes('caliper') ||
-      name.includes('calliper')
-    ) {
-      return;
-    }
-
-    const nameMatchesWheel =
-      /^(?:tyre|tire|blk_rim|wheel_rim)[_\-\s]?\d*$/i.test(node.name) ||
-      /^\[?wheel[_\-\s]?[a-z0-9\]_]*$/i.test(node.name) ||
-      /^hub_(?:lf|rf|lr|rr)/i.test(node.name) ||
-      /(?:_|^)(?:wheel\d*[a-z]?|3dwheel\d*[a-z]?|tire\d*|tyre\d*)(?:_|$)/i.test(name);
-
-    let matMatchesWheel = false;
-    if (node instanceof THREE.Mesh) {
-      const mats = Array.isArray(node.material) ? node.material : [node.material];
-      matMatchesWheel = mats.some((m) => {
-        const mn = m.name.toLowerCase();
-        if (mn.includes('caliper') || mn.includes('calliper') || mn.includes('steering') || mn.includes('spare')) {
-          return false;
-        }
-        return /(?:3dwheel|wheel\d*[a-z]?|tyrewall|tire|tyre)/i.test(mn);
-      });
-    }
-
-    if (!nameMatchesWheel && !matMatchesWheel) return;
-
-    const box = new THREE.Box3().setFromObject(node);
-    if (!box.isEmpty()) {
-      mergedBounds.union(box);
-      foundAny = true;
-    }
-    node.visible = false;
-  });
-
-  return foundAny ? mergedBounds : null;
-}
+// Legacy hideMergedWheelMeshes removed: loaded GLBs always use single-source GLB wheels (never stacked procedural wheels).
 
 export function createOffroadRig(
   config: VehicleConfig,
@@ -1299,6 +1242,11 @@ export function createOffroadRig(
               slicedMesh.geometry.translate(-sc.center.x, -sc.center.y, -sc.center.z);
               spinPivot.add(slicedMesh);
             }
+            for (const caliperMesh of sc.caliperMeshes) {
+              // Keep brake calipers/rotors attached to steerPivot (steers & rides with hub suspension, does not spin!)
+              caliperMesh.geometry.translate(-sc.center.x, -sc.center.y, -sc.center.z);
+              steerPivot.add(caliperMesh);
+            }
 
             boundSplit[i] = {
               hubGroup,
@@ -1315,50 +1263,8 @@ export function createOffroadRig(
           }
           glbWheels = boundSplit;
         } else {
-          // Last-resort fallback only if a GLB genuinely has zero wheel meshes at all
-          const mergedWheelBox = hideMergedWheelMeshes(model);
-          const halfTrack = mergedWheelBox
-            ? Math.max(0.76, Math.min(1.12, (mergedWheelBox.max.x - mergedWheelBox.min.x) * 0.5 - 0.17))
-            : config.halfTrack;
-          const wheelRadius = mergedWheelBox
-            ? Math.max(0.38, Math.min(0.47, (mergedWheelBox.max.y - mergedWheelBox.min.y) * 0.5))
-            : config.wheelRadius;
-          const frontZ = mergedWheelBox ? mergedWheelBox.min.z + wheelRadius : config.frontAxleZ;
-          const rearZ = mergedWheelBox ? mergedWheelBox.max.z - wheelRadius : config.rearAxleZ;
-          const hubY = groundContactY + wheelRadius;
-
-          const cornerPositions: Array<[number, number]> = [
-            [-halfTrack, frontZ],
-            [halfTrack, frontZ],
-            [-halfTrack, rearZ],
-            [halfTrack, rearZ],
-          ];
-          const fallbackBound: (GlbWheelVisual | null)[] = [null, null, null, null];
-          for (let i = 0; i < 4; i++) {
-            const [wx, wz] = cornerPositions[i];
-            const hubGroup = new THREE.Group();
-            hubGroup.position.set(wx, hubY, wz);
-            stagedGroup.add(hubGroup);
-
-            const steerPivot = new THREE.Group();
-            hubGroup.add(steerPivot);
-
-            const spinPivot = new THREE.Group();
-            steerPivot.add(spinPivot);
-
-            const wheelMesh = buildOffroadWheel(wheelRadius, 0.34, wheelMats);
-            spinPivot.add(wheelMesh);
-
-            fallbackBound[i] = {
-              hubGroup,
-              steerPivot,
-              spinPivot,
-              baseHubY: hubY,
-              wheelRadius,
-              isFront: i < 2,
-            };
-          }
-          glbWheels = fallbackBound;
+          // NEVER stack procedural/replacement wheels on top of a loaded GLB; preserve original GLB wheels intact!
+          glbWheels = null;
         }
       }
 

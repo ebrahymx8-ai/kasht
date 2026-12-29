@@ -418,8 +418,9 @@ export function mountSaudiLicensePlates(
     polygonOffsetUnits: -2,
   });
 
-  // Body-colored patch covers any baked/atlas stock plate recess cleanly behind our Saudi plate
-  const patchGeo = new THREE.BoxGeometry(plateW + 0.09, plateH + 0.055, 0.008);
+  // Subtle backing patch strictly matching the plate frame footprint (never an oversized flat beige slab
+  // protruding onto dark bumpers or tailgates like Defender 130!)
+  const patchGeo = new THREE.BoxGeometry(plateW + 0.026, plateH + 0.02, 0.008);
   const backingGeo = new THREE.BoxGeometry(plateW + 0.022, plateH + 0.018, frameDepth);
   const faceGeo = new THREE.PlaneGeometry(plateW, plateH);
 

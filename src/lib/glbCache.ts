@@ -72,11 +72,22 @@ export function loadCachedGltf(modelPath: string): Promise<CachedGltfAsset | nul
                             matNameLower,
                           ) ||
                           (mat.transparent && mat.opacity < 0.95);
-                        const isChromeLike =
-                          (mat.userData.origMetalness >= 0.85 && mat.userData.origRoughness <= 0.25) ||
-                          /chrome|crome|crom|grille|grill|radiator|mirror|side_mirror|emblem|badge|logo|toyota|vxr|gxr|trd|trim|molding|moulding|roof_rail|roofbar|handle|bumper_trim|chrome_line/i.test(
+                        const origLum =
+                          mat.color.r * 0.299 + mat.color.g * 0.587 + mat.color.b * 0.114;
+                        const isDarkOrAccessoryMat =
+                          /(?:^|[\s_-])(?:blk|black|dark|hole|matte|roofbar|defender_logo|crome_matte)(?:$|[\s_-])/i.test(
                             matNameLower,
-                          );
+                          ) ||
+                          /carrier|ladder|20-?inch|style[\s_]*5095/i.test(
+                            `${node.name} ${node.parent?.name ?? ''} ${node.parent?.parent?.name ?? ''}`,
+                          ) ||
+                          origLum < 0.22;
+                        const isChromeLike =
+                          !isDarkOrAccessoryMat &&
+                          ((mat.userData.origMetalness >= 0.85 && mat.userData.origRoughness <= 0.25) ||
+                            /chrome|crome|crom|grille|grill|radiator|mirror|side_mirror|emblem|badge|logo|toyota|vxr|gxr|trd|trim|molding|moulding|roof_rail|handle|bumper_trim|chrome_line/i.test(
+                              matNameLower,
+                            ));
 
                         if (isCabinWindowGlass) {
                           // Smoked translucent cabin glass so seated occupants are clearly visible inside
@@ -490,7 +501,7 @@ export function applyVehicleCustomization(
       //    roof rack, side ladder, side gear carrier, matte black Defender lettering & wheel-rim chrome spokes).
       const origLum = origColor.r * 0.299 + origColor.g * 0.587 + origColor.b * 0.114;
       const isDarkOrMatteAccessory =
-        /\bblk|black|dark|hole|matte|gear|carrier|ladder|roofbar|defender_logo|20-?inch|style\s*5095/i.test(
+        /(?:blk|black|dark|hole|matte|gear|carrier|ladder|roofbar|defender_logo|20-?inch|style[\s_]*5095)/i.test(
           `${mat.name} ${nodeChain}`,
         ) || origLum < 0.22;
       const isChromeLike =
