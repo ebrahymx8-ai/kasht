@@ -378,6 +378,8 @@ function makeSyntheticVehicleState(
     wheelSpins: [wheelSpin, wheelSpin, wheelSpin, wheelSpin],
     wheelAngularVel: [0, 0, 0, 0],
     wheelSlip: [0, 0, 0, 0],
+    wheelDriven: [false, false, true, true],
+    throttleInput: 0,
     wheelSinks: [0, 0, 0, 0],
     wheelContacts: [mkContact(), mkContact(), mkContact(), mkContact()],
     tirePressure: 25,

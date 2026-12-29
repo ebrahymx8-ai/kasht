@@ -73,10 +73,19 @@ interface SandChunkParticle {
   vrx: number;
   vry: number;
   baseScale: number;
+  /** True for denser desert gravel/pebble stones (bouncier, tighter aspect) vs soft sand clods */
+  isStone: boolean;
   age: number;
   maxAge: number;
   active: boolean;
 }
+
+const PEBBLE_PALETTE = [
+  new THREE.Color('#7c6753'),
+  new THREE.Color('#645446'),
+  new THREE.Color('#967c62'),
+  new THREE.Color('#84705c'),
+];
 
 /**
  * Combined dynamic wheel sand spray (`InstancedMesh` chunk pool with gravity & terrain clamping)
@@ -172,6 +181,7 @@ export class SandDustSystem {
         vrx: 0,
         vry: 0,
         baseScale: 1,
+        isStone: false,
         age: 0,
         maxAge: 1,
         active: false,
@@ -222,34 +232,49 @@ export class SandDustSystem {
     const latVel = state.velocity.x * rightX + state.velocity.z * rightZ;
     const driftFactor = clamp(Math.abs(latVel) / 6.5, 0, 1);
     const driftSign = Math.sign(latVel);
-    // Stronger roost spray when diffLock is engaged in soft/deep sand
-    const diffLockSandBoost = state.diffLock ? 1.0 + clamp(state.bogging * 0.85, 0.2, 0.75) : 1.0;
+    const throttleEffort = clamp(state.throttleInput, 0, 1);
+    const is4wd = state.diffLock;
+    // Stronger roost spray when diffLock (4x4) is engaged in soft/deep sand
+    const diffLockSandBoost = is4wd ? 1.0 + clamp(state.bogging * 0.85, 0.2, 0.75) : 1.0;
 
-    // 1. Spawn soft fading dust puffs (heavier behind rear tires & during digging/drifting)
-    const emitRate = (state.digging ? 42 : 24 + driftFactor * 16) * (state.diffLock ? 1.15 : 1.0);
+    // 1. Spawn soft fading dust puffs:
+    //    - Diff OFF (RWD): strictly from rear wheels [2, 3], scaled by rear slip & throttle
+    //    - Diff ON  (4x4): from all 4 wheels [0, 1, 2, 3] proportional to per-wheel slip & throttle
+    const emitRate =
+      (state.digging ? 42 : 22 + throttleEffort * 8 + driftFactor * 16) * (is4wd ? 1.25 : 1.0);
     this.spawnAccum += safeDt * emitRate;
     const emitBudget = Math.floor(this.spawnAccum);
     this.spawnAccum -= emitBudget;
 
     if (emitBudget > 0) {
-      for (let w = 0; w < 4; w++) {
+      const startWheel = is4wd ? 0 : 2;
+      for (let w = startWheel; w < 4; w++) {
+        if (!state.wheelDriven[w]) continue;
         const contact = state.wheelContacts[w];
         if (!contact.grounded) continue;
+        // Zero dust on solid concrete workshop slab
+        if (contact.softness <= 0.05) continue;
         const isRear = w >= 2;
 
         const slip = state.wheelSlip[w];
-        const speedDrive = clamp(state.speedKmh / 70, 0, 1) * (isRear ? 0.34 : 0.2);
+        const speedDrive =
+          clamp(state.speedKmh / 70, 0, 1) * (0.14 + throttleEffort * 0.24) * (isRear ? 1.0 : 0.85);
         const intensity = state.digging
           ? clamp(0.68 + state.bogging * 0.32, 0.65, 1.0)
           : clamp(
-              (slip * 0.72 + state.bogging * 0.55 + driftFactor * 0.45 + speedDrive) *
-                diffLockSandBoost,
+              (slip * 0.78 +
+                throttleEffort * 0.2 +
+                state.bogging * 0.52 +
+                driftFactor * 0.42 +
+                speedDrive) *
+                diffLockSandBoost *
+                clamp(contact.softness * 1.15, 0.35, 1.1),
               0,
               0.96,
             );
 
         if (intensity < 0.16) continue;
-        if (Math.random() > intensity * (state.digging ? 0.85 : isRear ? 0.72 : 0.5)) continue;
+        if (Math.random() > intensity * (state.digging ? 0.85 : isRear ? 0.74 : 0.62)) continue;
 
         const p = this.particles[this.cursor];
         this.cursor = (this.cursor + 1) % this.maxParticles;
@@ -266,7 +291,7 @@ export class SandDustSystem {
 
         const kickBack = state.digging
           ? 3.2 + state.bogging * 2.2
-          : (1.2 + slip * 3.4 + state.bogging * 2.5) *
+          : (1.2 + slip * 3.4 + throttleEffort * 1.1 + state.bogging * 2.4) *
             Math.sign(state.wheelAngularVel[w] || 1) *
             diffLockSandBoost;
         p.vx =
@@ -285,8 +310,12 @@ export class SandDustSystem {
       }
     }
 
-    // 2. Spawn dynamic InstancedMesh sand chunks at each grounded wheel
-    const chunkBaseRate = (state.digging ? 95 : 44 + driftFactor * 38 + state.bogging * 42) * diffLockSandBoost;
+    // 2. Spawn dynamic InstancedMesh stones/gravel & sand clods strictly from powered wheels:
+    //    - Diff OFF (RWD): front wheels suppressed (zero stones/sand spray); rear wheels [2, 3] only
+    //    - Diff ON  (4x4): all 4 wheels [0, 1, 2, 3] scaled by per-wheel slip, throttle & surface type
+    const chunkBaseRate =
+      (state.digging ? 95 : 38 + throttleEffort * 24 + driftFactor * 36 + state.bogging * 42) *
+      (is4wd ? diffLockSandBoost * 1.28 : 1.0);
     this.chunkSpawnAccum += safeDt * chunkBaseRate;
     const chunkBudget = Math.min(12, Math.floor(this.chunkSpawnAccum));
     this.chunkSpawnAccum -= Math.floor(this.chunkSpawnAccum);
@@ -294,49 +323,63 @@ export class SandDustSystem {
     let chunkColorsDirty = false;
     if (chunkBudget > 0) {
       for (let b = 0; b < chunkBudget; b++) {
-        const w = (this.chunkCursor + b) & 3;
+        // In RWD (diff OFF), cycle strictly across rear wheels [2, 3]; in 4x4 (diff ON), cycle all 4 [0..3]
+        const w = is4wd ? (this.chunkCursor + b) & 3 : 2 + ((this.chunkCursor + b) & 1);
+        if (!state.wheelDriven[w]) continue;
+
         const contact = state.wheelContacts[w];
         if (!contact.grounded) continue;
-        // Zero sand chunk spray on the concrete workshop pad
+        // Zero stone/sand spray on the concrete workshop pad
         const tSample = sampleTerrain(contact.x, contact.z);
         if (tSample.softness <= 0.05) continue;
 
         const spinAbs = Math.abs(state.wheelAngularVel[w]);
         const spinNorm = clamp(spinAbs / 24, 0, 1);
         const slip = state.wheelSlip[w];
+        // Firmer gravel/flat earth yields a higher fraction of crisp pebbles/stones; deep soft dunes yield more sand clods
+        const gravelProb = clamp(0.18 + (1 - tSample.softness) * 0.72 + throttleEffort * 0.12, 0.18, 0.75);
         const sprayEnergy = state.digging
           ? clamp(0.75 + state.bogging * 0.25, 0.7, 1.0)
           : clamp(
-              (spinNorm * 0.45 + slip * 0.75 + driftFactor * 0.65 + state.bogging * 0.6) *
+              (spinNorm * 0.36 +
+                slip * 0.78 +
+                throttleEffort * 0.26 +
+                driftFactor * 0.55 +
+                state.bogging * 0.58) *
                 diffLockSandBoost,
               0,
-              1.15,
+              1.18,
             );
 
-        if (sprayEnergy < 0.14) continue;
+        if (sprayEnergy < 0.15) continue;
         if (Math.random() > Math.min(0.95, sprayEnergy * 0.85)) continue;
 
         const ci = this.chunkCursor;
         const c = this.chunks[ci];
         this.chunkCursor = (this.chunkCursor + 1) % this.maxChunks;
 
+        const isStone = Math.random() < gravelProb;
         const sideSpread = 0.24 + driftFactor * 0.22;
         const spinDir = state.digging ? 1 : Math.sign(state.wheelAngularVel[w] || 1);
         const kickSpeed =
-          (2.2 + spinNorm * 3.8 + slip * 3.6 + state.bogging * 2.8) *
+          (2.2 + spinNorm * 3.8 + slip * 3.6 + throttleEffort * 1.4 + state.bogging * 2.6) *
           diffLockSandBoost *
+          (isStone ? 1.12 : 1.0) *
           (0.75 + Math.random() * 0.55);
 
         c.active = true;
+        c.isStone = isStone;
         c.age = 0;
-        c.maxAge = 0.48 + Math.random() * 0.42 + sprayEnergy * 0.15;
+        c.maxAge = (isStone ? 0.56 : 0.48) + Math.random() * 0.42 + sprayEnergy * 0.15;
         c.x = contact.x + (Math.random() - 0.5) * sideSpread;
         c.y = contact.y + 0.06 + Math.random() * 0.08;
         c.z = contact.z + (Math.random() - 0.5) * sideSpread;
 
         // Live tire bow-wave plowing: when sinking/bogged/digging, occasionally roll sand clods outward off the tire shoulder
         const isBowWave =
-          (state.wheelSinks[w] > 0.055 || state.bogging > 0.28 || state.digging) && Math.random() < 0.34;
+          !isStone &&
+          (state.wheelSinks[w] > 0.055 || state.bogging > 0.28 || state.digging) &&
+          Math.random() < 0.34;
         const sideOutSign = (w === 0 || w === 2 ? -1 : 1) * (0.85 + Math.random() * 0.55);
 
         const latKick = isBowWave
@@ -353,17 +396,25 @@ export class SandDustSystem {
           rightZ * latKick;
         c.vy = isBowWave
           ? 0.9 + state.bogging * 1.35 + Math.random() * 0.65
-          : 1.35 + sprayEnergy * 2.35 + Math.random() * 1.15;
+          : (isStone ? 1.65 : 1.35) + sprayEnergy * 2.35 + Math.random() * 1.15;
 
         c.rx = Math.random() * Math.PI * 2;
         c.ry = Math.random() * Math.PI * 2;
-        c.vrx = (Math.random() - 0.5) * 14;
-        c.vry = (Math.random() - 0.5) * 14;
-        c.baseScale = (0.55 + Math.random() * 0.85) * (0.85 + state.bogging * 0.45);
+        c.vrx = (Math.random() - 0.5) * (isStone ? 18 : 14);
+        c.vry = (Math.random() - 0.5) * (isStone ? 18 : 14);
+        c.baseScale = isStone
+          ? 0.46 + Math.random() * 0.58
+          : (0.55 + Math.random() * 0.85) * (0.85 + state.bogging * 0.45);
 
-        // Match flying sand clods to exact local sand/grass terrain tone with natural grain variation
-        sampleTerrainSurfaceTint(c.x, c.z, c.y, tSample.normal.y, this.tmpChunkColor);
-        this.tmpChunkColor.multiplyScalar(0.8 + Math.random() * 0.26);
+        if (isStone) {
+          // Sandstone/desert gravel pebbles with subtle rock-tone variation
+          const pebbleBase = PEBBLE_PALETTE[ci % PEBBLE_PALETTE.length];
+          this.tmpChunkColor.copy(pebbleBase).multiplyScalar(0.84 + Math.random() * 0.32);
+        } else {
+          // Match flying sand clods to exact local sand/grass terrain tone with natural grain variation
+          sampleTerrainSurfaceTint(c.x, c.z, c.y, tSample.normal.y, this.tmpChunkColor);
+          this.tmpChunkColor.multiplyScalar(0.8 + Math.random() * 0.26);
+        }
         this.chunkMesh.setColorAt(ci, this.tmpChunkColor);
         chunkColorsDirty = true;
       }
@@ -443,10 +494,10 @@ export class SandDustSystem {
         continue;
       }
 
-      // Gravity + subtle aerodynamic drag
-      c.vx *= Math.exp(-0.9 * safeDt);
-      c.vz *= Math.exp(-0.9 * safeDt);
-      c.vy -= 12.6 * safeDt;
+      // Gravity + subtle aerodynamic drag (stones fall slightly heavier and bounce crisper than soft sand clods)
+      c.vx *= Math.exp(-(c.isStone ? 0.65 : 0.9) * safeDt);
+      c.vz *= Math.exp(-(c.isStone ? 0.65 : 0.9) * safeDt);
+      c.vy -= (c.isStone ? 14.2 : 12.6) * safeDt;
 
       c.x += c.vx * safeDt;
       c.y += c.vy * safeDt;
@@ -459,9 +510,9 @@ export class SandDustSystem {
       if (c.y < chunkFloor) {
         c.y = chunkFloor;
         if (c.vy < -0.7) {
-          c.vy = -c.vy * 0.22;
-          c.vx *= 0.45;
-          c.vz *= 0.45;
+          c.vy = -c.vy * (c.isStone ? 0.34 : 0.22);
+          c.vx *= c.isStone ? 0.58 : 0.45;
+          c.vz *= c.isStone ? 0.58 : 0.45;
         } else {
           c.vy = 0;
           c.vx *= 0.2;
@@ -478,7 +529,11 @@ export class SandDustSystem {
 
       this.tmpDummy.position.set(c.x, c.y, c.z);
       this.tmpDummy.rotation.set(c.rx, c.ry, 0);
-      this.tmpDummy.scale.set(sc * 1.15, sc * 0.85, sc);
+      this.tmpDummy.scale.set(
+        sc * (c.isStone ? 1.28 : 1.15),
+        sc * (c.isStone ? 0.74 : 0.85),
+        sc * (c.isStone ? 0.96 : 1.0),
+      );
       this.tmpDummy.updateMatrix();
       this.chunkMesh.setMatrixAt(i, this.tmpDummy.matrix);
     }

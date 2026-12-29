@@ -2525,18 +2525,20 @@ export function createDesertEnvironment(
         // Zero sand deformation on the concrete workshop slab
         if (ts.softness <= 0.05) continue;
 
+        const isWheelDriven = vehicleState.wheelDriven[w];
+        const isWheelDigging = vehicleState.digging && isWheelDriven;
         const spinAbs = Math.abs(vehicleState.wheelAngularVel[w]);
-        if (spinAbs < 0.25 && vehicleState.wheelSinks[w] < 0.03 && !vehicleState.digging) continue;
+        if (spinAbs < 0.25 && vehicleState.wheelSinks[w] < 0.03 && !isWheelDigging) continue;
 
         const radiusM =
-          0.38 + airDownWidthBoost + vehicleState.bogging * 0.14 + (vehicleState.digging ? 0.08 : 0);
+          0.38 + airDownWidthBoost + vehicleState.bogging * 0.14 + (isWheelDigging ? 0.08 : 0);
         const depthStrength = clamp(
           (0.28 +
             vehicleState.wheelSinks[w] * 2.2 +
-            vehicleState.bogging * 0.48 +
+            vehicleState.bogging * (isWheelDriven ? 0.48 : 0.24) +
             vehicleState.wheelSlip[w] * 0.22 +
-            diffBoost +
-            (vehicleState.digging ? 0.35 : 0)) *
+            (isWheelDriven ? diffBoost : 0) +
+            (isWheelDigging ? 0.35 : 0)) *
             clamp(ts.softness * 1.15, 0.45, 1.15),
           0.2,
           1.0,

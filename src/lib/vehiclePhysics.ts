@@ -73,6 +73,10 @@ export interface VehicleState {
   wheelSpins: WheelTuple<number>;
   wheelAngularVel: WheelTuple<number>;
   wheelSlip: WheelTuple<number>;
+  /** True for each wheel receiving powered engine torque ([FL, FR, RL, RR]: RWD when diffLock=false, 4x4 when diffLock=true) */
+  wheelDriven: WheelTuple<boolean>;
+  /** Current absolute drive/throttle command effort (0..1) */
+  throttleInput: number;
   wheelSinks: WheelTuple<number>;
   wheelContacts: WheelTuple<WheelContact>;
   /** 0..1 tire heat & sidewall flex buildup when driving fast at low PSI */
@@ -216,6 +220,8 @@ export function createInitialVehicleState(
     wheelSpins: [0, 0, 0, 0],
     wheelAngularVel: [0, 0, 0, 0],
     wheelSlip: [0, 0, 0, 0],
+    wheelDriven: [false, false, true, true],
+    throttleInput: 0,
     wheelSinks: [0.02, 0.02, 0.02, 0.02],
     wheelContacts: [makeContact(), makeContact(), makeContact(), makeContact()],
     tireHeat: 0,
@@ -764,7 +770,7 @@ export class VehiclePhysics {
     // Subtle rear squat & rhythmic chassis rock while manually digging wheels into sand
     const digSquatTorque =
       diggingActive && groundedCount >= 2
-        ? 950 + Math.sin(s.wheelSpins[0] * 1.4) * 420
+        ? 950 + Math.sin(s.wheelSpins[2] * 1.4) * 420
         : 0;
     const pitchSlopeSettle = groundedCount >= 2 ? (slopeTargetPitch - s.pitch) * 9800 : -s.pitch * 3600;
     const pitchDamping = -s.pitchVel * 11200;
@@ -822,7 +828,7 @@ export class VehiclePhysics {
         : 0;
       const digRollRockTorque =
         diggingActive && groundedCount >= 2 && !flipPrimed
-          ? Math.cos(s.wheelSpins[1] * 1.7) * 380
+          ? Math.cos(s.wheelSpins[3] * 1.7) * 380
           : 0;
 
       const rollAccel = clamp(
@@ -1435,58 +1441,86 @@ export class VehiclePhysics {
       }
     }
 
-    // 8. Wheel spin, wheel slip (for dust & tracks), RPM, gear, and speedKmh
+    // 8. Wheel spin, wheel slip (tied directly to differential RWD vs 4x4 state), RPM, gear, and speedKmh
     s.forwardSpeed = newVFwd;
     const finalHorizSpeed = Math.hypot(s.velocity.x, s.velocity.z);
     s.speedKmh = finalHorizSpeed * 3.6;
+    s.throttleInput = clamp(Math.max(Math.abs(driveCmd), diggingActive ? 1 : 0), 0, 1);
 
     const baseOmega = newVFwd / cfg.wheelRadius;
     for (let i = 0; i < 4; i++) {
+      const isFront = i < 2;
+      // Diff OFF = RWD (rear wheels powered, front wheels steer & free-roll passively only)
+      // Diff ON  = 4x4 (all 4 wheels powered across front & rear axles)
+      const isDriven = s.diffLock || !isFront;
+      s.wheelDriven[i] = isDriven;
+
       const grounded = s.wheelContacts[i].grounded;
-      // Extra wheelspin when manually digging (W+S) or applying throttle in soft sand / bogging
       let targetOmega: number;
-      if (diggingActive && grounded) {
-        // Rapid in-place drive-wheel spin churning the sand
+
+      if (!isDriven) {
+        // Free-rolling unpowered front wheel (RWD): steers cleanly, coasts passively with ground speed, zero powered wheelspin
+        if (diggingActive) {
+          targetOmega = 0;
+        } else if (!grounded) {
+          targetOmega = s.wheelAngularVel[i] * Math.exp(-3.5 * dt);
+        } else {
+          targetOmega = input.brake ? baseOmega * 0.15 : baseOmega;
+        }
+      } else if (diggingActive && grounded) {
+        // Rapid in-place drive-wheel spin churning the sand (rear only in RWD, all 4 in 4x4)
         targetOmega = 24.0 + s.bogging * 14.0 + (i >= 2 ? 4.0 : 0);
       } else {
         let extraSpin = 0;
         if (Math.abs(driveCmd) > 0.05 && !input.brake) {
-          const loadSlipBoost = s.diffLock ? 0.45 : clamp(1.35 - s.wheelLoads[i], 0.2, 1.4);
+          const loadSlipBoost = s.diffLock ? 0.55 : clamp(1.35 - s.wheelLoads[i], 0.25, 1.45);
           extraSpin =
             driveCmd *
-            (3.2 + s.bogging * 14.5 + avgSoftness * 2.5) *
+            (3.4 + s.bogging * 14.5 + avgSoftness * 2.6) *
             loadSlipBoost *
             (grounded ? 1.0 : 1.8);
         }
         targetOmega = input.brake && grounded ? baseOmega * 0.15 : baseOmega + extraSpin;
       }
 
-      s.wheelAngularVel[i] += (targetOmega - s.wheelAngularVel[i]) * Math.min(1, 16 * dt);
+      const omegaResp = isDriven ? 16 : grounded ? 22 : 5;
+      s.wheelAngularVel[i] += (targetOmega - s.wheelAngularVel[i]) * Math.min(1, omegaResp * dt);
       s.wheelSpins[i] += s.wheelAngularVel[i] * dt;
 
-      // Wheel slip intensity (0..1) drives sand dust & dark rut decals
+      // Wheel slip intensity (0..1): unpowered front wheels in RWD have zero powered drive slip
       const longitudinalSlip = Math.abs(s.wheelAngularVel[i] * cfg.wheelRadius - newVFwd);
       const lateralSlip = Math.abs(newVLat);
-      const combinedSlip = grounded
-        ? clamp(
+      let combinedSlip = 0;
+      if (grounded) {
+        if (isDriven) {
+          combinedSlip = clamp(
             longitudinalSlip * 0.18 +
               lateralSlip * 0.14 +
               s.bogging * Math.abs(driveCmd) * 0.65 +
               (diggingActive ? 0.85 : 0),
             0,
             1,
-          )
-        : 0;
+          );
+        } else {
+          // Passive coasting front wheel: no powered torque slip (only mild brake/lateral slide)
+          combinedSlip = clamp(
+            (input.brake ? longitudinalSlip * 0.14 : 0) + lateralSlip * 0.06,
+            0,
+            0.35,
+          );
+        }
+      }
       s.wheelSlip[i] = combinedSlip;
     }
 
-    // Automatic 5-speed transmission + RPM readout
-    const avgWheelOmega =
-      (Math.abs(s.wheelAngularVel[0]) +
-        Math.abs(s.wheelAngularVel[1]) +
-        Math.abs(s.wheelAngularVel[2]) +
-        Math.abs(s.wheelAngularVel[3])) *
-      0.25;
+    // Automatic 5-speed transmission + RPM readout driven by powered wheels (rear in RWD, all 4 in 4x4)
+    const avgWheelOmega = s.diffLock
+      ? (Math.abs(s.wheelAngularVel[0]) +
+          Math.abs(s.wheelAngularVel[1]) +
+          Math.abs(s.wheelAngularVel[2]) +
+          Math.abs(s.wheelAngularVel[3])) *
+        0.25
+      : (Math.abs(s.wheelAngularVel[2]) + Math.abs(s.wheelAngularVel[3])) * 0.5;
     const wheelSpeedKmh = avgWheelOmega * cfg.wheelRadius * 3.6;
 
     let gearRatio = 3.8;
@@ -1518,7 +1552,7 @@ export class VehiclePhysics {
 
     const idleRpm = 850;
     const targetRpm = diggingActive
-      ? clamp(3600 + s.bogging * 2100 + Math.sin(s.wheelSpins[0] * 0.6) * 180, 3200, 6100)
+      ? clamp(3600 + s.bogging * 2100 + Math.sin(s.wheelSpins[2] * 0.6) * 180, 3200, 6100)
       : s.gear === 'N'
         ? idleRpm + effectiveThrottle * 2600
         : clamp(

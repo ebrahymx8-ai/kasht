@@ -116,7 +116,17 @@ describe('VehiclePhysics', () => {
 
     // Open-diff + high PSI bogs significantly
     expect(openHighPsi.state.bogging).toBeGreaterThan(0.25);
-    // Locked + aired down experiences much less bogging and climbs much further (-Z is uphill)
+    // Diff OFF = RWD only (front wheels free-rolling without powered wheelspin; rear wheels powered)
+    expect(openHighPsi.state.wheelDriven).toEqual([false, false, true, true]);
+    const openPassiveFrontOmega = openHighPsi.state.forwardSpeed / openHighPsi.config.wheelRadius;
+    expect(Math.abs(openHighPsi.state.wheelAngularVel[0] - openPassiveFrontOmega)).toBeLessThan(0.35);
+    expect(openHighPsi.state.wheelSlip[2]).toBeGreaterThan(openHighPsi.state.wheelSlip[0] + 0.15);
+
+    // Locked + aired down experiences much less bogging, engages all 4 wheels, and climbs much further (-Z is uphill)
+    expect(lockedLowPsi.state.wheelDriven).toEqual([true, true, true, true]);
+    const lockedGroundOmega = lockedLowPsi.state.forwardSpeed / lockedLowPsi.config.wheelRadius;
+    expect(lockedLowPsi.state.wheelAngularVel[0]).toBeGreaterThan(lockedGroundOmega + 1.0);
+    expect(lockedLowPsi.state.wheelSlip[0]).toBeGreaterThan(0.15);
     expect(lockedLowPsi.state.bogging).toBeLessThan(openHighPsi.state.bogging);
     expect(lockedLowPsi.state.position.z).toBeLessThan(openHighPsi.state.position.z - 5);
   });
