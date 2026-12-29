@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { clamp, sampleDuneHeight, WORKSHOP_ZONE } from '../lib/terrain.ts';
 import { getHarmonizedDustColorHex } from './desertEnvironment.ts';
+import {
+  getSoftRadialMaskTexture,
+  getWindStreakMaskTexture,
+  RainSplashParticlePool,
+} from './particlePool.ts';
 
 export type WeatherPreset = 'auto' | 'sun' | 'rain' | 'night' | 'sandstorm' | 'dust_tornado';
 export type DayPhaseId = 'dawn' | 'noon' | 'afternoon' | 'sunset' | 'dusk' | 'night';
@@ -181,51 +186,6 @@ function createSoftHaloTexture(): THREE.CanvasTexture {
     grad.addColorStop(0, 'rgba(225, 238, 255, 0.65)');
     grad.addColorStop(0.35, 'rgba(175, 205, 245, 0.22)');
     grad.addColorStop(1, 'rgba(140, 180, 235, 0.0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, size, size);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-function createSandStreakTexture(): THREE.CanvasTexture {
-  const w = 128;
-  const h = 32;
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    // Soft elliptical radial gradient (zero boxy edges)
-    ctx.save();
-    ctx.translate(w / 2, h / 2);
-    ctx.scale(1, h / w);
-    const grad = ctx.createRadialGradient(0, 0, 2, 0, 0, w / 2);
-    grad.addColorStop(0, 'rgba(232, 182, 126, 0.58)');
-    grad.addColorStop(0.5, 'rgba(206, 150, 94, 0.24)');
-    grad.addColorStop(1, 'rgba(184, 128, 76, 0.0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(-w / 2, -w / 2, w, w);
-    ctx.restore();
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-function createSoftDustPuffTexture(): THREE.CanvasTexture {
-  const size = 64;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const half = size / 2;
-    const grad = ctx.createRadialGradient(half, half, 2, half, half, half);
-    grad.addColorStop(0, 'rgba(235, 190, 134, 0.92)');
-    grad.addColorStop(0.45, 'rgba(212, 158, 98, 0.45)');
-    grad.addColorStop(1, 'rgba(184, 128, 74, 0.0)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, size, size);
   }
@@ -724,12 +684,13 @@ export class DesertWeatherSystem {
   private readonly moonDiscMat: THREE.SpriteMaterial;
   private readonly moonHaloMat: THREE.SpriteMaterial;
 
-  // Rain streaks (420 slanted line segments in camera/focus volume)
+  // Rain streaks (420 slanted line segments in camera/focus volume) + wet-ground splash rings/droplets
   private readonly rainCount = 420;
   private readonly rainDrops: RainDropSlot[] = [];
   private readonly rainGeo: THREE.BufferGeometry;
   private readonly rainMat: THREE.LineBasicMaterial;
   private readonly rainLines: THREE.LineSegments;
+  private readonly rainSplashes: RainSplashParticlePool;
 
   // Wind-driven blowing sand streak pool (260 soft radial InstancedMesh streaks tied to focus/camera)
   private readonly sandCount = 260;
@@ -943,9 +904,10 @@ export class DesertWeatherSystem {
     this.rainLines.visible = false;
     scene.add(this.rainLines);
     this.disposables.push(this.rainGeo, this.rainMat);
+    this.rainSplashes = new RainSplashParticlePool(scene);
 
     // 4. Directional Blowing Sand Streaks (InstancedMesh soft radial ribbons tied to camera/focus)
-    const streakTex = createSandStreakTexture();
+    const streakTex = getWindStreakMaskTexture();
     this.sandGeo = new THREE.PlaneGeometry(4.6, 0.92);
     this.sandMat = new THREE.MeshBasicMaterial({
       map: streakTex,
@@ -972,10 +934,10 @@ export class DesertWeatherSystem {
       });
     }
     scene.add(this.sandMesh);
-    this.disposables.push(streakTex, this.sandGeo, this.sandMat);
+    this.disposables.push(this.sandGeo, this.sandMat);
 
-    // 5. Dense Airborne Sand Grain Particle Cloud (camera-tied mobile-friendly Points)
-    const puffTex = createSoftDustPuffTexture();
+    // 5. Dense Airborne Sand Grain Particle Cloud (camera-tied mobile-friendly Points using shared soft radial mask)
+    const puffTex = getSoftRadialMaskTexture();
     const airbornePos = new Float32Array(this.airborneCount * 3);
     for (let i = 0; i < this.airborneCount; i++) {
       this.airborneGrains.push({
@@ -1002,7 +964,7 @@ export class DesertWeatherSystem {
     this.airbornePoints.renderOrder = 4;
     this.airbornePoints.visible = false;
     scene.add(this.airbornePoints);
-    this.disposables.push(puffTex, this.airborneGeo, this.airborneMat);
+    this.disposables.push(this.airborneGeo, this.airborneMat);
 
     // 5b. Low-Lying Ground-Hugging Drifting Sand ("سافي") Feathered Sheet Ribbons + Skimming Grains
     const baseDustColor = new THREE.Color(getHarmonizedDustColorHex());
@@ -1451,6 +1413,14 @@ export class DesertWeatherSystem {
     this.isScoped = scoped;
   }
 
+  public setQualityBudget(scale: number): void {
+    this.rainSplashes.setBudgetScale(scale);
+    const safiRatio = clamp(scale, 0.45, 1.0);
+    this.safiSheetMesh.count = Math.max(64, Math.round(this.safiSheetCount * safiRatio));
+    this.safiGrainMesh.count = Math.max(80, Math.round(this.safiGrainCount * safiRatio));
+    this.sandMesh.count = Math.max(100, Math.round(this.sandCount * safiRatio));
+  }
+
   public update(
     dt: number,
     elapsedSeconds: number,
@@ -1783,6 +1753,10 @@ export class DesertWeatherSystem {
       (this.rainGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     }
 
+    // 7b. Wet-Ground Rain Splash Ripple Rings & Micro-Droplets during `مطر` (hidden in منظار)
+    const camYawApprox = cameraPos ? Math.atan2(focusX - cameraPos.x, focusZ - cameraPos.z) : 0;
+    this.rainSplashes.update(safeDt, this.rainIntensity, focusX, focusZ, this.isScoped, camYawApprox);
+
     // 8. Update Camera-Tied Directional Blowing Sand Streaks + Airborne Sand Particles
     const showSand = effectiveDust > 0.03;
     this.sandMesh.visible = showSand;
@@ -2046,6 +2020,7 @@ export class DesertWeatherSystem {
 
   public dispose(): void {
     this.audioCue.dispose();
+    this.rainSplashes.dispose();
     this.scene.remove(
       this.starPoints,
       this.moonGroup,

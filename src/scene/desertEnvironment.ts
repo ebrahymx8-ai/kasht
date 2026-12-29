@@ -17,14 +17,24 @@ import {
   WORLD_RADIUS,
 } from '../lib/terrain.ts';
 import type { VehicleState } from '../lib/vehiclePhysics.ts';
+import type { GraphicsPresetProfile } from './graphicsPipeline.ts';
 import type { WeatherSnapshot } from './weatherSystem.ts';
 
 export interface DesertEnvironment {
   sunLight: THREE.DirectionalLight;
   sunDirection: THREE.Vector3;
   setScopedMode(isScoped: boolean): void;
+  /** Applies active graphics quality preset (shadow map resolution/frustum, env intensity & puddle glint) */
+  setQualityProfile(profile: GraphicsPresetProfile): void;
+  /** Current 0..1 damp-sand/puddle ground wetness (ramps up during مطر and dries smoothly after rain stops) */
+  getGroundWetness(): number;
   /** Syncs 3-minute day/night sky, Rayleigh scattering, sun/moon lighting, rain wetness, sandstorm fog & exposure */
-  applyWeather(weather: WeatherSnapshot, isScoped: boolean, renderer?: THREE.WebGLRenderer): void;
+  applyWeather(
+    weather: WeatherSnapshot,
+    isScoped: boolean,
+    renderer?: THREE.WebGLRenderer,
+    dt?: number,
+  ): void;
   /** Updates live GPU/CPU sand heightfield deformation under the 4 wheels & resets cleanly on demand */
   stepSandSimulation(dt: number, vehicleState: VehicleState): void;
   /** Stamps a single sand impression (e.g. galloping horse hooves) into the live sand heightfield */
@@ -1785,6 +1795,10 @@ export function createDesertEnvironment(
     uHasGroundNormal: { value: 0.0 },
     uSunDir: { value: sunDirection.clone().normalize() },
     uRainWetness: { value: 0.0 },
+    uRainActive: { value: 0.0 },
+    uPuddleGlintStrength: { value: 1.0 },
+    uEnvTime: { value: 0.0 },
+    uSkyReflectCol: { value: new THREE.Color('#b8cde0') },
     uSandDeformMap: { value: sandSimTex as THREE.Texture },
     uSandSimCenter: { value: new THREE.Vector2(0, 0) },
     uSandSimWorldSize: { value: SAND_SIM_WORLD_SIZE },
@@ -1809,6 +1823,10 @@ export function createDesertEnvironment(
     shader.uniforms.uHasGroundNormal = detailUniforms.uHasGroundNormal;
     shader.uniforms.uSunDir = detailUniforms.uSunDir;
     shader.uniforms.uRainWetness = detailUniforms.uRainWetness;
+    shader.uniforms.uRainActive = detailUniforms.uRainActive;
+    shader.uniforms.uPuddleGlintStrength = detailUniforms.uPuddleGlintStrength;
+    shader.uniforms.uEnvTime = detailUniforms.uEnvTime;
+    shader.uniforms.uSkyReflectCol = detailUniforms.uSkyReflectCol;
     shader.uniforms.uSandDeformMap = detailUniforms.uSandDeformMap;
     shader.uniforms.uSandSimCenter = detailUniforms.uSandSimCenter;
     shader.uniforms.uSandSimWorldSize = detailUniforms.uSandSimWorldSize;
@@ -1860,6 +1878,10 @@ export function createDesertEnvironment(
         uniform float uHasGroundNormal;
         uniform vec3 uSunDir;
         uniform float uRainWetness;
+        uniform float uRainActive;
+        uniform float uPuddleGlintStrength;
+        uniform float uEnvTime;
+        uniform vec3 uSkyReflectCol;
         uniform sampler2D uSandDeformMap;
         uniform vec2 uSandSimCenter;
         uniform float uSandSimWorldSize;
@@ -1893,6 +1915,7 @@ export function createDesertEnvironment(
       .replace(
         '#include <map_fragment>',
         `float kashtGrassWeight = 0.0;
+        float kashtPuddleMask = 0.0;
         vec2 kashtFragSimRel = abs(vTerrainWorldPos.xz - uSandSimCenter) / (uSandSimWorldSize * 0.5);
         float kashtFragSimMask = 1.0 - smoothstep(0.76, 0.96, max(kashtFragSimRel.x, kashtFragSimRel.y));
         vec2 kashtFragSimUv = vTerrainWorldPos.xz / uSandSimWorldSize;
@@ -1941,10 +1964,21 @@ export function createDesertEnvironment(
             blendedCol *= (1.0 + rippleWave * uWindRippleStrength * (1.0 - kashtGrassWeight * 0.85));
           }
 
-          // Live sand simulation shading + darker wet sand albedo response during rain (مطر)
+          // Live sand simulation shading + darker wet sand albedo & natural rain puddle hollows during مطر
           float kashtRutDarken = 1.0 - kashtFragDef.r * 0.22 - kashtFragDef.b * 0.06 + kashtFragDef.g * 0.05;
           blendedCol *= clamp(kashtRutDarken, 0.72, 1.06);
-          blendedCol *= mix(1.0, 0.72, clamp(uRainWetness, 0.0, 1.0));
+          float kashtWet = clamp(uRainWetness, 0.0, 1.0);
+          if (kashtWet > 0.01) {
+            float pSlope = clamp(1.0 - vTerrainNormalY, 0.0, 1.0);
+            float pFlatMask = 1.0 - smoothstep(0.025, 0.11, pSlope);
+            float pNoiseA = kashtNoise2D(vTerrainWorldPos.xz * 0.052 + vec2(4.2, 9.7));
+            float pNoiseB = kashtNoise2D(vTerrainWorldPos.xz * 0.145 - vec2(7.1, 3.3));
+            float pPool = pNoiseA * 0.65 + pNoiseB * 0.35 + kashtFragDef.r * 0.32;
+            float pFill = smoothstep(0.54 - kashtWet * 0.18, 0.76 - kashtWet * 0.12, pPool);
+            kashtPuddleMask = clamp(pFlatMask * pFill * smoothstep(0.14, 0.65, kashtWet), 0.0, 1.0);
+          }
+          blendedCol *= mix(1.0, 0.68, kashtWet);
+          blendedCol *= mix(1.0, 0.78, kashtPuddleMask);
 
           diffuseColor.rgb *= blendedCol;
         #endif`,
@@ -1952,9 +1986,10 @@ export function createDesertEnvironment(
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        // Keep grass/ground flats & freshly churned tire ruts matte, while rain creates glossy damp sheen
+        // Keep grass/ground flats & freshly churned tire ruts matte, while rain creates damp sheen & mirror puddles
         roughnessFactor = clamp(mix(roughnessFactor, roughnessFactor + 0.07, kashtGrassWeight) + kashtFragDef.b * 0.06, 0.58, 0.98);
-        roughnessFactor = mix(roughnessFactor, 0.36, clamp(uRainWetness, 0.0, 1.0) * 0.68);`,
+        roughnessFactor = mix(roughnessFactor, 0.34, clamp(uRainWetness, 0.0, 1.0) * 0.66);
+        roughnessFactor = mix(roughnessFactor, 0.07, kashtPuddleMask * 0.94);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
@@ -2007,6 +2042,15 @@ export function createDesertEnvironment(
             mapN = normalize( vec3( mapN.xy + rutGrad, max( 0.15, mapN.z ) ) );
           }
 
+          // 5. Flatten puddle surface normal to water mirror + subtle concentric raindrop ripples while raining
+          if ( kashtPuddleMask > 0.01 ) {
+            vec2 ripUv = vTerrainWorldPos.xz * 2.1;
+            float r1 = sin(length(fract(ripUv) - 0.5) * 26.0 - uEnvTime * 8.5);
+            float r2 = sin(length(fract(ripUv * 1.47 + vec2(0.37, 0.61)) - 0.5) * 22.0 - uEnvTime * 7.2);
+            vec2 puddleRip = vec2(r1, r2) * (0.045 * clamp(uRainActive, 0.0, 1.0));
+            mapN = normalize( mix( mapN, normalize(vec3(puddleRip, 1.0)), kashtPuddleMask * 0.92 ) );
+          }
+
           normal = normalize( tbn * mapN );
           #ifdef USE_BUMPMAP
             // Apply bumpMap ON TOP of normalMap so fine grain & twigs add crisp screen-space relief
@@ -2024,10 +2068,20 @@ export function createDesertEnvironment(
         float kashtBackSun = pow(clamp(dot(kashtViewW, -normalize(uSunDir)), 0.0, 1.0), 3.4);
         float kashtCrestMask = smoothstep(1.0, 7.2, vTerrainWorldPos.y) * (1.0 - kashtGrassWeight * 0.88);
         float kashtRim = pow(1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0), 2.1);
-        reflectedLight.directDiffuse += vec3(0.98, 0.69, 0.40) * kashtBackSun * (0.35 + 0.65 * kashtRim) * kashtCrestMask * 0.22;`,
+        reflectedLight.directDiffuse += vec3(0.98, 0.69, 0.40) * kashtBackSun * (0.35 + 0.65 * kashtRim) * kashtCrestMask * 0.22;
+        // RT-Lite Fresnel sky & sun specular glint across damp-sand rain puddles
+        if (kashtPuddleMask > 0.01 && uPuddleGlintStrength > 0.01) {
+          float pFresnel = pow(1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0), 3.2);
+          vec3 pRefl = reflect(-kashtViewW, vec3(0.0, 1.0, 0.0));
+          float pSunGlint = pow(clamp(dot(pRefl, normalize(uSunDir)), 0.0, 1.0), 28.0);
+          reflectedLight.indirectSpecular +=
+            (uSkyReflectCol * (0.18 + 0.62 * pFresnel) + vec3(1.0, 0.94, 0.84) * pSunGlint * 0.45) *
+            kashtPuddleMask *
+            uPuddleGlintStrength;
+        }`,
       );
   };
-  terrainMat.customProgramCacheKey = () => 'kasht_desert_sand_sim_weather_v6';
+  terrainMat.customProgramCacheKey = () => 'kasht_desert_sand_sim_weather_v7';
 
   // Safe sand albedo texture loader (primary -> fallback texture -> solid baseline sand color)
   const applyBaselineSandColor = (): void => {
@@ -2391,6 +2445,8 @@ export function createDesertEnvironment(
   const tmpSunCol = new THREE.Color();
   const activeLightDir = sunDirection.clone();
 
+  let groundWetness = 0;
+
   return {
     sunLight,
     sunDirection,
@@ -2398,10 +2454,44 @@ export function createDesertEnvironment(
       targetVolumetricStrength = isScoped ? 0.0 : 1.0;
       volumetricHaze.mesh.visible = !isScoped;
     },
-    applyWeather(weather: WeatherSnapshot, isScoped: boolean, activeRenderer?: THREE.WebGLRenderer) {
+    setQualityProfile(profile: GraphicsPresetProfile) {
+      const sz = profile.shadowMapSize;
+      if (sunLight.shadow.mapSize.x !== sz || sunLight.shadow.mapSize.y !== sz) {
+        sunLight.shadow.mapSize.set(sz, sz);
+        sunLight.shadow.map?.dispose();
+        sunLight.shadow.map = null;
+      }
+      sunLight.shadow.radius = profile.shadowRadius;
+      sunLight.shadow.camera.left = -profile.shadowHalf;
+      sunLight.shadow.camera.right = profile.shadowHalf;
+      sunLight.shadow.camera.top = profile.shadowHalf;
+      sunLight.shadow.camera.bottom = -profile.shadowHalf;
+      sunLight.shadow.camera.updateProjectionMatrix();
+      sunLight.shadow.bias = profile.id === 'rt_lite' ? -0.00032 : -0.0004;
+      sunLight.shadow.normalBias = profile.id === 'rt_lite' ? 0.026 : 0.032;
+
+      terrainMat.envMapIntensity = 0.42 * profile.envIntensityScale;
+      detailUniforms.uPuddleGlintStrength.value = profile.puddleGlintStrength;
+    },
+    getGroundWetness() {
+      return groundWetness;
+    },
+    applyWeather(
+      weather: WeatherSnapshot,
+      isScoped: boolean,
+      activeRenderer?: THREE.WebGLRenderer,
+      dt = 1 / 60,
+    ) {
+      const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 1 / 60;
       const sunY = weather.sunDir.y;
       const night = weather.nightFactor;
       const rain = weather.rainIntensity;
+      // Ground & puddle wetness ramps up rapidly during مطر and dries smoothly after rain stops!
+      if (rain > 0.04) {
+        groundWetness = clamp(groundWetness + (0.28 * rain + 0.08) * safeDt, 0, 1);
+      } else {
+        groundWetness = clamp(groundWetness - (0.042 + clamp(sunY, 0, 1) * 0.025) * safeDt, 0, 1);
+      }
       const tornado = clamp(weather.tornadoIntensity, 0, 1.4);
       const storm = clamp(Math.max(weather.sandstormIntensity, tornado * 0.95), 0, 1.25);
 
@@ -2467,7 +2557,9 @@ export function createDesertEnvironment(
       }
       sunDirection.copy(activeLightDir);
       detailUniforms.uSunDir.value.copy(activeLightDir);
-      detailUniforms.uRainWetness.value = rain;
+      detailUniforms.uRainWetness.value = groundWetness;
+      detailUniforms.uRainActive.value = rain;
+      detailUniforms.uSkyReflectCol.value.copy(tmpMid).lerp(tmpHoriz, 0.42);
 
       hemiLight.color.copy(tmpMid).lerp(colSunNoon, dayFactor * 0.3);
       hemiLight.groundColor
@@ -2572,6 +2664,7 @@ export function createDesertEnvironment(
       sandSimDirty = true;
     },
     update(time: number, focusX: number, focusZ: number) {
+      detailUniforms.uEnvTime.value = time;
       const safeX = Number.isFinite(focusX) ? focusX : 0;
       const safeZ = Number.isFinite(focusZ) ? focusZ : 0;
       scrollSandWindowTo(safeX, safeZ);

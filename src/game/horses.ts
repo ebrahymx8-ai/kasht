@@ -12,6 +12,7 @@ import {
 } from '../lib/terrain.ts';
 import type { RockObstacle } from '../lib/vehiclePhysics.ts';
 import { getHarmonizedDustColorHex } from '../scene/desertEnvironment.ts';
+import { getContactAoTexture } from '../scene/particlePool.ts';
 import type { OnFootState } from '../scene/playerOnFoot.ts';
 import type { WeatherSnapshot } from '../scene/weatherSystem.ts';
 
@@ -192,6 +193,7 @@ interface DesertHorseEntity {
   remoteSpeedMs: number;
   root: THREE.Group;
   tiltGroup: THREE.Group;
+  contactAoMat: THREE.MeshBasicMaterial;
   procedural: ProceduralHorseVisual;
   glbWrap: THREE.Group | null;
   spineBone: THREE.Object3D | null;
@@ -1061,6 +1063,8 @@ export class DesertHorseSystem {
   private readonly horses: DesertHorseEntity[] = [];
   private readonly dustPuffs: HoofDustPuff[] = [];
   private readonly dustGeo: THREE.SphereGeometry;
+  private readonly contactAoGeo: THREE.PlaneGeometry;
+  private contactAoScale = 1.0;
   private readonly panicAudio = new HorsePanicAudioCue();
 
   private mountedHorse: DesertHorseEntity | null = null;
@@ -1083,6 +1087,8 @@ export class DesertHorseSystem {
   constructor(scene: THREE.Scene) {
     this.scene = scene;
     this.dustGeo = new THREE.SphereGeometry(0.16, 6, 6);
+    this.contactAoGeo = new THREE.PlaneGeometry(1.55, 2.75);
+    this.contactAoGeo.rotateX(-Math.PI / 2);
     this.spawnStableHorses();
     this.tryLoadOptionalHorseGlb();
   }
@@ -1109,6 +1115,20 @@ export class DesertHorseSystem {
       tiltGroup.rotation.order = 'YXZ';
       tiltGroup.rotation.set(initFoot.pitch, 0, initFoot.roll);
       root.add(tiltGroup);
+
+      // Subtle ray-traced-style ground contact AO darkening beneath hooves & belly
+      const contactAoMat = new THREE.MeshBasicMaterial({
+        map: getContactAoTexture(),
+        transparent: true,
+        opacity: 0.48,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+      });
+      const contactAoMesh = new THREE.Mesh(this.contactAoGeo, contactAoMat);
+      contactAoMesh.position.set(0, 0.03, 0.02);
+      contactAoMesh.renderOrder = 2;
+      tiltGroup.add(contactAoMesh);
 
       const procedural = buildArticulatedArabianHorse(spec);
       tiltGroup.add(procedural.group);
@@ -1157,6 +1177,7 @@ export class DesertHorseSystem {
         remoteSpeedMs: 0,
         root,
         tiltGroup,
+        contactAoMat,
         procedural,
         glbWrap: null,
         spineBone: null,
@@ -1379,6 +1400,13 @@ export class DesertHorseSystem {
 
   public isMounted(): boolean {
     return this.mountedHorse !== null;
+  }
+
+  public setContactAoScale(scale: number): void {
+    this.contactAoScale = clamp(scale, 0.2, 1.25);
+    for (const h of this.horses) {
+      h.contactAoMat.opacity = 0.48 * this.contactAoScale;
+    }
   }
 
   public getMountedHorseId(): string | null {
@@ -2329,11 +2357,13 @@ export class DesertHorseSystem {
       h.mixer?.stopAllAction();
       this.scene.remove(h.root);
       this.scene.remove(h.leftRein.mesh, h.rightRein.mesh);
+      h.contactAoMat.dispose();
       h.leftRein.geo.dispose();
       h.leftRein.mat.dispose();
       h.rightRein.geo.dispose();
       h.rightRein.mat.dispose();
     }
+    this.contactAoGeo.dispose();
     for (const p of this.dustPuffs) {
       this.scene.remove(p.mesh);
       p.mat.dispose();

@@ -5,6 +5,7 @@ import { clamp } from '../lib/terrain.ts';
 import type { VehicleConfig, VehicleState } from '../lib/vehiclePhysics.ts';
 import type { TowHudState } from '../scene/towSystem.ts';
 import type { VehicleAccessoryState } from '../scene/vehicleAccessories.ts';
+import type { GraphicsQualityPreset } from '../scene/graphicsPipeline.ts';
 import type { WeatherPreset, WeatherSnapshot } from '../scene/weatherSystem.ts';
 
 export interface BinocularsHudState {
@@ -47,6 +48,7 @@ export interface HudActions {
   onToggleTornadoAudio(): void;
   onTriggerTornadoNow(): void;
   onSelectCharacter(id: CharacterId): void;
+  onSelectGraphicsPreset(preset: GraphicsQualityPreset): void;
 }
 
 export class HudController {
@@ -145,6 +147,7 @@ export class HudController {
   private readonly tornadoAudioBtnEl: HTMLButtonElement | null;
   private readonly tornadoNowBtnEl: HTMLButtonElement | null;
   private readonly characterBtns: Record<CharacterId, HTMLButtonElement | null>;
+  private readonly graphicsBtns: Record<GraphicsQualityPreset, HTMLButtonElement | null>;
   private weatherToastMessage: string | null = null;
 
   private readonly onAirDownClick: () => void;
@@ -284,6 +287,17 @@ export class HudController {
       this.characterBtns[charId]?.addEventListener('click', () => {
         actions.onSelectCharacter(charId);
         this.characterBtns[charId]?.blur();
+      });
+    });
+    this.graphicsBtns = {
+      low: document.getElementById('btn-gfx-low') as HTMLButtonElement | null,
+      high: document.getElementById('btn-gfx-high') as HTMLButtonElement | null,
+      rt_lite: document.getElementById('btn-gfx-rt') as HTMLButtonElement | null,
+    };
+    (['low', 'high', 'rt_lite'] as const).forEach((presetKey) => {
+      this.graphicsBtns[presetKey]?.addEventListener('click', () => {
+        actions.onSelectGraphicsPreset(presetKey);
+        this.graphicsBtns[presetKey]?.blur();
       });
     });
 
@@ -530,6 +544,12 @@ export class HudController {
   public syncCharacter(id: CharacterId): void {
     (['char_adventurer', 'char_casual', 'char_tactical'] as const).forEach((charId) => {
       this.characterBtns[charId]?.classList.toggle('is-active', charId === id);
+    });
+  }
+
+  public syncGraphicsPreset(preset: GraphicsQualityPreset): void {
+    (['low', 'high', 'rt_lite'] as const).forEach((presetKey) => {
+      this.graphicsBtns[presetKey]?.classList.toggle('is-active', presetKey === preset);
     });
   }
 

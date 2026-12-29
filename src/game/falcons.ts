@@ -3,6 +3,7 @@ import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js
 import { loadCachedGltf, type CachedGltfAsset } from '../lib/glbCache.ts';
 import { clamp, sampleDuneHeight, WORLD_RADIUS } from '../lib/terrain.ts';
 import { getHarmonizedDustColorHex } from '../scene/desertEnvironment.ts';
+import { getContactAoTexture, getSoftRadialMaskTexture } from '../scene/particlePool.ts';
 import type { WeatherSnapshot } from '../scene/weatherSystem.ts';
 import type { FalconPreyProvider } from './hunting.ts';
 
@@ -95,6 +96,9 @@ interface DesertFalcon {
   flapStateTimer: number;
   isFlapping: boolean;
   shadowEnabled: boolean;
+  /** Subtle ground contact AO / low-altitude shadow spot projected onto terrain during low swoops & dives */
+  groundAoMesh: THREE.Mesh;
+  groundAoMat: THREE.MeshBasicMaterial;
 }
 
 let probedFalconUrl: string | null | undefined;
@@ -483,13 +487,15 @@ export class DesertFalconSystem {
   private readonly falcons: DesertFalcon[] = [];
   private isDisposed = false;
 
-  // InstancedMesh pool for falcon ground-skim dust puffs on prey snatch
+  // InstancedMesh pool for falcon ground-skim dust puffs on prey snatch (soft radial mask, zero square quads)
   private readonly maxSkimPuffs = 48;
   private readonly skimPuffs: SkimDustPuff[] = [];
   private skimCursor = 0;
-  private readonly skimGeo: THREE.SphereGeometry;
-  private readonly skimMat: THREE.MeshLambertMaterial;
+  private readonly skimGeo: THREE.PlaneGeometry;
+  private readonly skimMat: THREE.MeshBasicMaterial;
   private readonly skimMesh: THREE.InstancedMesh;
+  private readonly groundAoGeo: THREE.PlaneGeometry;
+  private contactAoScale = 1.0;
   private readonly tmpDummy = new THREE.Object3D();
   private lastPreyProvider: FalconPreyProvider | null = null;
 
@@ -497,17 +503,22 @@ export class DesertFalconSystem {
     this.scene = scene;
     this.sharedAssets = createSharedFalconAssets();
 
-    // Initialize ground-skim InstancedMesh dust puff pool
-    this.skimGeo = new THREE.SphereGeometry(0.18, 6, 5);
-    this.skimMat = new THREE.MeshLambertMaterial({
+    // Initialize ground-skim InstancedMesh dust puff pool using shared soft radial mask
+    this.skimGeo = new THREE.PlaneGeometry(0.55, 0.55);
+    this.skimMat = new THREE.MeshBasicMaterial({
+      map: getSoftRadialMaskTexture(),
       color: getHarmonizedDustColorHex(),
       transparent: true,
-      opacity: 0.48,
+      opacity: 0.52,
       depthWrite: false,
+      side: THREE.DoubleSide,
     });
     this.skimMesh = new THREE.InstancedMesh(this.skimGeo, this.skimMat, this.maxSkimPuffs);
     this.skimMesh.frustumCulled = false;
     this.skimMesh.renderOrder = 3;
+
+    this.groundAoGeo = new THREE.PlaneGeometry(2.4, 2.4);
+    this.groundAoGeo.rotateX(-Math.PI / 2);
     this.tmpDummy.position.set(0, -999, 0);
     this.tmpDummy.scale.setScalar(0.0001);
     this.tmpDummy.updateMatrix();
@@ -556,6 +567,19 @@ export class DesertFalconSystem {
       procedural.root.position.set(x, y, z);
       scene.add(procedural.root);
 
+      const groundAoMat = new THREE.MeshBasicMaterial({
+        map: getContactAoTexture(),
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+      });
+      const groundAoMesh = new THREE.Mesh(this.groundAoGeo, groundAoMat);
+      groundAoMesh.renderOrder = 2;
+      groundAoMesh.visible = false;
+      scene.add(groundAoMesh);
+
       const driftAng = i * 1.37 + 0.5;
       const falcon: DesertFalcon = {
         id: i,
@@ -595,6 +619,8 @@ export class DesertFalconSystem {
         flapStateTimer: 2.5 + i * 1.1,
         isFlapping: i % 2 === 1,
         shadowEnabled: false,
+        groundAoMesh,
+        groundAoMat,
       };
       this.falcons.push(falcon);
     }
@@ -688,6 +714,10 @@ export class DesertFalconSystem {
       for (const m of f.procedural.meshes) m.castShadow = cast;
     }
     for (const m of f.glbMeshes) m.castShadow = cast;
+  }
+
+  public setContactAoScale(scale: number): void {
+    this.contactAoScale = clamp(scale, 0.2, 1.25);
   }
 
   public update(
@@ -1016,10 +1046,21 @@ export class DesertFalconSystem {
       f.root.rotation.order = 'YXZ';
       f.root.rotation.set(f.pitch, f.heading, f.bankRoll);
 
-      // Cast subtle dune shadows when soaring/diving low (< 38m above terrain)
+      // Cast subtle dune shadows & grounded contact AO spot when soaring/diving low (< 38m above terrain)
       const terrainNowY = sampleDuneHeight(f.pos.x, f.pos.z);
       const actualAboveGround = f.pos.y - terrainNowY;
       this.setFalconShadowCasting(f, actualAboveGround < 38 && stormIntensity < 0.55);
+
+      const showLowAo = actualAboveGround < 28 && stormIntensity < 0.6 && nightFactor < 0.7;
+      f.groundAoMesh.visible = showLowAo;
+      if (showLowAo) {
+        const proximity = clamp(1 - actualAboveGround / 28, 0, 1);
+        f.groundAoMesh.position.set(f.pos.x, terrainNowY + 0.055, f.pos.z);
+        f.groundAoMesh.rotation.y = f.heading;
+        const aoScaleXZ = 0.72 + (1 - proximity) * 1.45;
+        f.groundAoMesh.scale.set(aoScaleXZ, 1, aoScaleXZ * 0.78);
+        f.groundAoMat.opacity = clamp((0.12 + proximity * proximity * 0.42) * this.contactAoScale, 0, 0.58);
+      }
 
       // 5. Alternate smoothly between slow deliberate wingbeats and thermal gliding
       f.flapStateTimer -= safeDt;
@@ -1140,7 +1181,7 @@ export class DesertFalconSystem {
       const t = p.age / p.maxAge;
       const sc = p.baseScale * (0.7 + t * 2.1) * (t > 0.6 ? clamp((1 - t) / 0.4, 0, 1) : 1);
       this.tmpDummy.position.set(p.x, p.y, p.z);
-      this.tmpDummy.rotation.set(0, 0, 0);
+      this.tmpDummy.rotation.set(-Math.PI * 0.28, (i * 1.1) % (Math.PI * 2), 0);
       this.tmpDummy.scale.setScalar(Math.max(0.001, sc));
       this.tmpDummy.updateMatrix();
       this.skimMesh.setMatrixAt(i, this.tmpDummy.matrix);
@@ -1158,12 +1199,14 @@ export class DesertFalconSystem {
         f.carriedPreyId = null;
       }
       f.mixer?.stopAllAction();
-      this.scene.remove(f.root);
+      this.scene.remove(f.root, f.groundAoMesh);
+      f.groundAoMat.dispose();
     }
     this.falcons.length = 0;
     this.scene.remove(this.skimMesh);
     this.skimGeo.dispose();
     this.skimMat.dispose();
+    this.groundAoGeo.dispose();
     this.sharedAssets.dispose();
   }
 }

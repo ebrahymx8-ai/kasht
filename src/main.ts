@@ -29,6 +29,12 @@ import {
 } from './lib/vehicles.ts';
 import { VehiclePhysics } from './lib/vehiclePhysics.ts';
 import { createDesertEnvironment } from './scene/desertEnvironment.ts';
+import {
+  resolveInitialGraphicsPreset,
+  RtLiteReflectionPipeline,
+  saveGraphicsPreset,
+  type GraphicsQualityPreset,
+} from './scene/graphicsPipeline.ts';
 import { createOffroadRig } from './scene/offroadRig.ts';
 import { SandDustSystem, TireTrackSystem } from './scene/effects.ts';
 import { DesertWeatherSystem } from './scene/weatherSystem.ts';
@@ -39,7 +45,7 @@ import { DesertFalconSystem } from './game/falcons.ts';
 import { DesertHorseSystem, type HorseHudState } from './game/horses.ts';
 import { DesertHuntingSystem } from './game/hunting.ts';
 import { MultiplayerManager, type MultiplayerHudState } from './game/multiplayer.ts';
-import { InputController } from './ui/controls.ts';
+import { InputController, isTouchMobileDevice } from './ui/controls.ts';
 import { HudController } from './ui/hud.ts';
 import { GarageController } from './ui/garage.ts';
 import { MultiplayerModalController } from './ui/multiplayerUi.ts';
@@ -242,6 +248,10 @@ function bootstrap(): void {
 
   // 3. Core desert environment (golden-hour PMREM HDRI, volumetric sun haze, lighting, sky, terrain, workshop) + player rig FIRST
   const environment = createDesertEnvironment(scene, renderer);
+  const initialGraphicsPreset: GraphicsQualityPreset = resolveInitialGraphicsPreset(
+    isTouchMobileDevice(),
+  );
+  const rtPipeline = new RtLiteReflectionPipeline(renderer, scene, initialGraphicsPreset);
   const weatherSystem = new DesertWeatherSystem(scene);
   const speedMotionEl = document.getElementById('speed-motion-overlay');
   const rig = createOffroadRig(physics.config);
@@ -875,6 +885,10 @@ function bootstrap(): void {
       multiplayer?.setLocalCharacterId(charId);
       hud.syncCharacter(charId);
     },
+    onSelectGraphicsPreset: (preset) => {
+      saveGraphicsPreset(preset);
+      applyGraphicsQualityPreset(preset);
+    },
   });
   hud.syncCharacter(initialCharacterId);
 
@@ -947,10 +961,11 @@ function bootstrap(): void {
     },
   };
 
-  // Clean up weather vortex meshes, falcons, horse audio, WebAudio context & multiplayer listeners on unmount
+  // Clean up weather vortex meshes, falcons, horse audio, RT-Lite probe, WebAudio & multiplayer on unmount
   const handlePageUnload = (): void => {
     falconSystem?.dispose();
     horseSystem?.dispose();
+    rtPipeline.dispose();
     weatherSystem.dispose();
     multiplayer?.dispose();
   };
@@ -970,9 +985,23 @@ function bootstrap(): void {
     );
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const dprCap = rtPipeline.getProfile().pixelRatioCap;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
     renderer.setSize(w, h, false);
   };
+
+  const applyGraphicsQualityPreset = (preset: GraphicsQualityPreset): void => {
+    const profile = rtPipeline.setPreset(preset);
+    environment.setQualityProfile(profile);
+    rig.setGraphicsScale(profile.envIntensityScale, profile.aoOpacityScale);
+    sandDust.setBudgetScale(profile.particleBudgetScale);
+    weatherSystem.setQualityBudget(profile.particleBudgetScale);
+    horseSystem?.setContactAoScale(profile.aoOpacityScale);
+    falconSystem?.setContactAoScale(profile.aoOpacityScale);
+    hud.syncGraphicsPreset(preset);
+    onResize();
+  };
+  applyGraphicsQualityPreset(initialGraphicsPreset);
   const onFullscreenChange = (): void => {
     hud.setFullscreenState(isDocumentFullscreen());
     onResize();
@@ -1292,7 +1321,7 @@ function bootstrap(): void {
     try {
       tireTracks.update(state);
       sandDust.setScopedMode(isBinocularsActive);
-      sandDust.update(frameDt, state);
+      sandDust.update(frameDt, state, environment.getGroundWetness());
     } catch (err) {
       logSubsystemError('tick-effects', 'Effects update failed:', err);
     }
@@ -1315,8 +1344,10 @@ function bootstrap(): void {
       const scopedNow = isBinocularsActive;
       weatherSystem.setScopedMode(scopedNow);
       environment.setScopedMode(scopedNow);
-      environment.applyWeather(weatherSnap, scopedNow, renderer);
-      rig.setRainWetness(weatherSnap.rainIntensity);
+      environment.applyWeather(weatherSnap, scopedNow, renderer, frameDt);
+      const wetNow = environment.getGroundWetness();
+      rig.setRainWetness(wetNow);
+      rtPipeline.update(frameDt, state.position, rig.root, weatherSnap, wetNow, scopedNow);
 
       // Auto-enable headlights/tail lights during المغرب، العشا، الليل، الفجر, rain, or عجاج unless manually overridden
       if (!manualHeadlightsOverride) {

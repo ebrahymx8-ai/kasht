@@ -18,6 +18,7 @@ import {
   computeVehicleCabinLayout,
   type VehicleCabinLayout,
 } from './cabinOccupant.ts';
+import { getContactAoTexture } from './particlePool.ts';
 import {
   buildVehicleLightsRig,
   buildVehiclePanelsRig,
@@ -86,6 +87,8 @@ export interface OffroadRigVisual {
   setAccessoryState(partial: Partial<VehicleAccessoryState>): void;
   getAccessoryState(): VehicleAccessoryState;
   setRainWetness(wetness: number): void;
+  /** Scales PBR reflections (hood/glass/rims) & undercarriage ground contact AO from active graphics preset */
+  setGraphicsScale(envScale: number, aoScale: number): void;
   getDriverDoorWorldStandPos(outPos: THREE.Vector3): THREE.Vector3;
   /** Returns active normalized vehicle bounding radius (meters) for consistent chase camera framing */
   getBoundingRadius(): number;
@@ -702,6 +705,26 @@ export function createOffroadRig(
   const enableSpotlights = rigOptions?.enableSpotlights ?? true;
   const root = new THREE.Group();
   root.rotation.order = 'YXZ';
+
+  // Grounded soft radial undercarriage ambient-occlusion shadow (mimics ray-traced chassis contact darkening)
+  const contactAoGeo = new THREE.PlaneGeometry(3.25, 5.45);
+  contactAoGeo.rotateX(-Math.PI / 2);
+  const contactAoMat = new THREE.MeshBasicMaterial({
+    map: getContactAoTexture(),
+    transparent: true,
+    opacity: 0.62,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+  });
+  const contactAoMesh = new THREE.Mesh(contactAoGeo, contactAoMat);
+  contactAoMesh.name = 'vehicle_chassis_contact_ao';
+  contactAoMesh.position.set(0, -0.78, 0);
+  contactAoMesh.renderOrder = 2;
+  root.add(contactAoMesh);
+
+  let envIntensityScale = 1.15;
+  let contactAoScale = 1.0;
 
   let isDisposed = false;
   let activeLoadToken = 0;
@@ -1333,6 +1356,7 @@ export function createOffroadRig(
       const baseBodyRough = isBlack ? 0.44 : 0.34;
       const wetRough = baseBodyRough * (1 - clamped * 0.48);
       bodyMat.roughness = wetRough;
+      bodyMat.envMapIntensity = (isBlack ? 0.95 : 1.25) * envIntensityScale + clamped * 0.35;
       bodyMat.needsUpdate = true;
 
       if (glbMountedGroup) {
@@ -1344,11 +1368,21 @@ export function createOffroadRig(
             // Gloss up painted exterior panels subtly when wet without disturbing chrome or matte tires
             if (m.metalness > 0.14 && m.metalness < 0.45 && m.roughness < 0.65 && !m.transparent) {
               m.roughness = Math.max(0.14, wetRough);
-              m.envMapIntensity = (isBlack ? 0.95 : 1.25) + clamped * 0.35;
+              m.envMapIntensity = ((isBlack ? 0.95 : 1.25) + clamped * 0.35) * envIntensityScale;
+            } else if (m.transparent || m.metalness >= 0.72) {
+              // Keep glass, chrome grilles & alloy rims reflecting the live environment probe crisply
+              m.envMapIntensity = (m.transparent ? 1.35 : 1.45) * envIntensityScale;
             }
           }
         });
       }
+    },
+    setGraphicsScale(envScale: number, aoScale: number) {
+      envIntensityScale = Math.max(0.5, Math.min(1.65, envScale));
+      contactAoScale = Math.max(0.2, Math.min(1.25, aoScale));
+      const prevWet = lastAppliedRainWetness;
+      lastAppliedRainWetness = -1;
+      this.setRainWetness(Math.max(0, prevWet));
     },
     getDriverDoorWorldStandPos(outPos: THREE.Vector3) {
       root.updateMatrixWorld(true);
@@ -1400,6 +1434,22 @@ export function createOffroadRig(
       const airDownRatio = 1 - Math.max(0, Math.min(1, psiNorm));
       const bulgeWidth = 1.0 + airDownRatio * 0.16;
       const sidewallSquat = 1.0 - airDownRatio * 0.065;
+
+      // Keep grounded chassis contact AO hugging terrain right below undercarriage (fades when airborne/flipped)
+      const groundedWheels =
+        (state.wheelContacts[0].grounded ? 1 : 0) +
+        (state.wheelContacts[1].grounded ? 1 : 0) +
+        (state.wheelContacts[2].grounded ? 1 : 0) +
+        (state.wheelContacts[3].grounded ? 1 : 0);
+      const avgContactY =
+        (state.wheelContacts[0].y +
+          state.wheelContacts[1].y +
+          state.wheelContacts[2].y +
+          state.wheelContacts[3].y) *
+        0.25;
+      contactAoMesh.position.y = Math.max(-1.65, Math.min(-0.32, avgContactY - state.position.y + 0.045));
+      contactAoMesh.visible = !state.flipped && groundedWheels > 0 && contactAoScale > 0.05;
+      contactAoMat.opacity = (0.28 + (groundedWheels / 4) * 0.38) * contactAoScale;
 
       if (glbMountedGroup) {
         // Keep tires flush on concrete slab & sand even after purchasing suspension lift upgrades
@@ -1469,6 +1519,8 @@ export function createOffroadRig(
     },
     dispose() {
       isDisposed = true;
+      contactAoGeo.dispose();
+      contactAoMat.dispose();
       clearCurrentGlb();
       fallbackLights.dispose();
       fallbackPanels.dispose();

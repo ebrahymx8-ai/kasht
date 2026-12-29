@@ -2,10 +2,10 @@ import * as THREE from 'three';
 import { clamp, sampleDuneHeight, sampleTerrain } from '../lib/terrain.ts';
 import type { VehicleState } from '../lib/vehiclePhysics.ts';
 import {
-  getActiveSandTheme,
   getHarmonizedDustColorHex,
   sampleTerrainSurfaceTint,
 } from './desertEnvironment.ts';
+import { getSoftRadialMaskTexture, getWetDropletMaskTexture } from './particlePool.ts';
 
 /**
  * Keeps the TireTrackSystem lifecycle interface intact while omitting floating tire-track
@@ -43,23 +43,7 @@ interface DustParticle {
   active: boolean;
 }
 
-function createDustSpriteTexture(): THREE.CanvasTexture {
-  const theme = getActiveSandTheme();
-  const size = 64;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
-  grad.addColorStop(0, theme.dustSpriteInnerRgba);
-  grad.addColorStop(0.5, theme.dustSpriteMidRgba);
-  grad.addColorStop(1, theme.dustSpriteOuterRgba);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, size, size);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
+// Shared radial masks live in particlePool.ts (zero square quads)
 
 interface SandChunkParticle {
   x: number;
@@ -98,18 +82,22 @@ export class SandDustSystem {
   private cursor = 0;
   private readonly geometry: THREE.BufferGeometry;
   private readonly material: THREE.PointsMaterial;
-  private readonly texture: THREE.CanvasTexture;
+  private readonly dryTexture: THREE.CanvasTexture;
+  private readonly wetTexture: THREE.CanvasTexture;
   private readonly points: THREE.Points;
   private readonly dustColor = new THREE.Color(getHarmonizedDustColorHex());
+  private readonly wetSplashColor = new THREE.Color('#5a4838');
+  private readonly activePuffColor = new THREE.Color(getHarmonizedDustColorHex());
   private spawnAccum = 0;
+  private budgetScale = 1.0;
 
-  // InstancedMesh sand chunk spray pool (capped at 200 instances for smooth 60 FPS)
+  // InstancedMesh sand chunk / stone / wet-mud splash pool (capped at 200 instances for smooth 60 FPS)
   private readonly maxChunks = 200;
   private readonly chunks: SandChunkParticle[] = [];
   private chunkCursor = 0;
   private chunkSpawnAccum = 0;
   private readonly chunkGeo: THREE.DodecahedronGeometry;
-  private readonly chunkMat: THREE.MeshLambertMaterial;
+  private readonly chunkMat: THREE.MeshStandardMaterial;
   private readonly chunkMesh: THREE.InstancedMesh;
   private readonly tmpDummy = new THREE.Object3D();
   private readonly tmpChunkColor = new THREE.Color();
@@ -137,10 +125,11 @@ export class SandDustSystem {
     this.geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     this.geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
-    this.texture = createDustSpriteTexture();
+    this.dryTexture = getSoftRadialMaskTexture();
+    this.wetTexture = getWetDropletMaskTexture();
     this.material = new THREE.PointsMaterial({
       size: 1.05,
-      map: this.texture,
+      map: this.dryTexture,
       vertexColors: true,
       transparent: true,
       opacity: 0.24,
@@ -153,10 +142,12 @@ export class SandDustSystem {
     this.points.renderOrder = 3;
     scene.add(this.points);
 
-    // Initialize InstancedMesh desert sand chunk pool with per-instance terrain-matched grain colors
+    // Initialize InstancedMesh desert sand chunk / gravel / wet-splash pool
     this.chunkGeo = new THREE.DodecahedronGeometry(0.052, 0);
-    this.chunkMat = new THREE.MeshLambertMaterial({
+    this.chunkMat = new THREE.MeshStandardMaterial({
       color: '#ffffff',
+      roughness: 0.88,
+      metalness: 0.04,
     });
     this.chunkMesh = new THREE.InstancedMesh(this.chunkGeo, this.chunkMat, this.maxChunks);
     this.chunkMesh.frustumCulled = false;
@@ -200,6 +191,10 @@ export class SandDustSystem {
     this.chunkMesh.visible = !isScoped;
   }
 
+  public setBudgetScale(scale: number): void {
+    this.budgetScale = clamp(scale, 0.4, 1.0);
+  }
+
   public clear(): void {
     const posAttr = this.geometry.attributes.position as THREE.BufferAttribute;
     const posArr = posAttr.array as Float32Array;
@@ -219,8 +214,21 @@ export class SandDustSystem {
     this.chunkMesh.instanceMatrix.needsUpdate = true;
   }
 
-  public update(dt: number, state: VehicleState): void {
+  public update(dt: number, state: VehicleState, groundWetness = 0): void {
     const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.08) : 1 / 60;
+    const wet = clamp(groundWetness, 0, 1);
+
+    // Shift wheel spray dynamically between dry desert dust and dark glossy wet-sand splashes during مطر
+    const wantMap = wet > 0.35 ? this.wetTexture : this.dryTexture;
+    if (this.material.map !== wantMap) {
+      this.material.map = wantMap;
+      this.material.needsUpdate = true;
+    }
+    this.material.opacity = 0.24 + wet * 0.14;
+    this.material.size = 1.05 - wet * 0.22;
+    this.activePuffColor.copy(this.dustColor).lerp(this.wetSplashColor, wet * 0.78);
+    this.chunkMat.roughness = 0.88 - wet * 0.62;
+    this.chunkMat.metalness = 0.04 + wet * 0.14;
     const sinH = Math.sin(state.heading);
     const cosH = Math.cos(state.heading);
     const backX = sinH;
@@ -237,11 +245,13 @@ export class SandDustSystem {
     // Stronger roost spray when diffLock (4x4) is engaged in soft/deep sand
     const diffLockSandBoost = is4wd ? 1.0 + clamp(state.bogging * 0.85, 0.2, 0.75) : 1.0;
 
-    // 1. Spawn soft fading dust puffs:
+    // 1. Spawn soft fading dust puffs (or dark wet-sand mist/splashes during مطر):
     //    - Diff OFF (RWD): strictly from rear wheels [2, 3], scaled by rear slip & throttle
     //    - Diff ON  (4x4): from all 4 wheels [0, 1, 2, 3] proportional to per-wheel slip & throttle
     const emitRate =
-      (state.digging ? 42 : 22 + throttleEffort * 8 + driftFactor * 16) * (is4wd ? 1.25 : 1.0);
+      (state.digging ? 42 : 22 + throttleEffort * 8 + driftFactor * 16) *
+      (is4wd ? 1.25 : 1.0) *
+      this.budgetScale;
     this.spawnAccum += safeDt * emitRate;
     const emitBudget = Math.floor(this.spawnAccum);
     this.spawnAccum -= emitBudget;
@@ -310,12 +320,13 @@ export class SandDustSystem {
       }
     }
 
-    // 2. Spawn dynamic InstancedMesh stones/gravel & sand clods strictly from powered wheels:
+    // 2. Spawn dynamic InstancedMesh stones/gravel, sand clods & dark wet-sand splashes strictly from powered wheels:
     //    - Diff OFF (RWD): front wheels suppressed (zero stones/sand spray); rear wheels [2, 3] only
     //    - Diff ON  (4x4): all 4 wheels [0, 1, 2, 3] scaled by per-wheel slip, throttle & surface type
     const chunkBaseRate =
       (state.digging ? 95 : 38 + throttleEffort * 24 + driftFactor * 36 + state.bogging * 42) *
-      (is4wd ? diffLockSandBoost * 1.28 : 1.0);
+      (is4wd ? diffLockSandBoost * 1.28 : 1.0) *
+      this.budgetScale;
     this.chunkSpawnAccum += safeDt * chunkBaseRate;
     const chunkBudget = Math.min(12, Math.floor(this.chunkSpawnAccum));
     this.chunkSpawnAccum -= Math.floor(this.chunkSpawnAccum);
@@ -407,13 +418,15 @@ export class SandDustSystem {
           : (0.55 + Math.random() * 0.85) * (0.85 + state.bogging * 0.45);
 
         if (isStone) {
-          // Sandstone/desert gravel pebbles with subtle rock-tone variation
+          // Sandstone/desert gravel pebbles with subtle rock-tone variation (darker when rain-soaked)
           const pebbleBase = PEBBLE_PALETTE[ci % PEBBLE_PALETTE.length];
-          this.tmpChunkColor.copy(pebbleBase).multiplyScalar(0.84 + Math.random() * 0.32);
+          this.tmpChunkColor
+            .copy(pebbleBase)
+            .multiplyScalar((0.84 + Math.random() * 0.32) * (1 - wet * 0.36));
         } else {
-          // Match flying sand clods to exact local sand/grass terrain tone with natural grain variation
+          // Match flying sand clods to exact local terrain tone, shifting to dark wet-sand splashes in مطر
           sampleTerrainSurfaceTint(c.x, c.z, c.y, tSample.normal.y, this.tmpChunkColor);
-          this.tmpChunkColor.multiplyScalar(0.8 + Math.random() * 0.26);
+          this.tmpChunkColor.multiplyScalar((0.8 + Math.random() * 0.26) * (1 - wet * 0.46));
         }
         this.chunkMesh.setColorAt(ci, this.tmpChunkColor);
         chunkColorsDirty = true;
@@ -465,9 +478,9 @@ export class SandDustSystem {
       posArr[i * 3 + 1] = p.y;
       posArr[i * 3 + 2] = p.z;
 
-      colArr[i * 3] = this.dustColor.r * fade;
-      colArr[i * 3 + 1] = this.dustColor.g * fade;
-      colArr[i * 3 + 2] = this.dustColor.b * fade;
+      colArr[i * 3] = this.activePuffColor.r * fade;
+      colArr[i * 3 + 1] = this.activePuffColor.g * fade;
+      colArr[i * 3 + 2] = this.activePuffColor.b * fade;
     }
 
     posAttr.needsUpdate = true;
@@ -543,7 +556,6 @@ export class SandDustSystem {
   public dispose(): void {
     this.geometry.dispose();
     this.material.dispose();
-    this.texture.dispose();
     this.chunkGeo.dispose();
     this.chunkMat.dispose();
   }
