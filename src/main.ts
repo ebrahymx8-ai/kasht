@@ -1272,6 +1272,7 @@ function bootstrap(): void {
       state.position.y,
       focusZ,
       weatherAuthoritative,
+      camera.position,
     );
     if (weatherAuthoritative) {
       multiplayer?.syncLocalWeatherIfHost(weatherSystem.exportSyncState());

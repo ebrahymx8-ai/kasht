@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { clamp, sampleDuneHeight, WORKSHOP_ZONE } from '../lib/terrain.ts';
+import { getHarmonizedDustColorHex } from './desertEnvironment.ts';
 
 export type WeatherPreset = 'auto' | 'sun' | 'rain' | 'night' | 'sandstorm' | 'dust_tornado';
 export type DayPhaseId = 'dawn' | 'noon' | 'afternoon' | 'sunset' | 'dusk' | 'night';
@@ -65,6 +66,8 @@ export interface WeatherSnapshot {
   rainIntensity: number;
   /** 0..1 active sandstorm (غبار / عجاج) intensity (includes dust_tornado storm haze) */
   sandstormIntensity: number;
+  /** 0..1.35 low-lying drifting sand (سافي) intensity across dune crests & troughs */
+  safiIntensity: number;
   /** 0..1.4 active dust_tornado vortex & gust intensity */
   tornadoIntensity: number;
   /** Current dust_tornado state machine phase */
@@ -232,6 +235,89 @@ function createSoftDustPuffTexture(): THREE.CanvasTexture {
 }
 
 /**
+ * Soft multi-strand windblown sand-drift ("سافي") streak texture.
+ * Alpha reaches strict 0.0 well inside all four borders so quads never show hard edges.
+ */
+function createSafiStreakTexture(): THREE.CanvasTexture {
+  const w = 256;
+  const h = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, w, h);
+
+    // Layered soft elliptical filaments simulating fine drifting sand ribbons
+    const strands: Array<[number, number, number, number, number]> = [
+      [w * 0.5, h * 0.5, w * 0.46, h * 0.34, 0.52],
+      [w * 0.42, h * 0.42, w * 0.34, h * 0.2, 0.38],
+      [w * 0.58, h * 0.57, w * 0.35, h * 0.21, 0.36],
+      [w * 0.36, h * 0.62, w * 0.26, h * 0.14, 0.24],
+      [w * 0.64, h * 0.38, w * 0.25, h * 0.14, 0.24],
+    ];
+    for (const [cx, cy, rx, ry, peakAlpha] of strands) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(1, ry / rx);
+      const grad = ctx.createRadialGradient(0, 0, 1, 0, 0, rx);
+      grad.addColorStop(0, `rgba(255, 248, 236, ${peakAlpha})`);
+      grad.addColorStop(0.45, `rgba(248, 232, 206, ${(peakAlpha * 0.52).toFixed(3)})`);
+      grad.addColorStop(0.82, `rgba(235, 210, 175, ${(peakAlpha * 0.14).toFixed(3)})`);
+      grad.addColorStop(1, 'rgba(225, 195, 155, 0.0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(-rx, -rx, rx * 2, rx * 2);
+      ctx.restore();
+    }
+
+    // Apply smooth elliptical border-zeroing vignette via destination-in
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.save();
+    ctx.translate(w * 0.5, h * 0.5);
+    ctx.scale(1, h / w);
+    const maskGrad = ctx.createRadialGradient(0, 0, w * 0.1, 0, 0, w * 0.48);
+    maskGrad.addColorStop(0, 'rgba(255, 255, 255, 1.0)');
+    maskGrad.addColorStop(0.65, 'rgba(255, 255, 255, 0.85)');
+    maskGrad.addColorStop(0.92, 'rgba(255, 255, 255, 0.18)');
+    maskGrad.addColorStop(1, 'rgba(255, 255, 255, 0.0)');
+    ctx.fillStyle = maskGrad;
+    ctx.fillRect(-w * 0.5, -w * 0.5, w, w);
+    ctx.restore();
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+/** Soft feathered wind-elongated sand grain speck for low-altitude saltating سافي */
+function createSafiGrainTexture(): THREE.CanvasTexture {
+  const w = 64;
+  const h = 32;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.save();
+    ctx.translate(w * 0.5, h * 0.5);
+    ctx.scale(1, h / w);
+    const grad = ctx.createRadialGradient(0, 0, 1, 0, 0, w * 0.46);
+    grad.addColorStop(0, 'rgba(255, 248, 234, 0.92)');
+    grad.addColorStop(0.45, 'rgba(244, 224, 192, 0.46)');
+    grad.addColorStop(1, 'rgba(225, 195, 155, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(-w * 0.5, -w * 0.5, w, w);
+    ctx.restore();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
  * Lightweight procedural WebAudio desert wind & dust-vortex cue (zero external audio files).
  * Safely unlocks on first user pointer/keyboard gesture and disposes cleanly on unmount.
  */
@@ -385,6 +471,28 @@ interface AirborneSandGrain {
   phase: number;
 }
 
+interface SafiSheetSlot {
+  x: number;
+  z: number;
+  baseClearance: number;
+  speed: number;
+  scaleX: number;
+  scaleY: number;
+  rollTilt: number;
+  phase: number;
+}
+
+interface SafiGrainSlot {
+  x: number;
+  z: number;
+  speed: number;
+  maxHop: number;
+  hopFreq: number;
+  scaleX: number;
+  scaleY: number;
+  phase: number;
+}
+
 interface VortexDebrisSlot {
   angle: number;
   heightNorm: number;
@@ -398,6 +506,7 @@ interface VortexShellLayer {
   uniforms: {
     uTime: { value: number };
     uOpacity: { value: number };
+    uNightFactor: { value: number };
     uColorCore: { value: THREE.Color };
     uColorEdge: { value: THREE.Color };
     uSwirlSpeed: { value: number };
@@ -435,6 +544,7 @@ function createVortexFunnelLayer(
   const uniforms = {
     uTime: { value: 0 },
     uOpacity: { value: 0 },
+    uNightFactor: { value: 0 },
     uColorCore: { value: new THREE.Color(colorCoreHex) },
     uColorEdge: { value: new THREE.Color(colorEdgeHex) },
     uSwirlSpeed: { value: swirlSpeed },
@@ -445,6 +555,7 @@ function createVortexFunnelLayer(
   const mat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
+    blending: THREE.NormalBlending,
     side: THREE.DoubleSide,
     uniforms,
     vertexShader: /* glsl */ `
@@ -462,7 +573,7 @@ function createVortexFunnelLayer(
         vHeightT = h;
 
         // Graceful trumpet flare (narrow agile base -> sweeping wide dusty crown)
-        float flare = 0.72 + 0.52 * pow(h, 1.45);
+        float flare = 0.72 + 0.56 * pow(h, 1.45);
         vec3 p = position;
         p.x *= flare;
         p.z *= flare;
@@ -485,6 +596,7 @@ function createVortexFunnelLayer(
     fragmentShader: /* glsl */ `
       uniform float uTime;
       uniform float uOpacity;
+      uniform float uNightFactor;
       uniform vec3 uColorCore;
       uniform vec3 uColorEdge;
       uniform float uSwirlSpeed;
@@ -539,19 +651,21 @@ function createVortexFunnelLayer(
         float n2 = fbm(swirlUv2);
         float dustDensity = smoothstep(0.24, 0.84, n1 * 0.62 + n2 * 0.48);
 
-        // Soft silhouette Fresnel fade so cylinder sides NEVER look sharp or boxy
+        // Soft silhouette Fresnel fade so cylinder sides NEVER look sharp, boxy, or rim-hard
         vec3 viewDir = normalize(cameraPosition - vWorldPos);
         float ndv = abs(dot(normalize(vWorldNormal), viewDir));
-        float edgeFeather = smoothstep(0.06, 0.58, ndv);
+        float edgeFeather = pow(smoothstep(0.08, 0.68, ndv), 1.25);
 
-        // Smooth top & bottom vertical feathering into dunes and desert sky
-        float bottomFade = smoothstep(0.0, 0.14, vHeightT);
-        float topFade = 1.0 - smoothstep(0.58, 1.0, vHeightT);
+        // Smooth top & bottom vertical feathering into dunes and desert sky (zero dark top cap)
+        float bottomFade = smoothstep(0.0, 0.16, vHeightT);
+        float topFade = pow(1.0 - smoothstep(0.44, 0.98, vHeightT), 1.4);
 
         float alpha = dustDensity * edgeFeather * bottomFade * topFade * uOpacity;
         if (alpha < 0.004) discard;
 
-        vec3 col = mix(uColorCore, uColorEdge, clamp(vHeightT * 0.72 + n2 * 0.35, 0.0, 1.0));
+        vec3 dayCol = mix(uColorCore, uColorEdge, clamp(vHeightT * 0.72 + n2 * 0.35, 0.0, 1.0));
+        vec3 nightCol = dayCol * vec3(0.32, 0.36, 0.46);
+        vec3 col = mix(dayCol, nightCol, clamp(uNightFactor * 0.78, 0.0, 0.78));
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -578,6 +692,7 @@ export class DesertWeatherSystem {
   private timeOfDay = 0.46;
   private rainIntensity = 0;
   private sandstormIntensity = 0;
+  private safiIntensity = 0;
   private isScoped = false;
 
   // Recurring 6-minute (360s) dust_tornado state machine
@@ -630,12 +745,46 @@ export class DesertWeatherSystem {
   private readonly airborneMat: THREE.PointsMaterial;
   private readonly airbornePoints: THREE.Points;
 
+  // Low-lying ground-hugging drifting sand ("سافي") ribbons + skimming sand grains
+  private readonly safiSheetCount = 175;
+  private readonly safiSheets: SafiSheetSlot[] = [];
+  private readonly safiSheetGeo: THREE.PlaneGeometry;
+  private readonly safiSheetUniforms: {
+    uMap: { value: THREE.Texture };
+    uTime: { value: number };
+    uOpacity: { value: number };
+    uNightFactor: { value: number };
+    uCameraPos: { value: THREE.Vector3 };
+    uWorkshopPos: { value: THREE.Vector2 };
+    uWorkshopRadius: { value: number };
+    uColorLight: { value: THREE.Color };
+    uColorWarm: { value: THREE.Color };
+  };
+  private readonly safiSheetMat: THREE.ShaderMaterial;
+  private readonly safiSheetMesh: THREE.InstancedMesh;
+
+  private readonly safiGrainCount = 220;
+  private readonly safiGrains: SafiGrainSlot[] = [];
+  private readonly safiGrainGeo: THREE.PlaneGeometry;
+  private readonly safiGrainUniforms: {
+    uMap: { value: THREE.Texture };
+    uOpacity: { value: number };
+    uNightFactor: { value: number };
+    uCameraPos: { value: THREE.Vector3 };
+    uWorkshopPos: { value: THREE.Vector2 };
+    uWorkshopRadius: { value: number };
+    uColor: { value: THREE.Color };
+  };
+  private readonly safiGrainMat: THREE.ShaderMaterial;
+  private readonly safiGrainMesh: THREE.InstancedMesh;
+
   // Multi-layered swirling dust_tornado vortex assembly (3 concentric funnel layers + ground collar + debris spiral)
   private readonly vortexGroup: THREE.Group;
   private readonly vortexLayers: VortexShellLayer[] = [];
   private readonly vortexCollarUniforms: {
     uTime: { value: number };
     uOpacity: { value: number };
+    uNightFactor: { value: number };
   };
   private readonly vortexDebrisCount = 280;
   private readonly vortexDebris: VortexDebrisSlot[] = [];
@@ -855,6 +1004,220 @@ export class DesertWeatherSystem {
     scene.add(this.airbornePoints);
     this.disposables.push(puffTex, this.airborneGeo, this.airborneMat);
 
+    // 5b. Low-Lying Ground-Hugging Drifting Sand ("سافي") Feathered Sheet Ribbons + Skimming Grains
+    const baseDustColor = new THREE.Color(getHarmonizedDustColorHex());
+    const safiLightColor = baseDustColor.clone().lerp(new THREE.Color('#f2d6ae'), 0.38);
+    const safiWarmColor = baseDustColor.clone().lerp(new THREE.Color('#c88b55'), 0.25);
+
+    const safiStreakTex = createSafiStreakTexture();
+    this.safiSheetGeo = new THREE.PlaneGeometry(7.8, 1.38, 8, 1);
+    // Lay ribbon gently flat along XZ (width along X = wind axis, thickness across Z) with slight crest arch
+    this.safiSheetGeo.rotateX(-Math.PI * 0.5);
+    const sPosAttr = this.safiSheetGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < sPosAttr.count; i++) {
+      const lx = sPosAttr.getX(i);
+      const u = clamp((lx + 3.9) / 7.8, 0, 1);
+      const arch = Math.sin(u * Math.PI) * 0.16;
+      sPosAttr.setY(i, sPosAttr.getY(i) + arch);
+    }
+    sPosAttr.needsUpdate = true;
+
+    const safiSeedArr = new Float32Array(this.safiSheetCount * 2);
+    for (let i = 0; i < this.safiSheetCount; i++) {
+      this.safiSheets.push({
+        x: (Math.random() - 0.5) * 96,
+        z: (Math.random() - 0.5) * 96,
+        baseClearance: 0.15 + Math.random() * 0.44,
+        speed: 10.5 + Math.random() * 11.5,
+        scaleX: 0.78 + Math.random() * 1.12,
+        scaleY: 0.72 + Math.random() * 0.95,
+        rollTilt: 0.16 + Math.random() * 0.22,
+        phase: Math.random() * Math.PI * 2,
+      });
+      safiSeedArr[i * 2] = Math.random() * Math.PI * 2;
+      safiSeedArr[i * 2 + 1] = 0.65 + Math.random() * 0.35;
+    }
+    this.safiSheetGeo.setAttribute('aSafiSeed', new THREE.InstancedBufferAttribute(safiSeedArr, 2));
+
+    this.safiSheetUniforms = {
+      uMap: { value: safiStreakTex },
+      uTime: { value: 0 },
+      uOpacity: { value: 0 },
+      uNightFactor: { value: 0 },
+      uCameraPos: { value: new THREE.Vector3(0, 4, 10) },
+      uWorkshopPos: { value: new THREE.Vector2(WORKSHOP_ZONE.x, WORKSHOP_ZONE.z) },
+      uWorkshopRadius: { value: WORKSHOP_ZONE.radius + 3.0 },
+      uColorLight: { value: safiLightColor },
+      uColorWarm: { value: safiWarmColor },
+    };
+
+    this.safiSheetMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      side: THREE.DoubleSide,
+      uniforms: this.safiSheetUniforms,
+      vertexShader: /* glsl */ `
+        attribute vec2 aSafiSeed;
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vWorldPos;
+        varying vec2 vSeed;
+
+        void main() {
+          vUv = uv;
+          vSeed = aSafiSeed;
+          vec3 p = position;
+          // Gentle wind-whipped ripple along the ground-skimming sand veil
+          float wave = sin(uv.x * 5.2 - uTime * 3.6 + aSafiSeed.x);
+          p.y += wave * 0.085 * sin(uv.x * 3.14159265);
+          vec4 worldPos = modelMatrix * instanceMatrix * vec4(p, 1.0);
+          vWorldPos = worldPos.xyz;
+          gl_Position = projectionMatrix * viewMatrix * worldPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D uMap;
+        uniform float uTime;
+        uniform float uOpacity;
+        uniform float uNightFactor;
+        uniform vec3 uCameraPos;
+        uniform vec2 uWorkshopPos;
+        uniform float uWorkshopRadius;
+        uniform vec3 uColorLight;
+        uniform vec3 uColorWarm;
+        varying vec2 vUv;
+        varying vec3 vWorldPos;
+        varying vec2 vSeed;
+
+        void main() {
+          // Strict analytic feathered border mask -> mathematically 0.0 at all quad edges
+          float edgeX = pow(sin(clamp(vUv.x, 0.0, 1.0) * 3.14159265), 1.45);
+          float edgeY = pow(sin(clamp(vUv.y, 0.0, 1.0) * 3.14159265), 1.65);
+          float edgeMask = edgeX * edgeY;
+
+          // Dual-layer flowing wisp sampling for organic drifting sand filaments
+          vec2 uvA = vec2(fract(vUv.x - uTime * 0.42 + vSeed.x * 0.16), vUv.y);
+          vec2 uvB = vec2(fract(vUv.x * 1.35 - uTime * 0.68 - vSeed.x * 0.23), clamp(vUv.y * 0.9 + 0.05, 0.0, 1.0));
+          float wispA = texture2D(uMap, uvA).a;
+          float wispB = texture2D(uMap, uvB).a;
+          float wisp = clamp(wispA * 0.68 + wispB * 0.52, 0.0, 1.0);
+
+          // Camera proximity feather: keep safi lighter near the camera so vehicle, ruts & wildlife stay clear
+          float camDist = length(uCameraPos - vWorldPos);
+          float nearFade = smoothstep(4.2, 13.8, camDist);
+          float farFade = 1.0 - smoothstep(32.0, 56.0, camDist);
+
+          // Shelter inside enclosed workshop bay
+          float wsDist = length(vWorldPos.xz - uWorkshopPos);
+          float wsFade = smoothstep(uWorkshopRadius - 3.5, uWorkshopRadius + 4.5, wsDist);
+
+          float alpha = wisp * edgeMask * nearFade * farFade * wsFade * vSeed.y * uOpacity;
+          if (alpha < 0.004) discard;
+
+          vec3 dayCol = mix(uColorWarm, uColorLight, clamp(wispA * 0.75 + 0.15, 0.0, 1.0));
+          vec3 nightCol = dayCol * vec3(0.34, 0.39, 0.5);
+          vec3 col = mix(dayCol, nightCol, clamp(uNightFactor * 0.8, 0.0, 0.8));
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+    });
+
+    this.safiSheetMesh = new THREE.InstancedMesh(
+      this.safiSheetGeo,
+      this.safiSheetMat,
+      this.safiSheetCount,
+    );
+    this.safiSheetMesh.frustumCulled = false;
+    this.safiSheetMesh.renderOrder = 3;
+    this.safiSheetMesh.visible = false;
+    scene.add(this.safiSheetMesh);
+    this.disposables.push(safiStreakTex, this.safiSheetGeo, this.safiSheetMat);
+
+    // 5c. Low-Altitude Skimming Sand Grains (InstancedMesh saltating right above terrain heightmap)
+    const safiGrainTex = createSafiGrainTexture();
+    this.safiGrainGeo = new THREE.PlaneGeometry(0.48, 0.095);
+    this.safiGrainGeo.rotateX(-Math.PI * 0.34);
+
+    for (let i = 0; i < this.safiGrainCount; i++) {
+      this.safiGrains.push({
+        x: (Math.random() - 0.5) * 76,
+        z: (Math.random() - 0.5) * 76,
+        speed: 14.0 + Math.random() * 14.5,
+        maxHop: 0.24 + Math.random() * 0.72,
+        hopFreq: 2.8 + Math.random() * 3.8,
+        scaleX: 0.65 + Math.random() * 1.15,
+        scaleY: 0.7 + Math.random() * 0.85,
+        phase: Math.random() * Math.PI * 2,
+      });
+    }
+
+    this.safiGrainUniforms = {
+      uMap: { value: safiGrainTex },
+      uOpacity: { value: 0 },
+      uNightFactor: { value: 0 },
+      uCameraPos: { value: new THREE.Vector3(0, 4, 10) },
+      uWorkshopPos: { value: new THREE.Vector2(WORKSHOP_ZONE.x, WORKSHOP_ZONE.z) },
+      uWorkshopRadius: { value: WORKSHOP_ZONE.radius + 2.5 },
+      uColor: { value: safiLightColor.clone() },
+    };
+
+    this.safiGrainMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      side: THREE.DoubleSide,
+      uniforms: this.safiGrainUniforms,
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        varying vec3 vWorldPos;
+        void main() {
+          vUv = uv;
+          vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+          vWorldPos = worldPos.xyz;
+          gl_Position = projectionMatrix * viewMatrix * worldPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D uMap;
+        uniform float uOpacity;
+        uniform float uNightFactor;
+        uniform vec3 uCameraPos;
+        uniform vec2 uWorkshopPos;
+        uniform float uWorkshopRadius;
+        uniform vec3 uColor;
+        varying vec2 vUv;
+        varying vec3 vWorldPos;
+
+        void main() {
+          float texAlpha = texture2D(uMap, vUv).a;
+          float camDist = length(uCameraPos - vWorldPos);
+          float nearFade = smoothstep(3.6, 10.5, camDist);
+          float farFade = 1.0 - smoothstep(26.0, 46.0, camDist);
+          float wsDist = length(vWorldPos.xz - uWorkshopPos);
+          float wsFade = smoothstep(uWorkshopRadius - 3.0, uWorkshopRadius + 3.5, wsDist);
+
+          float alpha = texAlpha * nearFade * farFade * wsFade * uOpacity;
+          if (alpha < 0.005) discard;
+
+          vec3 nightCol = uColor * vec3(0.36, 0.42, 0.54);
+          vec3 col = mix(uColor, nightCol, clamp(uNightFactor * 0.78, 0.0, 0.78));
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+    });
+
+    this.safiGrainMesh = new THREE.InstancedMesh(
+      this.safiGrainGeo,
+      this.safiGrainMat,
+      this.safiGrainCount,
+    );
+    this.safiGrainMesh.frustumCulled = false;
+    this.safiGrainMesh.renderOrder = 3;
+    this.safiGrainMesh.visible = false;
+    scene.add(this.safiGrainMesh);
+    this.disposables.push(safiGrainTex, this.safiGrainGeo, this.safiGrainMat);
+
     // 6. Multi-Layered Swirling Dust Tornado Vortex Assembly
     this.vortexGroup = new THREE.Group();
     this.vortexGroup.name = 'desert_dust_tornado_vortex';
@@ -880,12 +1243,14 @@ export class DesertWeatherSystem {
     this.vortexCollarUniforms = {
       uTime: { value: 0 },
       uOpacity: { value: 0 },
+      uNightFactor: { value: 0 },
     };
     const collarGeo = new THREE.CircleGeometry(34, 40);
     collarGeo.rotateX(-Math.PI / 2);
     const collarMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
+      blending: THREE.NormalBlending,
       uniforms: this.vortexCollarUniforms,
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -897,6 +1262,7 @@ export class DesertWeatherSystem {
       fragmentShader: /* glsl */ `
         uniform float uTime;
         uniform float uOpacity;
+        uniform float uNightFactor;
         varying vec2 vUv;
         void main() {
           vec2 p = vUv * 2.0 - 1.0;
@@ -905,9 +1271,12 @@ export class DesertWeatherSystem {
           float ang = atan(p.y, p.x);
           float swirl = 0.5 + 0.5 * sin(ang * 4.0 - r * 11.0 + uTime * 3.2);
           float swirl2 = 0.5 + 0.5 * cos(ang * 7.0 + r * 8.0 - uTime * 4.1);
-          float ring = smoothstep(1.0, 0.16, r) * (0.55 + 0.45 * smoothstep(0.0, 0.25, r));
+          float outerSoft = pow(smoothstep(1.0, 0.12, r), 1.65);
+          float ring = outerSoft * (0.55 + 0.45 * smoothstep(0.0, 0.25, r));
           float alpha = ring * (0.55 + 0.45 * (swirl * 0.6 + swirl2 * 0.4)) * uOpacity;
-          vec3 col = mix(vec3(0.76, 0.53, 0.31), vec3(0.88, 0.69, 0.47), r);
+          if (alpha < 0.004) discard;
+          vec3 dayCol = mix(vec3(0.76, 0.53, 0.31), vec3(0.88, 0.69, 0.47), r);
+          vec3 col = mix(dayCol, dayCol * vec3(0.34, 0.38, 0.48), clamp(uNightFactor * 0.78, 0.0, 0.78));
           gl_FragColor = vec4(col, alpha);
         }
       `,
@@ -1089,6 +1458,7 @@ export class DesertWeatherSystem {
     focusY: number,
     focusZ: number,
     isAuthoritative = true,
+    cameraPos?: THREE.Vector3,
   ): WeatherSnapshot {
     const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 1 / 60;
     this.pendingToast = null;
@@ -1301,6 +1671,7 @@ export class DesertWeatherSystem {
       for (let i = 0; i < this.vortexLayers.length; i++) {
         const layer = this.vortexLayers[i];
         layer.uniforms.uTime.value = elapsedSeconds;
+        layer.uniforms.uNightFactor.value = nightFactor;
         layer.uniforms.uOpacity.value = clamp(
           this.tornadoIntensity * layerOpacities[i] * scopeDim,
           0,
@@ -1308,6 +1679,7 @@ export class DesertWeatherSystem {
         );
       }
       this.vortexCollarUniforms.uTime.value = elapsedSeconds;
+      this.vortexCollarUniforms.uNightFactor.value = nightFactor;
       this.vortexCollarUniforms.uOpacity.value = clamp(this.tornadoIntensity * 0.54 * scopeDim, 0, 0.62);
 
       // Animate swirling funnel debris particles
@@ -1483,8 +1855,124 @@ export class DesertWeatherSystem {
       }
     }
 
-    // 9. Gust wave, optional WebAudio cue, auto-headlights & Arabic labels
+    // 8b. Low-Lying Ground-Hugging Drifting Sand ("سافي") across Dune Crests & Troughs
     const gustWave = 0.65 + 0.35 * Math.sin(elapsedSeconds * 2.4) + 0.15 * Math.cos(elapsedSeconds * 4.3);
+    const warningSafi =
+      this.tornadoPhase === 'warning'
+        ? clamp(1 - secondsUntilImpact / Math.max(1, cfg.warningLeadSeconds), 0, 1) * 0.42
+        : 0;
+    const targetSafi = clamp(
+      Math.max(
+        this.sandstormIntensity * 0.94,
+        this.tornadoIntensity * 1.08,
+        warningSafi,
+      ) * (0.76 + 0.24 * gustWave),
+      0,
+      1.35,
+    );
+    this.safiIntensity += (targetSafi - this.safiIntensity) * (1 - Math.exp(-2.8 * safeDt));
+    if (this.safiIntensity < 0.005 && targetSafi === 0) this.safiIntensity = 0;
+
+    const showSafi = this.safiIntensity > 0.025;
+    this.safiSheetMesh.visible = showSafi;
+    this.safiGrainMesh.visible = showSafi;
+
+    if (showSafi) {
+      const camX = cameraPos ? cameraPos.x : focusX;
+      const camY = cameraPos ? cameraPos.y : focusY + 3.6;
+      const camZ = cameraPos ? cameraPos.z : focusZ + 8.5;
+
+      const safiWindMult = 0.58 + this.safiIntensity * 0.85 + this.tornadoIntensity * 0.38;
+      const safiWindYaw = Math.atan2(-windDirZ, windDirX); // Aligns ribbon +X axis along (windDirX, windDirZ)
+      const safiSheetSpan = 48;
+
+      this.safiSheetUniforms.uTime.value = elapsedSeconds * (0.85 + this.safiIntensity * 0.45);
+      this.safiSheetUniforms.uNightFactor.value = nightFactor;
+      this.safiSheetUniforms.uCameraPos.value.set(camX, camY, camZ);
+      // Kept translucent & strongly clamped inside منظار so terrain, ruts & wildlife stay clear
+      this.safiSheetUniforms.uOpacity.value = this.isScoped
+        ? clamp(this.safiIntensity * 0.11, 0, 0.14)
+        : clamp(this.safiIntensity * 0.42, 0, 0.5);
+
+      for (let i = 0; i < this.safiSheetCount; i++) {
+        const s = this.safiSheets[i];
+        const v = s.speed * safiWindMult;
+        s.x += windDirX * v * safeDt;
+        s.z += windDirZ * v * safeDt;
+
+        if (s.x - focusX > safiSheetSpan) s.x -= safiSheetSpan * 2;
+        if (s.x - focusX < -safiSheetSpan) s.x += safiSheetSpan * 2;
+        if (s.z - focusZ > safiSheetSpan) s.z -= safiSheetSpan * 2;
+        if (s.z - focusZ < -safiSheetSpan) s.z += safiSheetSpan * 2;
+
+        const hCenter = sampleDuneHeight(s.x, s.z);
+        const hAhead = sampleDuneHeight(s.x + windDirX * 2.2, s.z + windDirZ * 2.2);
+        const hBehind = sampleDuneHeight(s.x - windDirX * 2.2, s.z - windDirZ * 2.2);
+        const slopePitch = clamp(Math.atan2(hAhead - hBehind, 4.4), -0.42, 0.42);
+        // Crest lift: sand plumes stream slightly higher off exposed dune crests
+        const crestCurvature = Math.max(0, hCenter - 0.5 * (hAhead + hBehind));
+        const crestLift = clamp(crestCurvature * 1.45, 0, 0.34);
+
+        const yWorld =
+          hCenter +
+          s.baseClearance +
+          crestLift +
+          Math.sin(elapsedSeconds * 2.1 + s.phase) * 0.08;
+
+        this.tmpDummy.position.set(s.x, yWorld, s.z);
+        // YXZ order: face wind direction, tilt along dune slope, slight bank for 3D depth
+        this.tmpDummy.rotation.order = 'YXZ';
+        this.tmpDummy.rotation.set(s.rollTilt, safiWindYaw, slopePitch);
+        this.tmpDummy.scale.set(
+          s.scaleX * (0.88 + this.safiIntensity * 0.42),
+          1,
+          s.scaleY * (0.85 + this.safiIntensity * 0.28),
+        );
+        this.tmpDummy.updateMatrix();
+        this.safiSheetMesh.setMatrixAt(i, this.tmpDummy.matrix);
+      }
+      this.safiSheetMesh.instanceMatrix.needsUpdate = true;
+
+      // Update low-altitude skimming sand grains (saltation hopping across dunes)
+      const grainSpan = 38;
+      this.safiGrainUniforms.uNightFactor.value = nightFactor;
+      this.safiGrainUniforms.uCameraPos.value.set(camX, camY, camZ);
+      this.safiGrainUniforms.uOpacity.value = this.isScoped
+        ? clamp(this.safiIntensity * 0.08, 0, 0.1)
+        : clamp(this.safiIntensity * 0.54, 0, 0.62);
+
+      for (let i = 0; i < this.safiGrainCount; i++) {
+        const g = this.safiGrains[i];
+        const gv = g.speed * safiWindMult;
+        g.x += windDirX * gv * safeDt;
+        g.z += windDirZ * gv * safeDt;
+
+        if (g.x - focusX > grainSpan) g.x -= grainSpan * 2;
+        if (g.x - focusX < -grainSpan) g.x += grainSpan * 2;
+        if (g.z - focusZ > grainSpan) g.z -= grainSpan * 2;
+        if (g.z - focusZ < -grainSpan) g.z += grainSpan * 2;
+
+        const floorY = sampleDuneHeight(g.x, g.z);
+        const hopY = Math.abs(Math.sin(elapsedSeconds * g.hopFreq + g.phase)) * g.maxHop;
+        const hAhead = sampleDuneHeight(g.x + windDirX * 1.1, g.z + windDirZ * 1.1);
+        const grainSlope = clamp(Math.atan2(hAhead - floorY, 1.1), -0.45, 0.45);
+
+        this.tmpDummy.position.set(g.x, floorY + 0.06 + hopY, g.z);
+        this.tmpDummy.rotation.order = 'YXZ';
+        this.tmpDummy.rotation.set(0, safiWindYaw, grainSlope);
+        this.tmpDummy.scale.set(
+          g.scaleX * (0.85 + this.safiIntensity * 0.55),
+          g.scaleY,
+          1,
+        );
+        this.tmpDummy.updateMatrix();
+        this.safiGrainMesh.setMatrixAt(i, this.tmpDummy.matrix);
+      }
+      this.safiGrainMesh.instanceMatrix.needsUpdate = true;
+      this.tmpDummy.rotation.order = 'XYZ';
+    }
+
+    // 9. Gust wave, optional WebAudio cue, auto-headlights & Arabic labels
     const windStrength = clamp(
       this.tornadoIntensity * gustWave + this.sandstormIntensity * 0.32 * gustWave,
       0,
@@ -1536,6 +2024,7 @@ export class DesertWeatherSystem {
       phaseLabelAr: PHASE_LABELS_AR[phaseId],
       rainIntensity: this.rainIntensity,
       sandstormIntensity: this.sandstormIntensity,
+      safiIntensity: this.safiIntensity,
       tornadoIntensity: this.tornadoIntensity,
       tornadoPhase: this.tornadoPhase,
       tornadoSecondsUntilImpact: secondsUntilImpact,
@@ -1563,6 +2052,8 @@ export class DesertWeatherSystem {
       this.rainLines,
       this.sandMesh,
       this.airbornePoints,
+      this.safiSheetMesh,
+      this.safiGrainMesh,
       this.vortexGroup,
     );
     for (const d of this.disposables) d.dispose();
