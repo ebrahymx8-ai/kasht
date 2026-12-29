@@ -20,6 +20,7 @@ import {
 } from './cabinOccupant.ts';
 import {
   buildCockpitAndRainRig,
+  scanAndPrepareVehicleGlass,
   type CockpitAndRainRig,
 } from './cockpitRain.ts';
 import { getContactAoTexture } from './particlePool.ts';
@@ -475,11 +476,13 @@ function buildFallbackDesertBody(
   chassis.add(skidPlate);
 
   const windshield = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.54, 0.06), mats.glass);
+  windshield.name = 'fallback_windshield_glass';
   windshield.position.set(0, 0.81, -0.59);
   windshield.rotation.x = -0.68;
   chassis.add(windshield);
 
   const sideWin = new THREE.Mesh(new THREE.BoxGeometry(1.66, 0.38, 1.98), mats.glass);
+  sideWin.name = 'fallback_side_windows_glass';
   sideWin.position.set(0, 0.81, 0.48);
   chassis.add(sideWin);
 
@@ -885,12 +888,18 @@ export function createOffroadRig(
     getPaintSwatch(DEFAULT_PAINT_COLOR_ID).hex,
     false,
   );
+  const fallbackGlassScan = scanAndPrepareVehicleGlass(
+    fallbackGroup,
+    fallbackGroup,
+    fallbackBounds,
+  );
   const fallbackCockpitRain = buildCockpitAndRainRig(
     fallbackBounds,
     fallbackGlassBox,
     fallbackCabinLayout,
     null,
     true,
+    fallbackGlassScan,
   );
   fallbackGroup.add(fallbackCockpitRain.group);
 
@@ -961,6 +970,7 @@ export function createOffroadRig(
   let activeCabinLayout: VehicleCabinLayout = fallbackCabinLayout;
   let isCockpitViewActive = false;
   let latestRainWetness = 0;
+  let vehicleWetness = 0;
   let latestRainActive = 0;
   let latestNightFactor = 0;
   const tmpCockpitLocal = new THREE.Vector3();
@@ -1170,48 +1180,12 @@ export function createOffroadRig(
       const finalSize = finalBounds.getSize(new THREE.Vector3());
       activeBoundingRadius = Math.max(2.4, Math.min(3.15, finalSize.length() * 0.5));
 
-      // Detect cabin window glass bounds & optional native steering wheel node in normalized stagedGroup space
-      const cabinGlassBox = new THREE.Box3();
-      let nativeSteeringNode: THREE.Object3D | null = null;
-      alignGroup.traverse((node) => {
-        if (
-          !nativeSteeringNode &&
-          /steer|steering_wheel|volant/i.test(node.name) &&
-          !/wheel_?[0-9]|tire|knuckle|rack/i.test(node.name)
-        ) {
-          nativeSteeringNode = node;
-        }
-        if (!(node instanceof THREE.Mesh) || !node.visible) return;
-        const mats = Array.isArray(node.material) ? node.material : [node.material];
-        let hasCabinGlassMat = false;
-        for (const m of mats) {
-          if (
-            /glass|gls|window|windshield|sunroof|moonroof/i.test(m.name) &&
-            !/light|lamp|orange|red|ind_|mr_glass|mirror|defogger/i.test(m.name)
-          ) {
-            hasCabinGlassMat = true;
-            // Ensure windshield & cabin windows keep a clean neutral dark glass clearcoat with low specular glare
-            if (m instanceof THREE.MeshStandardMaterial) {
-              m.side = THREE.DoubleSide;
-              m.transparent = true;
-              if (m.color.r > 0.45 && m.color.g > 0.45 && m.color.b > 0.45) {
-                m.color.set('#1c2430');
-              }
-              m.opacity = Math.min(m.opacity, 0.22);
-              m.metalness = Math.min(m.metalness, 0.14);
-              m.roughness = Math.max(0.14, Math.min(m.roughness, 0.24));
-              m.envMapIntensity = 0.38;
-              m.depthWrite = false;
-              m.needsUpdate = true;
-            }
-          }
-        }
-        if (!hasCabinGlassMat) return;
-        const b = new THREE.Box3().setFromObject(node);
-        if (!b.isEmpty() && b.max.y > finalBounds.min.y + finalSize.y * 0.55) {
-          cabinGlassBox.union(b);
-        }
-      });
+      // Detect ALL cabin glass meshes/materials (windshield, side windows, rear glass, sunroof) by
+      // name, MeshPhysicalMaterial transmission/ior, and opacity heuristics, prepare micro-ripple
+      // normal maps, and compute accurate upper-greenhouse & windshield bounds (excluding headlamp covers).
+      const glassScan = scanAndPrepareVehicleGlass(stagedGroup, alignGroup, finalBounds);
+      const cabinGlassBox = glassScan.cabinGlassBox;
+      const nativeSteeringNode = glassScan.nativeSteeringNode;
       activeCabinLayout = computeVehicleCabinLayout(
         finalBounds,
         cabinGlassBox.isEmpty() ? null : cabinGlassBox,
@@ -1243,6 +1217,7 @@ export function createOffroadRig(
         activeCabinLayout,
         nativeSteeringNode,
         customResult.interiorMatsTinted === 0,
+        glassScan,
       );
       stagedGroup.add(glbCockpitRain.group);
 
@@ -1591,16 +1566,27 @@ export function createOffroadRig(
       contactAoMesh.visible = !state.flipped && groundedWheels > 0 && contactAoScale > 0.05;
       contactAoMat.opacity = (0.28 + (groundedWheels / 4) * 0.38) * contactAoScale;
 
+      // Dedicated vehicleWetness ramps promptly when مطر starts and dries smoothly after rain stops
+      if (latestRainActive > 0.04) {
+        vehicleWetness = Math.min(
+          1,
+          Math.max(latestRainWetness, vehicleWetness + (0.48 * latestRainActive + 0.14) * safeDt),
+        );
+      } else {
+        vehicleWetness = Math.max(0, Math.min(1, vehicleWetness - 0.055 * safeDt));
+      }
+
       const activeCockpit = glbMountedGroup && glbCockpitRain ? glbCockpitRain : fallbackCockpitRain;
       activeCockpit.update(
         safeDt,
         internalClockS,
         state.steerAngle,
-        latestRainWetness,
+        vehicleWetness,
         latestRainActive,
         isCockpitViewActive,
         accessoryState.headlights !== 'off',
         latestNightFactor,
+        state.forwardSpeed,
       );
 
       if (glbMountedGroup) {
