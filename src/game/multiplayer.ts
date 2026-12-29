@@ -34,7 +34,6 @@ import {
   getVehicleRimId,
   savePlayerProgress,
   type PlayerProgress,
-  type WeaponId,
 } from '../lib/progression.ts';
 import { clamp, sampleDriveableHeight } from '../lib/terrain.ts';
 import {
@@ -160,7 +159,6 @@ export interface MultiplayerPlayerState {
   rot: [number, number, number]; // [pitch, yaw, roll]
   vel: [number, number, number];
   steer: number;
-  weaponId: WeaponId;
   isScoped: boolean;
   customization: RemoteCustomization;
   /** Synced headlights, blinkers/hazards, and openable hood/trunk/doors */
@@ -743,7 +741,6 @@ export class MultiplayerManager {
         rot: [0, 0, 0],
         vel: [0, 0, 0],
         steer: 0,
-        weaponId: this.progress.hunting.weapons.activeWeapon,
         isScoped: false,
         customization: {
           paintId: getVehiclePaintId(this.progress, vid),
@@ -1397,7 +1394,6 @@ export class MultiplayerManager {
     dt: number,
     vehicleState: VehicleState,
     onFoot: OnFootState,
-    activeWeaponId: WeaponId,
     isScoped: boolean,
   ): MultiplayerHudState {
     const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 0;
@@ -1763,7 +1759,7 @@ export class MultiplayerManager {
       const accSig = acc
         ? `${acc.headlights}|${acc.blinker}|${acc.hoodOpen ? 1 : 0}${acc.trunkOpen ? 1 : 0}${acc.doorFLOpen ? 1 : 0}${acc.doorFROpen ? 1 : 0}`
         : '';
-      const sig = `${localMode}|${this.localCharacterId}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${horseSync?.horseId ?? ''}|${horseSync?.gait ?? ''}|${activeWeaponId}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}|${accSig}`;
+      const sig = `${localMode}|${this.localCharacterId}|${vid}|${this.ridingDriverId ?? ''}|${this.ridingSeatIndex}|${horseSync?.horseId ?? ''}|${horseSync?.gait ?? ''}|${isScoped ? 1 : 0}|${paintId}|${interiorId}|${rimId}|${plate.letters}|${plate.numbers}|${accSig}`;
       const movedEnough =
         Math.hypot(curX - this.lastSentPos.x, curY - this.lastSentPos.y, curZ - this.lastSentPos.z) > 0.035 ||
         Math.abs(Math.atan2(Math.sin(curYaw - this.lastSentYaw), Math.cos(curYaw - this.lastSentYaw))) > 0.025 ||
@@ -1808,7 +1804,6 @@ export class MultiplayerManager {
             round3(vehicleState.velocity.z),
           ],
           steer: round3(curSteer),
-          weaponId: activeWeaponId,
           isScoped,
           customization: {
             paintId,

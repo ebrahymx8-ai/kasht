@@ -1,25 +1,26 @@
 import type { HorseHudState } from '../game/horses.ts';
-import type { HuntingHudState } from '../game/hunting.ts';
 import type { MultiplayerHudState } from '../game/multiplayer.ts';
-import type { WeaponHudState } from '../game/weapons.ts';
 import type { CharacterId } from '../lib/characters.ts';
-import type { WeaponId } from '../lib/progression.ts';
 import { clamp } from '../lib/terrain.ts';
 import type { VehicleConfig, VehicleState } from '../lib/vehiclePhysics.ts';
 import type { TowHudState } from '../scene/towSystem.ts';
 import type { VehicleAccessoryState } from '../scene/vehicleAccessories.ts';
 import type { WeatherPreset, WeatherSnapshot } from '../scene/weatherSystem.ts';
 
+export interface BinocularsHudState {
+  active: boolean;
+  zoom: number;
+}
+
 export interface WorkshopHudState {
   inWorkshopBay: boolean;
-  inHuntingShopZone?: boolean;
   distanceM: number;
   relativeAngleRad: number;
   /** True briefly after player presses G / clicks Garage while outside the workshop bay */
   showGoToWorkshopHint: boolean;
   /** True when standing on foot beside player's own vehicle tires (not servicing a bot) */
   canAdjustOwnTiresOnFoot?: boolean;
-  /** Direct on-foot active flag so weapon bar & optical scope never depend on tow/hunting state */
+  /** Direct on-foot active flag so binoculars bar & overlay work cleanly */
   onFootActive?: boolean;
 }
 
@@ -33,10 +34,7 @@ export interface HudActions {
   onRecoverUpright(): void;
   onToggleFullscreen(): void;
   onInstallApp(): void;
-  onSelectWeapon(id: WeaponId): void;
-  onReloadWeapon(): void;
   onToggleScope(): void;
-  onHuntingInteract(): void;
   onOpenMultiplayer(): void;
   onTogglePassengerRide(): void;
   onToggleHorseMount(): void;
@@ -96,20 +94,11 @@ export class HudController {
   private readonly workshopTextEl: HTMLElement;
   private readonly workshopDistEl: HTMLElement;
 
-  // Hunting & Weapons HUD elements
+  // On-foot Binoculars HUD elements
   private readonly huntingBarEl: HTMLElement;
   private readonly scopeOverlayEl: HTMLElement;
   private readonly scopeZoomBadgeEl: HTMLElement;
-  private readonly footCrosshairEl: HTMLElement;
-  private readonly wpnBtns: Record<WeaponId, HTMLButtonElement>;
-  private readonly ammoMagEl: HTMLElement;
-  private readonly ammoResEl: HTMLElement;
-  private readonly reloadBtnEl: HTMLButtonElement;
   private readonly scopeBtnEl: HTMLButtonElement;
-  private readonly carryStatusEl: HTMLElement;
-  private readonly trunkStatusEl: HTMLElement;
-  private readonly huntingInteractBtnEl: HTMLButtonElement;
-  private readonly huntingInteractLabelEl: HTMLElement;
   private readonly mpBtnEl: HTMLButtonElement;
   private readonly mpLabelEl: HTMLElement;
   private readonly rideOfferBannerEl: HTMLElement;
@@ -129,8 +118,6 @@ export class HudController {
   private readonly touchScopeBtnEl: HTMLButtonElement | null;
   private readonly touchDiffBtnEl: HTMLButtonElement | null;
   private readonly touchMpBtnEl: HTMLButtonElement | null;
-  private readonly touchWeaponsRowEl: HTMLElement | null;
-  private readonly touchWpnBtns: Record<WeaponId, HTMLButtonElement | null>;
   // Vehicle lights, blinkers & openable panels drawer elements
   private readonly vehDrawerBtnEl: HTMLButtonElement | null;
   private readonly vehDrawerEl: HTMLElement | null;
@@ -217,20 +204,7 @@ export class HudController {
     this.huntingBarEl = document.getElementById('hunting-bar')!;
     this.scopeOverlayEl = document.getElementById('scope-overlay')!;
     this.scopeZoomBadgeEl = document.getElementById('scope-zoom-badge')!;
-    this.footCrosshairEl = document.getElementById('foot-crosshair')!;
-    this.wpnBtns = {
-      shotgun: document.getElementById('btn-wpn-shotgun') as HTMLButtonElement,
-      air_rifle: document.getElementById('btn-wpn-air-rifle') as HTMLButtonElement,
-      pistol: document.getElementById('btn-wpn-pistol') as HTMLButtonElement,
-    };
-    this.ammoMagEl = document.getElementById('hud-ammo-mag')!;
-    this.ammoResEl = document.getElementById('hud-ammo-res')!;
-    this.reloadBtnEl = document.getElementById('btn-reload') as HTMLButtonElement;
     this.scopeBtnEl = document.getElementById('btn-scope') as HTMLButtonElement;
-    this.carryStatusEl = document.getElementById('hud-carry-status')!;
-    this.trunkStatusEl = document.getElementById('hud-trunk-status')!;
-    this.huntingInteractBtnEl = document.getElementById('btn-hunting-interact') as HTMLButtonElement;
-    this.huntingInteractLabelEl = document.getElementById('hud-hunting-interact-label')!;
     this.mpBtnEl = document.getElementById('btn-multiplayer') as HTMLButtonElement;
     this.mpLabelEl = document.getElementById('hud-mp-label')!;
     this.rideOfferBannerEl = document.getElementById('ride-offer-banner')!;
@@ -248,12 +222,6 @@ export class HudController {
     this.touchScopeBtnEl = document.getElementById('touch-btn-scope') as HTMLButtonElement | null;
     this.touchDiffBtnEl = document.getElementById('touch-btn-diff') as HTMLButtonElement | null;
     this.touchMpBtnEl = document.getElementById('touch-btn-mp') as HTMLButtonElement | null;
-    this.touchWeaponsRowEl = document.getElementById('touch-weapons-row');
-    this.touchWpnBtns = {
-      shotgun: document.getElementById('touch-wpn-1') as HTMLButtonElement | null,
-      air_rifle: document.getElementById('touch-wpn-2') as HTMLButtonElement | null,
-      pistol: document.getElementById('touch-wpn-3') as HTMLButtonElement | null,
-    };
     this.vehDrawerBtnEl = document.getElementById('btn-vehicle-drawer') as HTMLButtonElement | null;
     this.vehDrawerEl = document.getElementById('vehicle-actions-drawer');
     this.indLeftEl = document.getElementById('hud-ind-left');
@@ -369,29 +337,9 @@ export class HudController {
       this.rideOfferBtnEl.blur();
     });
 
-    this.wpnBtns.shotgun.addEventListener('click', () => {
-      actions.onSelectWeapon('shotgun');
-      this.wpnBtns.shotgun.blur();
-    });
-    this.wpnBtns.air_rifle.addEventListener('click', () => {
-      actions.onSelectWeapon('air_rifle');
-      this.wpnBtns.air_rifle.blur();
-    });
-    this.wpnBtns.pistol.addEventListener('click', () => {
-      actions.onSelectWeapon('pistol');
-      this.wpnBtns.pistol.blur();
-    });
-    this.reloadBtnEl.addEventListener('click', () => {
-      actions.onReloadWeapon();
-      this.reloadBtnEl.blur();
-    });
     this.scopeBtnEl.addEventListener('click', () => {
       actions.onToggleScope();
       this.scopeBtnEl.blur();
-    });
-    this.huntingInteractBtnEl.addEventListener('click', () => {
-      actions.onHuntingInteract();
-      this.huntingInteractBtnEl.blur();
     });
 
     this.onAirDownClick = () => {
@@ -590,8 +538,7 @@ export class HudController {
     config: VehicleConfig,
     tow?: TowHudState,
     workshop?: WorkshopHudState,
-    hunting?: HuntingHudState,
-    weapon?: WeaponHudState,
+    binoculars?: BinocularsHudState,
     multiplayer?: MultiplayerHudState,
     horse?: HorseHudState,
   ): void {
@@ -677,7 +624,6 @@ export class HudController {
         this.weatherToastMessage ??
         multiplayer?.toastMessage ??
         tow.toastMessage ??
-        hunting?.toastMessage ??
         null;
       const hasToast = combinedToast !== null;
       this.rescueToastEl.classList.toggle('hidden', !hasToast);
@@ -685,13 +631,12 @@ export class HudController {
         this.rescueToastTextEl.textContent = combinedToast;
       }
 
-      // Workshop & "بيع الصيد" Kiosk proximity banner
-      const inKiosk = Boolean(workshop?.inHuntingShopZone);
+      // Workshop proximity banner
       const showWorkshopWarning = Boolean(
-        workshop?.showGoToWorkshopHint && !workshop.inWorkshopBay && !inKiosk,
+        workshop?.showGoToWorkshopHint && !workshop.inWorkshopBay,
       );
       const showInsideWorkshopPrompt = Boolean(
-        (workshop?.inWorkshopBay || inKiosk) &&
+        workshop?.inWorkshopBay &&
           !state.flipped &&
           !showTrapBanner &&
           !hasToast &&
@@ -701,20 +646,18 @@ export class HudController {
         !state.flipped && !hasToast && (showWorkshopWarning || showInsideWorkshopPrompt);
 
       this.workshopBannerEl.classList.toggle('hidden', !showWorkshopBanner);
-      this.workshopBannerEl.classList.toggle('in-bay', Boolean(workshop?.inWorkshopBay || inKiosk));
-      this.garageBtn.classList.toggle('in-workshop', Boolean(workshop?.inWorkshopBay || inKiosk));
+      this.workshopBannerEl.classList.toggle('in-bay', Boolean(workshop?.inWorkshopBay));
+      this.garageBtn.classList.toggle('in-workshop', Boolean(workshop?.inWorkshopBay));
 
       if (showWorkshopBanner && workshop) {
         const wDeg = -(workshop.relativeAngleRad * 180) / Math.PI;
         this.workshopArrowEl.style.transform = `rotate(${wDeg.toFixed(1)}deg)`;
-        this.workshopArrowEl.classList.toggle('hidden', workshop.inWorkshopBay || inKiosk);
-        this.workshopDistEl.classList.toggle('hidden', workshop.inWorkshopBay || inKiosk);
+        this.workshopArrowEl.classList.toggle('hidden', workshop.inWorkshopBay);
+        this.workshopDistEl.classList.toggle('hidden', workshop.inWorkshopBay);
         this.workshopDistEl.textContent = `${workshop.distanceM} م`;
-        this.workshopTextEl.textContent = inKiosk
-          ? 'كشك بيع الصيد — اضغط G أو E لبيع الصيد وتطوير الأسلحة والذخيرة'
-          : workshop.inWorkshopBay
-            ? 'داخل ورشة الكراج — اضغط G لفتح الكراج وتبديل المركبة'
-            : 'توجه إلى مبنى الورشة لتغيير السيارة أو التعديل';
+        this.workshopTextEl.textContent = workshop.inWorkshopBay
+          ? 'داخل ورشة الكراج — اضغط G لفتح الكراج وتبديل المركبة'
+          : 'توجه إلى مبنى الورشة لتغيير السيارة أو التعديل';
       }
 
       const hasHigherAlert = state.flipped || showTrapBanner || hasToast || showWorkshopBanner;
@@ -798,45 +741,21 @@ export class HudController {
       }
     }
 
-    // On-foot Hunting Weapons, Fullscreen Optical Scope Reticle & Trunk Bar (hidden while riding a horse)
+    // On-foot Binoculars Bar & Fullscreen Observation Overlay (hidden while riding a horse)
     const isHorseMounted = Boolean(horse?.mounted);
     const isOnFoot = Boolean(workshop?.onFootActive ?? tow?.onFootActive) && !isHorseMounted;
-    const showHuntingBar = Boolean(isOnFoot && weapon);
-    const showScopeOverlay = Boolean(isOnFoot && weapon?.scoped);
+    const isBinocularsActive = Boolean(isOnFoot && binoculars?.active);
 
-    this.huntingBarEl.classList.toggle('hidden', !showHuntingBar);
-    this.scopeOverlayEl.classList.toggle('hidden', !showScopeOverlay);
-    this.scopeOverlayEl.hidden = !showScopeOverlay;
-    this.scopeOverlayEl.style.display = showScopeOverlay ? 'flex' : 'none';
+    this.huntingBarEl.classList.toggle('hidden', !isOnFoot);
+    this.scopeOverlayEl.classList.toggle('hidden', !isBinocularsActive);
+    this.scopeOverlayEl.hidden = !isBinocularsActive;
+    this.scopeOverlayEl.style.display = isBinocularsActive ? 'flex' : 'none';
 
-    this.footCrosshairEl.classList.toggle('hidden', !Boolean(showHuntingBar && !showScopeOverlay));
-    this.footCrosshairEl.classList.toggle('hit', Boolean(weapon && weapon.hitMarkerTimer > 0));
-
-    if (showHuntingBar && weapon) {
-      this.wpnBtns.shotgun.classList.toggle('active', weapon.activeWeapon === 'shotgun');
-      this.wpnBtns.air_rifle.classList.toggle('active', weapon.activeWeapon === 'air_rifle');
-      this.wpnBtns.pistol.classList.toggle('active', weapon.activeWeapon === 'pistol');
-
-      this.ammoMagEl.textContent = weapon.reloading ? '...' : String(weapon.ammoInMag);
-      this.ammoResEl.textContent = String(weapon.ammoReserve);
-      this.scopeBtnEl.disabled = !weapon.supportsScope;
-      this.scopeBtnEl.classList.toggle('locked', weapon.scoped);
-      this.scopeZoomBadgeEl.textContent = `منظار ${weapon.scopeZoom.toFixed(1)}×`;
-
-      if (hunting) {
-        this.carryStatusEl.textContent = `معك: ${hunting.carriedWeight}/${hunting.carriedCapacity}`;
-        this.trunkStatusEl.textContent = `الشنطة: ${hunting.trunkWeight}/${hunting.trunkCapacity}`;
-
-        const hasAction =
-          hunting.canLoadTrunk || hunting.canHarvest || hunting.canCaptureLivePigeon;
-        this.huntingInteractBtnEl.classList.toggle('hidden', !hasAction);
-        if (hasAction) {
-          this.huntingInteractLabelEl.textContent = hunting.harvestLabel;
-          this.huntingInteractBtnEl.classList.toggle('ready-tow', !hunting.trunkFullWarning);
-        }
-      } else {
-        this.huntingInteractBtnEl.classList.add('hidden');
-      }
+    if (isOnFoot) {
+      this.scopeBtnEl.disabled = false;
+      this.scopeBtnEl.classList.toggle('locked', isBinocularsActive);
+      const zoomVal = binoculars?.zoom ?? 3.0;
+      this.scopeZoomBadgeEl.textContent = `منظار ${zoomVal.toFixed(1)}×`;
     }
 
     // Stable Landmark Compass & Horseback Telemetry HUD
@@ -870,7 +789,7 @@ export class HudController {
           }
         }
       }
-      if (horse.toastMessage && !tow?.toastMessage && !hunting?.toastMessage && !multiplayer?.toastMessage) {
+      if (horse.toastMessage && !tow?.toastMessage && !multiplayer?.toastMessage) {
         this.rescueToastEl.classList.remove('hidden');
         this.rescueToastTextEl.textContent = horse.toastMessage;
       }
@@ -906,7 +825,7 @@ export class HudController {
 
     // Sync dedicated mobile touch deck labels & active states
     if (this.touchPrimaryBtnEl) {
-      this.touchPrimaryBtnEl.textContent = isHorseMounted ? 'عدو سريع' : isOnFoot ? 'إطلاق' : 'فرامل';
+      this.touchPrimaryBtnEl.textContent = isHorseMounted ? 'عدو سريع' : 'فرامل';
     }
     if (this.touchOnFootBtnEl) {
       this.touchOnFootBtnEl.textContent = isHorseMounted
@@ -920,15 +839,7 @@ export class HudController {
     }
     if (this.touchScopeBtnEl) {
       this.touchScopeBtnEl.classList.toggle('hidden', !isOnFoot);
-      this.touchScopeBtnEl.classList.toggle('is-active', Boolean(weapon?.scoped));
-    }
-    if (this.touchWeaponsRowEl) {
-      this.touchWeaponsRowEl.classList.toggle('hidden', !isOnFoot);
-    }
-    if (weapon) {
-      this.touchWpnBtns.shotgun?.classList.toggle('active', weapon.activeWeapon === 'shotgun');
-      this.touchWpnBtns.air_rifle?.classList.toggle('active', weapon.activeWeapon === 'air_rifle');
-      this.touchWpnBtns.pistol?.classList.toggle('active', weapon.activeWeapon === 'pistol');
+      this.touchScopeBtnEl.classList.toggle('is-active', isBinocularsActive);
     }
     if (this.touchDiffBtnEl) {
       this.touchDiffBtnEl.classList.toggle('is-active', Boolean(config.diffLockAllowed && state.diffLock));

@@ -1,5 +1,4 @@
 import type { HorseRideInput } from '../game/horses.ts';
-import type { WeaponId } from '../lib/progression.ts';
 import type { VehicleInput } from '../lib/vehiclePhysics.ts';
 import type { OnFootInput } from '../scene/playerOnFoot.ts';
 
@@ -14,10 +13,7 @@ export interface ControlCallbacks {
   onReset(): void;
   onCycleCamera(): void;
   onToggleFullscreen(): void;
-  onSelectWeapon(id: WeaponId): void;
   onToggleScope(): void;
-  onFireWeapon(): void;
-  onReloadWeapon(): void;
   onHuntingInteract(): void;
   onInteractKiosk(): boolean;
   onOpenMultiplayer(): void;
@@ -42,9 +38,6 @@ type TouchHoldAction =
 type TouchTapAction =
   | 'onfoot'
   | 'scope'
-  | 'weapon_1'
-  | 'weapon_2'
-  | 'weapon_3'
   | 'tow'
   | 'difflock'
   | 'hunting_interact'
@@ -153,9 +146,7 @@ export class InputController {
 
   private triggerHoldInitialPress(action: TouchHoldAction): void {
     if (this.callbacks.isModalOpen()) return;
-    if (action === 'primary_action' && this.callbacks.isOnFoot()) {
-      this.callbacks.onFireWeapon();
-    } else if (action === 'airdown') {
+    if (action === 'airdown') {
       this.callbacks.onAirPressureDelta(-2.5);
     } else if (action === 'airup') {
       this.callbacks.onAirPressureDelta(2.5);
@@ -181,15 +172,6 @@ export class InputController {
         if (this.callbacks.isOnFoot()) {
           this.callbacks.onToggleScope();
         }
-        break;
-      case 'weapon_1':
-        if (this.callbacks.isOnFoot()) this.callbacks.onSelectWeapon('shotgun');
-        break;
-      case 'weapon_2':
-        if (this.callbacks.isOnFoot()) this.callbacks.onSelectWeapon('air_rifle');
-        break;
-      case 'weapon_3':
-        if (this.callbacks.isOnFoot()) this.callbacks.onSelectWeapon('pistol');
         break;
       case 'tow':
         this.callbacks.onToggleTow();
@@ -372,12 +354,8 @@ export class InputController {
         this.callbacks.onToggleTow();
       } else if (code === 'KeyF' && !e.shiftKey && !this.callbacks.isOnFoot()) {
         this.callbacks.onRecoverUpright();
-      } else if (code === 'KeyR') {
-        if (this.callbacks.isOnFoot()) {
-          this.callbacks.onReloadWeapon();
-        } else {
-          this.callbacks.onReset();
-        }
+      } else if (code === 'KeyR' && !this.callbacks.isOnFoot()) {
+        this.callbacks.onReset();
       } else if (code === 'KeyC') {
         this.callbacks.onCycleCamera();
       } else if (code === 'KeyK') {
@@ -398,16 +376,8 @@ export class InputController {
         this.callbacks.onTogglePanel?.('doorFL');
       } else if (code === 'KeyI') {
         this.callbacks.onTogglePanel?.('doorFR');
-      } else if (code === 'Digit1' && this.callbacks.isOnFoot()) {
-        this.callbacks.onSelectWeapon('shotgun');
-      } else if (code === 'Digit2' && this.callbacks.isOnFoot()) {
-        this.callbacks.onSelectWeapon('air_rifle');
-      } else if (code === 'Digit3' && this.callbacks.isOnFoot()) {
-        this.callbacks.onSelectWeapon('pistol');
       } else if (code === 'KeyZ' && this.callbacks.isOnFoot()) {
         this.callbacks.onToggleScope();
-      } else if (code === 'Space' && this.callbacks.isOnFoot()) {
-        this.callbacks.onFireWeapon();
       } else if ((code === 'KeyH' || code === 'KeyX') && this.callbacks.isOnFoot()) {
         this.callbacks.onHuntingInteract();
       } else if (code === 'KeyQ') {

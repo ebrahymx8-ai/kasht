@@ -39,7 +39,6 @@ import { DesertFalconSystem } from './game/falcons.ts';
 import { DesertHorseSystem, type HorseHudState } from './game/horses.ts';
 import { DesertHuntingSystem } from './game/hunting.ts';
 import { MultiplayerManager, type MultiplayerHudState } from './game/multiplayer.ts';
-import { WeaponSystem, type WeaponHudState } from './game/weapons.ts';
 import { InputController } from './ui/controls.ts';
 import { HudController } from './ui/hud.ts';
 import { GarageController } from './ui/garage.ts';
@@ -255,14 +254,18 @@ function bootstrap(): void {
   const initialCharacterId: CharacterId = resolveInitialCharacterId();
   const onFoot = new PlayerOnFootController(scene, initialCharacterId);
 
-  // Ambient wildlife (rabbits/jerboas/pigeons + soaring falcons), horses, weapons & co-op multiplayer
+  // Ambient wildlife (rabbits/jerboas/pigeons + soaring falcons), horses & co-op multiplayer
   let falconSystem: DesertFalconSystem | null = null;
   let horseSystem: DesertHorseSystem | null = null;
   let huntingSystem: DesertHuntingSystem | null = null;
-  let weaponSystem: WeaponSystem | null = null;
   let multiplayer: MultiplayerManager | null = null;
   let mpModal: MultiplayerModalController | null = null;
   let lastMultiplayerHud: MultiplayerHudState | undefined;
+
+  // Non-combat optical binoculars ("منظار") state
+  let isBinocularsActive = false;
+  let binocularsZoom = 3.0;
+  const getBinocularsFov = (): number => clamp(58 / binocularsZoom, 11.5, 30);
 
   // Camera & on-foot mouse-look state
   let cameraPresetIdx = 0;
@@ -276,7 +279,6 @@ function bootstrap(): void {
   let lastPointerY = 0;
   let lastFreeCursorX: number | null = null;
   let lastFreeCursorY: number | null = null;
-  let pointerDragDist = 0;
   const smoothCamPos = new THREE.Vector3(0, 4.2, 8.8);
   const smoothLookAt = new THREE.Vector3(0, 1.1, -1.5);
 
@@ -309,7 +311,7 @@ function bootstrap(): void {
     if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
     const clampedDx = clamp(dx, -120, 120);
     const clampedDy = clamp(dy, -120, 120);
-    const sens = weaponSystem?.isScoped() ? 0.0022 : 0.0052;
+    const sens = isBinocularsActive ? 0.0022 : 0.0052;
     footYaw -= clampedDx * sens;
     footAimPitch = clamp(footAimPitch - clampedDy * sens * 0.72, -0.52, 0.48);
     onFoot.setAimYaw(footYaw);
@@ -319,7 +321,7 @@ function bootstrap(): void {
   const isFreeOnFoot = (): boolean =>
     onFoot.state.active && !horseSystem?.isMounted() && !multiplayer?.isLocalPassenger();
 
-  // Mouse look (PointerLock + drag + free-cursor fallback), left-click shoot & Right-Click scope toggle
+  // Mouse look (PointerLock + drag + free-cursor fallback), Right-Click binoculars toggle & wheel zoom
   window.addEventListener('pointerdown', (e) => {
     if (e.button === 2 && isFreeOnFoot() && !isAnyModalOpen()) {
       e.preventDefault();
@@ -331,14 +333,21 @@ function bootstrap(): void {
       e.preventDefault();
     }
   });
+  window.addEventListener(
+    'wheel',
+    (e) => {
+      if (!isBinocularsActive || !isFreeOnFoot() || isAnyModalOpen()) return;
+      e.preventDefault();
+      const step = e.deltaY < 0 ? 0.35 : -0.35;
+      binocularsZoom = clamp(Math.round((binocularsZoom + step) * 10) / 10, 2.0, 5.0);
+      camera.fov = getBinocularsFov();
+      camera.updateProjectionMatrix();
+    },
+    { passive: false },
+  );
   canvas.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 && e.pointerType !== 'touch') return;
     if (isFreeOnFoot() && !isAnyModalOpen() && e.pointerType !== 'touch') {
-      if (isCanvasPointerLocked()) {
-        // Immediate shot while pointer-locked
-        handleFireWeapon();
-        return;
-      }
       requestCanvasPointerLock();
     }
     if (dragPointerId !== null) return;
@@ -346,20 +355,9 @@ function bootstrap(): void {
     dragPointerId = e.pointerId;
     lastPointerX = e.clientX;
     lastPointerY = e.clientY;
-    pointerDragDist = 0;
   });
   window.addEventListener('pointerup', (e) => {
     if (dragPointerId !== null && e.pointerId !== dragPointerId) return;
-    if (
-      isDragging &&
-      e.pointerType !== 'touch' &&
-      e.button === 0 &&
-      pointerDragDist < 6 &&
-      isFreeOnFoot() &&
-      !isAnyModalOpen()
-    ) {
-      handleFireWeapon();
-    }
     isDragging = false;
     dragPointerId = null;
   });
@@ -382,7 +380,6 @@ function bootstrap(): void {
       const dy = e.clientY - lastPointerY;
       lastPointerX = e.clientX;
       lastPointerY = e.clientY;
-      pointerDragDist += Math.hypot(dx, dy);
       if (isFreeOnFoot() && !isAnyModalOpen()) {
         applyOnFootMouseDelta(dx, dy);
       } else {
@@ -432,6 +429,7 @@ function bootstrap(): void {
   const resetRig = (): void => {
     // Full reset back to starting desert basin (R)
     exitCanvasPointerLock();
+    exitBinoculars();
     doorAnim = null;
     rig.setAccessoryState({
       hoodOpen: false,
@@ -459,7 +457,7 @@ function bootstrap(): void {
     const res = multiplayer.togglePassengerRide(onFoot.state);
     if (res.action === 'boarded') {
       exitCanvasPointerLock();
-      weaponSystem?.exitScope();
+      exitBinoculars();
       return true;
     }
     if (res.action === 'exited' && res.exitPos) {
@@ -479,7 +477,7 @@ function bootstrap(): void {
     const res = horseSystem.toggleMount(onFoot.state);
     if (res.action === 'mounted') {
       exitCanvasPointerLock();
-      weaponSystem?.exitScope();
+      exitBinoculars();
       userOrbitYaw = 0;
       const ms = horseSystem.getMountedHorseState();
       if (ms) cameraYaw = ms.heading;
@@ -504,9 +502,6 @@ function bootstrap(): void {
       onFoot.placeOnGround(res.exitPos.x, res.exitPos.y, res.exitPos.z, res.exitPos.yaw);
       footYaw = res.exitPos.yaw;
       footAimPitch = 0;
-      if (weaponSystem) {
-        onFoot.setActiveWeapon(weaponSystem.getActiveWeapon());
-      }
       return true;
     }
     return false;
@@ -601,7 +596,7 @@ function bootstrap(): void {
     // Entering vehicle: must be within re-enter range
     if (!onFoot.state.canReenterVehicle) return;
     exitCanvasPointerLock();
-    weaponSystem?.exitScope();
+    exitBinoculars();
     towSystem.setButtonServiceActive(false);
     lastFreeCursorX = null;
     lastFreeCursorY = null;
@@ -619,32 +614,20 @@ function bootstrap(): void {
     rig.setAccessoryState({ doorFLOpen: true });
   };
 
-  const selectActiveWeapon = (id: import('./lib/progression.ts').WeaponId): void => {
-    weaponSystem?.selectWeapon(id);
-    onFoot.setActiveWeapon(id);
-    if (weaponSystem && !weaponSystem.isScoped() && onFoot.state.active) {
+  const exitBinoculars = (): void => {
+    if (!isBinocularsActive) return;
+    isBinocularsActive = false;
+    if (onFoot.state.active) {
       camera.fov = 58;
       camera.updateProjectionMatrix();
     }
   };
 
   const handleToggleScope = (): void => {
-    if (!onFoot.state.active || isAnyModalOpen() || !weaponSystem) return;
-    const isNowScoped = weaponSystem.toggleScope();
-    camera.fov = isNowScoped ? weaponSystem.getTargetFov(58) : 58;
+    if (!isFreeOnFoot() || isAnyModalOpen()) return;
+    isBinocularsActive = !isBinocularsActive;
+    camera.fov = isBinocularsActive ? getBinocularsFov() : 58;
     camera.updateProjectionMatrix();
-    if (weaponSystem.getActiveWeapon() === 'air_rifle') {
-      onFoot.setActiveWeapon('air_rifle');
-    }
-  };
-
-  const handleFireWeapon = (): void => {
-    if (!onFoot.state.active || horseSystem?.isMounted() || isAnyModalOpen() || !weaponSystem) return;
-    // Peaceful ambient wildlife mode: fire with full two-handed recoil/audio and zero hunting damage
-    const fired = weaponSystem.fire(camera, null);
-    if (fired) {
-      onFoot.triggerWeaponRecoil(weaponSystem.getActiveWeapon());
-    }
   };
 
   const handlePrimaryRescueAction = (): void => {
@@ -720,7 +703,7 @@ function bootstrap(): void {
     }
     closeAllModals();
     exitCanvasPointerLock();
-    weaponSystem?.exitScope();
+    exitBinoculars();
     mpModal.open(lastMultiplayerHud);
   };
 
@@ -744,7 +727,7 @@ function bootstrap(): void {
     }
     workshopHintTimer = 0;
     exitCanvasPointerLock();
-    weaponSystem?.exitScope();
+    exitBinoculars();
     garage.open();
   };
 
@@ -813,10 +796,7 @@ function bootstrap(): void {
       userOrbitYaw = 0;
     },
     onToggleFullscreen: handleToggleFullscreen,
-    onSelectWeapon: selectActiveWeapon,
     onToggleScope: handleToggleScope,
-    onFireWeapon: handleFireWeapon,
-    onReloadWeapon: () => weaponSystem?.reload(),
     onHuntingInteract: () => {
       if (horseSystem?.isMounted()) {
         handleToggleHorseMount();
@@ -851,10 +831,7 @@ function bootstrap(): void {
     onRecoverUpright: recoverUpright,
     onToggleFullscreen: handleToggleFullscreen,
     onInstallApp: handleInstallApp,
-    onSelectWeapon: selectActiveWeapon,
-    onReloadWeapon: () => weaponSystem?.reload(),
     onToggleScope: handleToggleScope,
-    onHuntingInteract: () => {},
     onOpenMultiplayer: handleOpenMultiplayer,
     onTogglePassengerRide: () => {
       handleTogglePassengerRide();
@@ -923,7 +900,7 @@ function bootstrap(): void {
   });
   rig.update(physics.state);
 
-  // 5. Initialize ambient desert wildlife (rabbits/jerboas/pigeons + soaring falcons), weapons & horses
+  // 5. Initialize ambient desert wildlife (rabbits/jerboas/pigeons + soaring falcons) & horses
   try {
     huntingSystem = new DesertHuntingSystem(scene, progress);
   } catch (err) {
@@ -935,13 +912,6 @@ function bootstrap(): void {
   } catch (err) {
     logSubsystemError('init-falcons', 'Failed to initialize DesertFalconSystem:', err);
     falconSystem = null;
-  }
-  try {
-    weaponSystem = new WeaponSystem(scene, progress);
-    onFoot.setActiveWeapon(weaponSystem.getActiveWeapon());
-  } catch (err) {
-    logSubsystemError('init-weapons', 'Failed to initialize WeaponSystem:', err);
-    weaponSystem = null;
   }
   try {
     horseSystem = new DesertHorseSystem(scene);
@@ -1139,9 +1109,6 @@ function bootstrap(): void {
           lastFreeCursorY = null;
           onFoot.setAimYaw(footYaw);
           onFoot.setAimPitch(footAimPitch);
-          if (weaponSystem) {
-            onFoot.setActiveWeapon(weaponSystem.getActiveWeapon());
-          }
           rig.setAccessoryState({ doorFLOpen: false });
           doorAnim = null;
         }
@@ -1157,7 +1124,6 @@ function bootstrap(): void {
       try {
         onFoot.setAimYaw(footYaw);
         onFoot.setAimPitch(footAimPitch);
-        onFoot.setScoped(Boolean(weaponSystem?.isScoped()));
         onFoot.update(
           frameDt,
           isAnyModalOpen() ? { moveX: 0, moveZ: 0 } : inputController.getOnFootInput(),
@@ -1207,16 +1173,8 @@ function bootstrap(): void {
       }
     }
 
-    let weaponHud: WeaponHudState | undefined;
-    if (weaponSystem) {
-      try {
-        weaponHud = weaponSystem.update(
-          frameDt,
-          onFoot.state.active && !ridingPose && !isHorseMountedNow && !isAnyModalOpen(),
-        );
-      } catch (err) {
-        logSubsystemError('tick-weapons', 'WeaponSystem.update failed:', err);
-      }
+    if (isBinocularsActive && (!onFoot.state.active || Boolean(ridingPose) || isHorseMountedNow || isAnyModalOpen())) {
+      isBinocularsActive = false;
     }
 
     let horseHud: HorseHudState | undefined;
@@ -1268,8 +1226,7 @@ function bootstrap(): void {
           frameDt,
           state,
           onFoot.state,
-          weaponSystem?.getActiveWeapon() ?? 'air_rifle',
-          Boolean(weaponHud?.scoped),
+          isBinocularsActive,
         );
         lastMultiplayerHud = multiplayerHud;
         mpModal?.syncHud(multiplayerHud);
@@ -1302,7 +1259,7 @@ function bootstrap(): void {
 
     try {
       tireTracks.update(state);
-      sandDust.setScopedMode(Boolean(weaponHud?.scoped));
+      sandDust.setScopedMode(isBinocularsActive);
       sandDust.update(frameDt, state);
     } catch (err) {
       logSubsystemError('tick-effects', 'Effects update failed:', err);
@@ -1343,7 +1300,7 @@ function bootstrap(): void {
       }
     }
     try {
-      const scopedNow = Boolean(weaponHud?.scoped);
+      const scopedNow = isBinocularsActive;
       weatherSystem.setScopedMode(scopedNow);
       environment.setScopedMode(scopedNow);
       environment.applyWeather(weatherSnap, scopedNow, renderer);
@@ -1466,12 +1423,11 @@ function bootstrap(): void {
         const rightX = cosY;
         const rightZ = -sinY;
 
-        if (weaponHud?.scoped) {
-          // Position scoped eye camera right at the rear ocular of the rifle so the forward barrel &
-          // 3D rifle remain visible in view (never hidden or placed behind the camera) during zoom
-          const eyeX = onFoot.state.x + rightX * 0.31 + fwdX * 0.22;
-          const eyeY = onFoot.state.y + 1.38;
-          const eyeZ = onFoot.state.z + rightZ * 0.31 + fwdZ * 0.22;
+        if (isBinocularsActive) {
+          // Clean eye-level observation camera looking forward through optical binoculars
+          const eyeX = onFoot.state.x + fwdX * 0.24;
+          const eyeY = onFoot.state.y + 1.56;
+          const eyeZ = onFoot.state.z + fwdZ * 0.24;
           smoothCamPos.set(eyeX, eyeY, eyeZ);
 
           const cosP = Math.cos(footAimPitch);
@@ -1481,7 +1437,7 @@ function bootstrap(): void {
             eyeY + sinP * 28,
             eyeZ + fwdZ * cosP * 28,
           );
-          camera.fov = weaponSystem?.getTargetFov(58) ?? 24;
+          camera.fov = getBinocularsFov();
           smoothCamBank = 0;
           camShakeImpulse = 0;
         } else {
@@ -1605,8 +1561,8 @@ function bootstrap(): void {
         logSubsystemError('camera-nan', 'Recovered from non-finite camera transform.', null);
       }
 
-      // Smoothly damp banking roll, micro-shake impulse, and peripheral motion streaks (zero during scope/modals)
-      const isScopedOrModal = Boolean(weaponHud?.scoped) || isAnyModalOpen();
+      // Smoothly damp banking roll, micro-shake impulse, and peripheral motion streaks (zero during binoculars/modals)
+      const isScopedOrModal = isBinocularsActive || isAnyModalOpen();
       const bankAlpha = 1 - Math.exp(-6.5 * frameDt);
       smoothCamBank += ((isScopedOrModal ? 0 : targetBank) - smoothCamBank) * bankAlpha;
       camShakeImpulse *= Math.exp(-9.5 * frameDt);
@@ -1675,7 +1631,6 @@ function bootstrap(): void {
         towResult?.hud,
         {
           inWorkshopBay,
-          inHuntingShopZone: false,
           distanceM: Math.round(workshopDist),
           relativeAngleRad: workshopRelAngle,
           showGoToWorkshopHint: workshopHintTimer > 0,
@@ -1683,8 +1638,10 @@ function bootstrap(): void {
             onFoot.state.active && onFoot.state.canAdjustOwnTires && !lastCanServiceBotOnFoot,
           onFootActive: onFoot.state.active,
         },
-        undefined,
-        weaponHud,
+        {
+          active: isBinocularsActive,
+          zoom: binocularsZoom,
+        },
         multiplayerHud,
         horseHud,
       );

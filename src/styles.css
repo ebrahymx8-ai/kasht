@@ -1436,13 +1436,14 @@ kbd {
   background: rgba(240, 180, 84, 0.35);
 }
 
-/* On-Foot Hunting Weapons & Trunk Bar (Bottom-Left) */
+/* On-Foot Binoculars Bar (Bottom-Left) */
 .hunting-bar {
   position: fixed;
   left: 14px;
   bottom: 14px;
-  width: 268px;
-  padding: 10px 12px;
+  width: auto;
+  min-width: 122px;
+  padding: 8px 10px;
   border-radius: 12px;
   background: var(--bg-glass);
   border: 1px solid var(--border-glass);
@@ -1451,98 +1452,18 @@ kbd {
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.36);
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  z-index: 32;
-}
-
-.hunting-weapons-row {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
   gap: 6px;
-}
-
-.wpn-btn {
-  appearance: none;
-  padding: 5px 6px;
-  border-radius: 7px;
-  border: 1px solid rgba(244, 198, 128, 0.24);
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--text-muted);
-  font-family: var(--font-arabic);
-  font-size: 11px;
-  font-weight: 700;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-}
-
-.wpn-btn.active {
-  background: rgba(240, 180, 84, 0.24);
-  border-color: rgba(240, 180, 84, 0.85);
-  color: #fef3c7;
+  z-index: 32;
 }
 
 .hunting-ammo-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
   gap: 6px;
 }
 
-.hunting-ammo-readout {
-  font-family: var(--font-mono);
-  font-size: 16px;
-  font-weight: 800;
-  color: var(--text-primary);
-  display: flex;
-  align-items: baseline;
-  gap: 3px;
-}
-
-.hunting-cargo-row {
-  display: flex;
-  justify-content: space-between;
-  font-size: 11px;
-  font-weight: 700;
-  color: #fde68a;
-  padding: 4px 8px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.05);
-}
-
-/* On-Foot Center Crosshair & Hit Marker */
-.foot-crosshair {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  width: 24px;
-  height: 24px;
-  transform: translate(-50%, -50%);
-  pointer-events: none;
-  z-index: 12;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.crosshair-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: rgba(255, 245, 215, 0.92);
-  box-shadow: 0 0 0 2px rgba(20, 17, 14, 0.72);
-}
-
-.foot-crosshair.hit .crosshair-dot {
-  width: 12px;
-  height: 12px;
-  background: #ef4444;
-  box-shadow: 0 0 10px rgba(239, 68, 68, 0.9);
-}
-
-/* Air-Rifle Full-Viewport Optical Scope Overlay */
+/* Full-Viewport Optical Binoculars Observation Overlay */
 .scope-overlay {
   position: fixed;
   inset: 0;
@@ -1626,12 +1547,12 @@ kbd {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  background: #ef4444;
+  background: #f0b454;
   transform: translate(-50%, -50%);
-  box-shadow: 0 0 10px rgba(239, 68, 68, 0.95);
+  box-shadow: 0 0 8px rgba(240, 180, 84, 0.85);
 }
 
 .scope-zoom-badge {

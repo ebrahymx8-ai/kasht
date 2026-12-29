@@ -14,14 +14,11 @@ import {
   WORLD_RADIUS,
   type OrientedBoxObstacle,
 } from '../lib/terrain.ts';
-import type { WeaponId } from '../lib/progression.ts';
 import type { RockObstacle, VehicleState } from '../lib/vehiclePhysics.ts';
-import { createPlayerWeaponRig, type PlayerWeaponRig } from '../game/weaponMeshes.ts';
 import {
   applyCharacterSpaceBoneRotation,
   applyHorseRiderPose,
   applySeatedHumanoidPose,
-  applyTwoHandedWeaponIK,
   configureHumanoidBodyForSeat,
   getHumanoidHandWorldPositions,
   prepareNormalizedCharacterModel,
@@ -80,16 +77,9 @@ export class PlayerOnFootController {
   private readonly bodyGroup: THREE.Group;
   private readonly fallbackMeshGroup: THREE.Group;
   private readonly shadowRing: THREE.Mesh;
-  private readonly weaponRig: PlayerWeaponRig;
-  private readonly tmpHandPos = new THREE.Vector3();
-  private readonly tmpRightGripWorld = new THREE.Vector3();
-  private readonly tmpLeftGripWorld = new THREE.Vector3();
   private readonly tmpSeatPos = new THREE.Vector3();
   private readonly tmpSeatQuat = new THREE.Quaternion();
-  private activeWeaponId: WeaponId = 'air_rifle';
   private lastAimPitch = 0;
-  private isScoped = false;
-  private measuredShoulderHeightM = 1.42;
   private glbAvatarWrap: THREE.Group | null = null;
   private glbModelRoot: THREE.Group | null = null;
   private rigBones: HumanoidRigBones | null = null;
@@ -128,10 +118,6 @@ export class PlayerOnFootController {
 
     this.fallbackMeshGroup = new THREE.Group();
     this.bodyGroup.add(this.fallbackMeshGroup);
-
-    // Dedicated weaponMount attached directly to player root (world scale 1.0, never shrunk by player.glb normalization)
-    this.weaponRig = createPlayerWeaponRig();
-    this.root.add(this.weaponRig.mountGroup);
 
     const tunicMat = new THREE.MeshStandardMaterial({
       color: '#d8cbb4',
@@ -267,7 +253,6 @@ export class PlayerOnFootController {
 
         this.rigBones = rigBones;
         this.mixerSuspended = false;
-        this.measuredShoulderHeightM = this.computeShoulderHeightLocal(rigBones);
 
         if (resolved.asset.animations.length > 0) {
           this.setupAnimations(model, resolved.asset.animations);
@@ -359,7 +344,8 @@ export class PlayerOnFootController {
     const stride = Math.sin(phase) * speedRatio * sprintBoost;
     const breath = Math.sin(this.idlePhase * 2.1);
 
-    // Left arm stays relaxed at the left side with natural walking/sprinting swing
+    // Both arms stay relaxed at the sides with natural alternating walking/sprinting swing (no weapon pose)
+    const aimTilt = clamp(this.lastAimPitch * 0.35, -0.28, 0.28);
     this.applyRootAxisRotation(b.leftArm, 0, 0, 1, 0.28);
     this.applyRootAxisRotation(b.leftArm, 1, 0, 0, -stride * 0.38);
     this.applyRootAxisRotation(
@@ -370,11 +356,15 @@ export class PlayerOnFootController {
       (isSprinting ? 0.34 : 0.14) + Math.max(0, -stride) * 0.22,
     );
 
-    // Right arm holds the active hunting weapon cleanly forward in front of the right side
-    const aimTilt = clamp(this.lastAimPitch * 0.45, -0.35, 0.35);
-    this.applyRootAxisRotation(b.rightArm, 0, 0, -1, 0.24);
-    this.applyRootAxisRotation(b.rightArm, 1, 0, 0, 0.72 + aimTilt + stride * 0.08);
-    this.applyRootAxisRotation(b.rightForeArm, 1, 0, 0, 0.52 + breath * 0.018);
+    this.applyRootAxisRotation(b.rightArm, 0, 0, -1, 0.28);
+    this.applyRootAxisRotation(b.rightArm, 1, 0, 0, stride * 0.38);
+    this.applyRootAxisRotation(
+      b.rightForeArm,
+      1,
+      0,
+      0,
+      (isSprinting ? 0.34 : 0.14) + Math.max(0, stride) * 0.22 + breath * 0.015,
+    );
 
     if (includeLegsAndSpine) {
       // Smooth alternating leg stride strictly along character forward/back plane
@@ -496,60 +486,6 @@ export class PlayerOnFootController {
     }
   }
 
-  /**
-   * Measures the character's right-shoulder height in player-root local coordinates (feet at y = 0)
-   * so the two-handed weapon anchor aligns naturally with every 1.78m character's shoulders.
-   */
-  private computeShoulderHeightLocal(bones: HumanoidRigBones | null): number {
-    const ref = bones?.rightArm ?? bones?.rightShoulder;
-    if (!ref) return 1.42;
-    this.root.updateMatrixWorld(true);
-    ref.getWorldPosition(this.tmpHandPos);
-    // Measure in bodyGroup local space so standing shoulder height is exact even if character swapped while seated
-    this.bodyGroup.worldToLocal(this.tmpHandPos);
-    if (Number.isFinite(this.tmpHandPos.y) && this.tmpHandPos.y > 1.2 && this.tmpHandPos.y < 1.6) {
-      return this.tmpHandPos.y;
-    }
-    return 1.42;
-  }
-
-  private applyActiveWeaponTwoHandedPose(): void {
-    if (!this.state.active || !this.glbAvatarWrap || !this.rigBones) return;
-    if (!this.weaponRig.getGripWorldPositions(this.tmpRightGripWorld, this.tmpLeftGripWorld)) return;
-    applyTwoHandedWeaponIK(
-      this.root,
-      this.glbAvatarWrap,
-      this.rigBones,
-      this.tmpRightGripWorld,
-      this.tmpLeftGripWorld,
-      this.activeWeaponId,
-      this.lastAimPitch,
-      this.weaponRig.getSprintBlend(),
-      this.weaponRig.getRecoilKick(),
-    );
-  }
-
-  public setActiveWeapon(id: WeaponId): void {
-    this.activeWeaponId = id;
-    this.weaponRig.setActiveWeapon(id, this.state.active);
-    if (this.state.active) {
-      this.weaponRig.update(0, this.lastAimPitch, this.walkPhase, 0, true, {
-        isSprinting: false,
-        isScoped: this.isScoped,
-        shoulderHeightM: this.measuredShoulderHeightM,
-      });
-      this.applyActiveWeaponTwoHandedPose();
-    }
-  }
-
-  public setScoped(scoped: boolean): void {
-    this.isScoped = scoped;
-  }
-
-  public triggerWeaponRecoil(id: WeaponId): void {
-    this.weaponRig.triggerRecoil(id);
-  }
-
   public setAimPitch(pitchRad: number): void {
     if (Number.isFinite(pitchRad)) {
       this.lastAimPitch = pitchRad;
@@ -636,13 +572,6 @@ export class PlayerOnFootController {
       if (this.rigBones && !this.mixer) {
         this.applyNaturalArmAndStridePose(0, 0, true);
       }
-      this.weaponRig.setActiveWeapon(this.activeWeaponId, true);
-      this.weaponRig.update(0, this.lastAimPitch, this.walkPhase, 0, true, {
-        isSprinting: false,
-        isScoped: this.isScoped,
-        shoulderHeightM: this.measuredShoulderHeightM,
-      });
-      this.applyActiveWeaponTwoHandedPose();
       return true;
     }
 
@@ -662,7 +591,6 @@ export class PlayerOnFootController {
     this.isMountedOnHorse = false;
     this.seatedIsDriver = true;
     this.shadowRing.visible = false;
-    this.weaponRig.mountGroup.visible = false;
   }
 
   /** Places the on-foot player cleanly on the ground at a specific world position (e.g. exiting a friend's car) */
@@ -690,7 +618,6 @@ export class PlayerOnFootController {
     if (this.rigBones && !this.mixer) {
       this.applyNaturalArmAndStridePose(0, 0, true);
     }
-    this.weaponRig.setActiveWeapon(this.activeWeaponId, false);
   }
 
   /**
@@ -713,7 +640,6 @@ export class PlayerOnFootController {
     this.isSeatedInCabin = false;
     this.isMountedOnHorse = false;
     this.shadowRing.visible = true;
-    this.weaponRig.mountGroup.visible = false;
     this.root.visible = true;
     this.bodyGroup.visible = true;
     if (this.glbAvatarWrap) {
@@ -772,7 +698,6 @@ export class PlayerOnFootController {
     this.seatedScale = seatScale;
     this.seatedSteerAngle = steerAngle;
     this.shadowRing.visible = false;
-    this.weaponRig.mountGroup.visible = false;
 
     this.root.visible = true;
     this.bodyGroup.visible = true;
@@ -837,7 +762,6 @@ export class PlayerOnFootController {
     this.mountedHorsePitch = horsePitch;
     this.mountedSpeedRatio = speedRatio;
     this.shadowRing.visible = false;
-    this.weaponRig.mountGroup.visible = false;
 
     // Force rider hierarchy strictly visible at full world scale (never hidden by vehicle-enter logic)
     this.root.visible = true;
@@ -1093,20 +1017,10 @@ export class PlayerOnFootController {
         this.bodyGroup.scale.set(1, 1 + breath * 0.011, 1);
       }
     }
-
-    // Update two-handed weapon anchor (aim pitch, breathing sway, walk/sprint bob, low-ready, recoil)
-    // and solve analytical two-bone arm IK so both hands & arms track the weapon cleanly as one unit.
-    this.weaponRig.update(dt, this.lastAimPitch, this.walkPhase, speedRatio, this.state.active, {
-      isSprinting,
-      isScoped: this.isScoped,
-      shoulderHeightM: this.measuredShoulderHeightM,
-    });
-    this.applyActiveWeaponTwoHandedPose();
   }
 
   public dispose(): void {
     this.isDisposed = true;
-    this.weaponRig.dispose();
     this.mixer?.stopAllAction();
     this.mixer = null;
     this.root.traverse((obj) => {
