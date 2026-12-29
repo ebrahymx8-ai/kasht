@@ -112,6 +112,13 @@
         <span>جاري تحميل المركبة...</span>
       </div>
 
+      <!-- Compact Camera View Toggle Button (Desktop + Mobile: Chase <-> Cockpit Interior) -->
+      <button id="btn-camera-mode" class="camera-mode-pill" type="button" dir="rtl" title="تبديل منظور الكاميرا داخل/خارج السيارة (C)">
+        <span class="cam-pill-icon" aria-hidden="true">🎥</span>
+        <span id="hud-camera-label">داخل السيارة</span>
+        <kbd dir="ltr">C</kbd>
+      </button>
+
       <!-- Binoculars Observation Overlay (Z / Right-Click / HUD منظار button when on foot) -->
       <div id="scope-overlay" class="scope-overlay hidden" hidden aria-hidden="true">
         <div class="scope-ring">
@@ -466,6 +473,7 @@
         <span><kbd dir="ltr">L</kbd> قفل الدفرنس</span>
         <span><kbd dir="ltr">T</kbd> الواير</span>
         <span><kbd dir="ltr">V</kbd> نزول/ركوب</span>
+        <span><kbd dir="ltr">C</kbd> منظور داخل/خارج</span>
         <span><kbd dir="ltr">Z</kbd> منظار</span>
         <span><kbd dir="ltr">G</kbd> الورشة</span>
         <span><kbd dir="ltr">K</kbd> الأنوار والأبواب</span>

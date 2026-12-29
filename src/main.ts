@@ -279,8 +279,16 @@ function bootstrap(): void {
 
   // Camera & on-foot mouse-look state
   let cameraPresetIdx = 0;
+  let isCockpitCamera = false;
+  let cockpitLookYaw = 0;
+  let cockpitLookPitch = 0;
+  let smoothCockpitTurnLook = 0;
   let cameraYaw = physics.state.heading;
   let userOrbitYaw = 0;
+  const tmpCockpitEye = new THREE.Vector3();
+  const tmpCockpitLookDir = new THREE.Vector3();
+  const tmpCockpitUp = new THREE.Vector3(0, 1, 0);
+  const tmpDefaultUp = new THREE.Vector3(0, 1, 0);
   let footYaw = physics.state.heading;
   let footAimPitch = 0;
   let isDragging = false;
@@ -392,6 +400,9 @@ function bootstrap(): void {
       lastPointerY = e.clientY;
       if (isFreeOnFoot() && !isAnyModalOpen()) {
         applyOnFootMouseDelta(dx, dy);
+      } else if (isCockpitCamera && !onFoot.state.active && !horseSystem?.isMounted() && !multiplayer?.isLocalPassenger()) {
+        cockpitLookYaw = clamp(cockpitLookYaw - dx * 0.005, -1.18, 1.18);
+        cockpitLookPitch = clamp(cockpitLookPitch - dy * 0.004, -0.32, 0.36);
       } else {
         userOrbitYaw -= dx * 0.006;
       }
@@ -802,7 +813,16 @@ function bootstrap(): void {
     onRecoverUpright: recoverUpright,
     onReset: resetRig,
     onCycleCamera: () => {
-      cameraPresetIdx = (cameraPresetIdx + 1) % CAMERA_PRESETS.length;
+      if (isCockpitCamera) {
+        isCockpitCamera = false;
+        cameraPresetIdx = 0;
+      } else if (cameraPresetIdx === CAMERA_PRESETS.length - 1) {
+        isCockpitCamera = true;
+        cockpitLookYaw = 0;
+        cockpitLookPitch = 0;
+      } else {
+        cameraPresetIdx += 1;
+      }
       userOrbitYaw = 0;
     },
     onToggleFullscreen: handleToggleFullscreen,
@@ -888,6 +908,12 @@ function bootstrap(): void {
     onSelectGraphicsPreset: (preset) => {
       saveGraphicsPreset(preset);
       applyGraphicsQualityPreset(preset);
+    },
+    onToggleCockpitCamera: () => {
+      isCockpitCamera = !isCockpitCamera;
+      cockpitLookYaw = 0;
+      cockpitLookPitch = 0;
+      userOrbitYaw = 0;
     },
   });
   hud.syncCharacter(initialCharacterId);
@@ -1308,8 +1334,18 @@ function bootstrap(): void {
     }
 
     // Keep local player visibly seated in seat 0 inside their own vehicle cabin when driving
+    // (hiding the driver's own head/avatar cleanly while in first-person cockpit view so nothing blocks the windshield)
     const isSteppingOutOfDoor =
       doorAnim !== null && doorAnim.kind === 'exiting' && doorAnim.elapsed >= 0.3;
+    const isDrivingCockpitNow =
+      isCockpitCamera &&
+      !activeRidingPose &&
+      !horseSystem?.isMounted() &&
+      !onFoot.state.active &&
+      !isSteppingOutOfDoor;
+    onFoot.setFirstPersonCockpit(isDrivingCockpitNow);
+    rig.setCockpitView(isDrivingCockpitNow);
+
     if (!activeRidingPose && !horseSystem?.isMounted() && !onFoot.state.active && !isSteppingOutOfDoor) {
       try {
         onFoot.syncSeatedInLocalVehicle(rig, state.steerAngle);
@@ -1346,7 +1382,7 @@ function bootstrap(): void {
       environment.setScopedMode(scopedNow);
       environment.applyWeather(weatherSnap, scopedNow, renderer, frameDt);
       const wetNow = environment.getGroundWetness();
-      rig.setRainWetness(wetNow);
+      rig.setRainWeatherState(wetNow, weatherSnap.rainIntensity, weatherSnap.nightFactor);
       rtPipeline.update(frameDt, state.position, rig.root, weatherSnap, wetNow, scopedNow);
 
       // Auto-enable headlights/tail lights during المغرب، العشا، الليل، الفجر, rain, or عجاج unless manually overridden
@@ -1520,6 +1556,41 @@ function bootstrap(): void {
           const targetFootFov = 58;
           camera.fov += (targetFootFov - camera.fov) * (1 - Math.exp(-9.0 * frameDt));
         }
+      } else if (isDrivingCockpitNow) {
+        // First-person driver cockpit view ("المنظور داخل السيارة") anchored dynamically inside cabin bounds
+        if (!isDragging && Math.abs(state.forwardSpeed) > 1.2) {
+          cockpitLookYaw *= Math.exp(-3.4 * frameDt);
+          cockpitLookPitch *= Math.exp(-3.4 * frameDt);
+        }
+        const turnLookTarget = clamp(state.steerAngle * 0.42, -0.26, 0.26);
+        smoothCockpitTurnLook += (turnLookTarget - smoothCockpitTurnLook) * (1 - Math.exp(-6.5 * frameDt));
+
+        rig.getCockpitCameraTransform(
+          tmpCockpitEye,
+          tmpCockpitLookDir,
+          tmpCockpitUp,
+          state,
+          cockpitLookYaw + smoothCockpitTurnLook,
+          cockpitLookPitch - 0.05,
+        );
+
+        smoothCamPos.copy(tmpCockpitEye);
+        smoothLookAt.copy(tmpCockpitEye).addScaledVector(tmpCockpitLookDir, 22);
+
+        const speedNorm = clamp(state.speedKmh / 95, 0, 1);
+        const landingDrop = state.velocity.y - prevVehicleVelY;
+        if (prevVehicleVelY < -2.4 && landingDrop > 1.8) {
+          camShakeImpulse = Math.max(camShakeImpulse, clamp(Math.abs(prevVehicleVelY) * 0.08, 0.1, 0.42));
+        }
+        prevVehicleVelY = state.velocity.y;
+        if (state.collisionImpact > 0.05) {
+          camShakeImpulse = Math.max(camShakeImpulse, clamp(state.collisionImpact * 0.65, 0, 0.65));
+        }
+
+        targetBank = 0;
+        targetMotion = clamp((state.speedKmh - 46) / 56, 0, 1) * 0.55;
+        const targetCockpitFov = 64 + speedNorm * 4.5;
+        camera.fov += (targetCockpitFov - camera.fov) * (1 - Math.exp(-7.5 * frameDt));
       } else {
         const preset = CAMERA_PRESETS[cameraPresetIdx];
         const rigRadius = rig.getBoundingRadius();
@@ -1623,17 +1694,22 @@ function bootstrap(): void {
         );
       }
 
+      camera.near = isDrivingCockpitNow ? 0.08 : 0.2;
       camera.fov = clamp(camera.fov, 12, 85);
       camera.updateProjectionMatrix();
       camera.position.copy(smoothCamPos);
-      const stormWindShake = weatherSnap.windBuffet * 0.022;
+      const stormWindShake = weatherSnap.windBuffet * (isDrivingCockpitNow ? 0.01 : 0.022);
       if (!isScopedOrModal && (camShakeImpulse > 0.01 || hoofStrideShake > 0.001 || stormWindShake > 0.002)) {
-        const shakeAmp = Math.min(0.11, camShakeImpulse * 0.12 + hoofStrideShake + stormWindShake);
+        const shakeAmp = Math.min(
+          isDrivingCockpitNow ? 0.045 : 0.11,
+          camShakeImpulse * (isDrivingCockpitNow ? 0.05 : 0.12) + hoofStrideShake + stormWindShake,
+        );
         camera.position.x += Math.sin(elapsedSeconds * 54) * shakeAmp;
         camera.position.y += Math.cos(elapsedSeconds * 66) * shakeAmp * 0.72;
       }
+      camera.up.copy(isDrivingCockpitNow ? tmpCockpitUp : tmpDefaultUp);
       camera.lookAt(smoothLookAt);
-      if (!isScopedOrModal && Math.abs(smoothCamBank) > 0.0004) {
+      if (!isScopedOrModal && !isDrivingCockpitNow && Math.abs(smoothCamBank) > 0.0004) {
         camera.rotateZ(smoothCamBank);
       }
     } catch (err) {
@@ -1671,6 +1747,9 @@ function bootstrap(): void {
     try {
       hud.syncVehicleAccessories(rig.getAccessoryState(), elapsedSeconds);
       hud.syncWeather(weatherSnap);
+      const showCameraToggle =
+        !onFoot.state.active && !horseSystem?.isMounted() && !activeRidingPose && !isAnyModalOpen();
+      hud.syncCameraMode(isDrivingCockpitNow, showCameraToggle);
       hud.update(
         state,
         physics.config,

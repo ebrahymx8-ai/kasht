@@ -18,6 +18,10 @@ import {
   computeVehicleCabinLayout,
   type VehicleCabinLayout,
 } from './cabinOccupant.ts';
+import {
+  buildCockpitAndRainRig,
+  type CockpitAndRainRig,
+} from './cockpitRain.ts';
 import { getContactAoTexture } from './particlePool.ts';
 import {
   buildVehicleLightsRig,
@@ -87,6 +91,19 @@ export interface OffroadRigVisual {
   setAccessoryState(partial: Partial<VehicleAccessoryState>): void;
   getAccessoryState(): VehicleAccessoryState;
   setRainWetness(wetness: number): void;
+  /** Feeds live rain/wetness/night state into windshield rain droplets & sweeping wiper blades */
+  setRainWeatherState(wetness: number, rainActive: number, nightFactor: number): void;
+  /** Marks whether first-person driver cockpit view is currently active */
+  setCockpitView(active: boolean): void;
+  /** Computes world-space driver eye position, look direction (with turn look-ahead), and up vector inside cabin */
+  getCockpitCameraTransform(
+    outEyePos: THREE.Vector3,
+    outLookDir: THREE.Vector3,
+    outUp: THREE.Vector3,
+    state: VehicleState,
+    headYawRad: number,
+    headPitchRad: number,
+  ): void;
   /** Scales PBR reflections (hood/glass/rims) & undercarriage ground contact AO from active graphics preset */
   setGraphicsScale(envScale: number, aoScale: number): void;
   getDriverDoorWorldStandPos(outPos: THREE.Vector3): THREE.Vector3;
@@ -766,8 +783,9 @@ export function createOffroadRig(
     roughness: 0.12,
     metalness: 0.22,
     transparent: true,
-    opacity: 0.34,
+    opacity: 0.3,
     depthWrite: false,
+    side: THREE.DoubleSide,
   });
   const skidMat = new THREE.MeshStandardMaterial({
     color: '#8d9399',
@@ -867,6 +885,14 @@ export function createOffroadRig(
     getPaintSwatch(DEFAULT_PAINT_COLOR_ID).hex,
     false,
   );
+  const fallbackCockpitRain = buildCockpitAndRainRig(
+    fallbackBounds,
+    fallbackGlassBox,
+    fallbackCabinLayout,
+    null,
+    true,
+  );
+  fallbackGroup.add(fallbackCockpitRain.group);
 
   const proceduralWheels: ProceduralWheelVisual[] = [];
   const wheelLocal = getWheelLocalPositions(config);
@@ -931,7 +957,16 @@ export function createOffroadRig(
   let glbCabinInsert: DetailedCabinVisual | null = null;
   let glbLights: VehicleLightsRig | null = null;
   let glbPanels: VehiclePanelsRig | null = null;
+  let glbCockpitRain: CockpitAndRainRig | null = null;
   let activeCabinLayout: VehicleCabinLayout = fallbackCabinLayout;
+  let isCockpitViewActive = false;
+  let latestRainWetness = 0;
+  let latestRainActive = 0;
+  let latestNightFactor = 0;
+  const tmpCockpitLocal = new THREE.Vector3();
+  const tmpCockpitQuat = new THREE.Quaternion();
+  const tmpHeadEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const tmpHeadQuat = new THREE.Quaternion();
   let activeBoundingRadius = 2.65;
   let mountedNeutralHubY = computeNeutralHubY();
   let currentPaintHex = getPaintSwatch(DEFAULT_PAINT_COLOR_ID).hex;
@@ -1011,6 +1046,10 @@ export function createOffroadRig(
     if (glbCabinInsert) {
       glbCabinInsert.dispose();
       glbCabinInsert = null;
+    }
+    if (glbCockpitRain) {
+      glbCockpitRain.dispose();
+      glbCockpitRain = null;
     }
     if (glbMountedGroup) {
       glbContainer.remove(glbMountedGroup);
@@ -1131,17 +1170,37 @@ export function createOffroadRig(
       const finalSize = finalBounds.getSize(new THREE.Vector3());
       activeBoundingRadius = Math.max(2.4, Math.min(3.15, finalSize.length() * 0.5));
 
-      // Detect cabin window glass bounds in normalized stagedGroup space for accurate per-vehicle seat anchors
+      // Detect cabin window glass bounds & optional native steering wheel node in normalized stagedGroup space
       const cabinGlassBox = new THREE.Box3();
+      let nativeSteeringNode: THREE.Object3D | null = null;
       alignGroup.traverse((node) => {
+        if (
+          !nativeSteeringNode &&
+          /steer|steering_wheel|volant/i.test(node.name) &&
+          !/wheel_?[0-9]|tire|knuckle|rack/i.test(node.name)
+        ) {
+          nativeSteeringNode = node;
+        }
         if (!(node instanceof THREE.Mesh) || !node.visible) return;
         const mats = Array.isArray(node.material) ? node.material : [node.material];
-        const isCabinGlass = mats.some(
-          (m) =>
+        let hasCabinGlassMat = false;
+        for (const m of mats) {
+          if (
             /glass|gls|window|windshield|sunroof|moonroof/i.test(m.name) &&
-            !/light|lamp|orange|red|ind_|mr_glass|mirror|defogger/i.test(m.name),
-        );
-        if (!isCabinGlass) return;
+            !/light|lamp|orange|red|ind_|mr_glass|mirror|defogger/i.test(m.name)
+          ) {
+            hasCabinGlassMat = true;
+            // Ensure windshield & cabin windows are clean & visible from BOTH exterior and cockpit interior
+            if (m instanceof THREE.MeshStandardMaterial) {
+              m.side = THREE.DoubleSide;
+              m.transparent = true;
+              m.opacity = Math.min(m.opacity, 0.34);
+              m.depthWrite = false;
+              m.needsUpdate = true;
+            }
+          }
+        }
+        if (!hasCabinGlassMat) return;
         const b = new THREE.Box3().setFromObject(node);
         if (!b.isEmpty() && b.max.y > finalBounds.min.y + finalSize.y * 0.55) {
           cabinGlassBox.union(b);
@@ -1171,6 +1230,15 @@ export function createOffroadRig(
         );
         stagedGroup.add(glbCabinInsert.group);
       }
+
+      glbCockpitRain = buildCockpitAndRainRig(
+        finalBounds,
+        cabinGlassBox.isEmpty() ? null : cabinGlassBox,
+        activeCabinLayout,
+        nativeSteeringNode,
+        customResult.interiorMatsTinted === 0,
+      );
+      stagedGroup.add(glbCockpitRain.group);
 
       // Attach BOTH rubber tire and rim/hub meshes per corner under ONE shared rotating wheel pivot
       // at their combined bounding-box center so treads and spokes spin/steer/squish in 100% sync.
@@ -1349,6 +1417,7 @@ export function createOffroadRig(
     },
     setRainWetness(wetness: number) {
       const clamped = Math.max(0, Math.min(1, wetness));
+      latestRainWetness = clamped;
       if (Math.abs(clamped - lastAppliedRainWetness) < 0.03) return;
       lastAppliedRainWetness = clamped;
 
@@ -1359,6 +1428,10 @@ export function createOffroadRig(
       bodyMat.envMapIntensity = (isBlack ? 0.95 : 1.25) * envIntensityScale + clamped * 0.35;
       bodyMat.needsUpdate = true;
 
+      glassMat.roughness = 0.12 * (1 - clamped * 0.55);
+      glassMat.envMapIntensity = (1.25 + clamped * 0.45) * envIntensityScale;
+      glassMat.needsUpdate = true;
+
       if (glbMountedGroup) {
         glbMountedGroup.traverse((node) => {
           if (!(node instanceof THREE.Mesh)) return;
@@ -1367,15 +1440,63 @@ export function createOffroadRig(
             if (!(m instanceof THREE.MeshStandardMaterial)) continue;
             // Gloss up painted exterior panels subtly when wet without disturbing chrome or matte tires
             if (m.metalness > 0.14 && m.metalness < 0.45 && m.roughness < 0.65 && !m.transparent) {
-              m.roughness = Math.max(0.14, wetRough);
-              m.envMapIntensity = ((isBlack ? 0.95 : 1.25) + clamped * 0.35) * envIntensityScale;
-            } else if (m.transparent || m.metalness >= 0.72) {
-              // Keep glass, chrome grilles & alloy rims reflecting the live environment probe crisply
-              m.envMapIntensity = (m.transparent ? 1.35 : 1.45) * envIntensityScale;
+              m.roughness = Math.max(0.12, wetRough);
+              m.envMapIntensity = ((isBlack ? 0.95 : 1.25) + clamped * 0.38) * envIntensityScale;
+            } else if (m.transparent) {
+              // Crisp wet clearcoat & sky reflection sheen on windshield/side glass from both outside & inside
+              m.roughness = Math.max(0.05, 0.14 - clamped * 0.08);
+              m.envMapIntensity = (1.35 + clamped * 0.45) * envIntensityScale;
+            } else if (m.metalness >= 0.72) {
+              // Keep chrome grilles & alloy rims reflecting the live environment probe crisply
+              m.envMapIntensity = (1.45 + clamped * 0.25) * envIntensityScale;
             }
           }
         });
       }
+    },
+    setRainWeatherState(wetness: number, rainActive: number, nightFactor: number) {
+      latestRainWetness = Math.max(0, Math.min(1, wetness));
+      latestRainActive = Math.max(0, Math.min(1, rainActive));
+      latestNightFactor = Math.max(0, Math.min(1, nightFactor));
+      this.setRainWetness(latestRainWetness);
+    },
+    setCockpitView(active: boolean) {
+      isCockpitViewActive = active;
+    },
+    getCockpitCameraTransform(
+      outEyePos: THREE.Vector3,
+      outLookDir: THREE.Vector3,
+      outUp: THREE.Vector3,
+      state: VehicleState,
+      headYawRad: number,
+      headPitchRad: number,
+    ) {
+      root.updateMatrixWorld(true);
+      const activeCockpit = glbMountedGroup && glbCockpitRain ? glbCockpitRain : fallbackCockpitRain;
+      const avgSusp =
+        (state.suspensionOffsets[0] +
+          state.suspensionOffsets[1] +
+          state.suspensionOffsets[2] +
+          state.suspensionOffsets[3]) *
+        0.25;
+      // Subtle vertical seat suspension cushion bounce clamped tightly so head never hits roof
+      const seatBounceY = Math.max(-0.045, Math.min(0.045, avgSusp * 0.32));
+
+      tmpCockpitLocal.copy(activeCockpit.eyeLocalPos);
+      tmpCockpitLocal.y += seatBounceY;
+      if (glbMountedGroup) {
+        tmpCockpitLocal.y += glbMountedGroup.position.y;
+      }
+      outEyePos.copy(tmpCockpitLocal).applyMatrix4(root.matrixWorld);
+
+      root.getWorldQuaternion(tmpCockpitQuat);
+      tmpHeadEuler.set(headPitchRad, headYawRad, 0, 'YXZ');
+      tmpHeadQuat.setFromEuler(tmpHeadEuler);
+      tmpCockpitQuat.multiply(tmpHeadQuat);
+
+      // Local vehicle forward is -Z, up is +Y
+      outLookDir.set(0, 0, -1).applyQuaternion(tmpCockpitQuat).normalize();
+      outUp.set(0, 1, 0).applyQuaternion(tmpCockpitQuat).normalize();
     },
     setGraphicsScale(envScale: number, aoScale: number) {
       envIntensityScale = Math.max(0.5, Math.min(1.65, envScale));
@@ -1451,6 +1572,18 @@ export function createOffroadRig(
       contactAoMesh.visible = !state.flipped && groundedWheels > 0 && contactAoScale > 0.05;
       contactAoMat.opacity = (0.28 + (groundedWheels / 4) * 0.38) * contactAoScale;
 
+      const activeCockpit = glbMountedGroup && glbCockpitRain ? glbCockpitRain : fallbackCockpitRain;
+      activeCockpit.update(
+        safeDt,
+        internalClockS,
+        state.steerAngle,
+        latestRainWetness,
+        latestRainActive,
+        isCockpitViewActive,
+        accessoryState.headlights !== 'off',
+        latestNightFactor,
+      );
+
       if (glbMountedGroup) {
         // Keep tires flush on concrete slab & sand even after purchasing suspension lift upgrades
         const neutralShiftY = computeNeutralHubY() - mountedNeutralHubY;
@@ -1524,6 +1657,7 @@ export function createOffroadRig(
       clearCurrentGlb();
       fallbackLights.dispose();
       fallbackPanels.dispose();
+      fallbackCockpitRain.dispose();
       fallbackPlates.dispose();
       fallbackCabin.dispose();
       fallbackGroup.traverse((obj) => {

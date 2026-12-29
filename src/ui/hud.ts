@@ -49,6 +49,7 @@ export interface HudActions {
   onTriggerTornadoNow(): void;
   onSelectCharacter(id: CharacterId): void;
   onSelectGraphicsPreset(preset: GraphicsQualityPreset): void;
+  onToggleCockpitCamera(): void;
 }
 
 export class HudController {
@@ -148,6 +149,8 @@ export class HudController {
   private readonly tornadoNowBtnEl: HTMLButtonElement | null;
   private readonly characterBtns: Record<CharacterId, HTMLButtonElement | null>;
   private readonly graphicsBtns: Record<GraphicsQualityPreset, HTMLButtonElement | null>;
+  private readonly cameraModeBtnEl: HTMLButtonElement | null;
+  private readonly cameraModeLabelEl: HTMLElement | null;
   private weatherToastMessage: string | null = null;
 
   private readonly onAirDownClick: () => void;
@@ -299,6 +302,12 @@ export class HudController {
         actions.onSelectGraphicsPreset(presetKey);
         this.graphicsBtns[presetKey]?.blur();
       });
+    });
+    this.cameraModeBtnEl = document.getElementById('btn-camera-mode') as HTMLButtonElement | null;
+    this.cameraModeLabelEl = document.getElementById('hud-camera-label');
+    this.cameraModeBtnEl?.addEventListener('click', () => {
+      actions.onToggleCockpitCamera();
+      this.cameraModeBtnEl?.blur();
     });
 
     this.vehDrawerBtnEl?.addEventListener('click', () => {
@@ -551,6 +560,15 @@ export class HudController {
     (['low', 'high', 'rt_lite'] as const).forEach((presetKey) => {
       this.graphicsBtns[presetKey]?.classList.toggle('is-active', presetKey === preset);
     });
+  }
+
+  public syncCameraMode(isCockpit: boolean, visible: boolean): void {
+    if (!this.cameraModeBtnEl) return;
+    this.cameraModeBtnEl.classList.toggle('hidden', !visible);
+    this.cameraModeBtnEl.classList.toggle('is-active', isCockpit);
+    if (this.cameraModeLabelEl) {
+      this.cameraModeLabelEl.textContent = isCockpit ? 'خارج السيارة' : 'داخل السيارة';
+    }
   }
 
   public update(

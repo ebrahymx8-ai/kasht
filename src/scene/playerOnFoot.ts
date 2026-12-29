@@ -86,6 +86,7 @@ export class PlayerOnFootController {
   private activeCharacterId: CharacterId;
   private characterLoadToken = 0;
   private isSeatedInCabin = true;
+  private isFirstPersonCockpit = false;
   private isMountedOnHorse = false;
   private seatedIsDriver = true;
   private seatedScale = 0.84;
@@ -681,6 +682,17 @@ export class PlayerOnFootController {
   }
 
   /**
+   * Hides the local driver's own avatar cleanly while in first-person cockpit camera so the head
+   * mesh never blocks the driver's eye view, restoring it immediately for exterior & on-foot views.
+   */
+  public setFirstPersonCockpit(enabled: boolean): void {
+    this.isFirstPersonCockpit = enabled;
+    if (this.isSeatedInCabin && !this.state.active) {
+      this.root.visible = !enabled;
+    }
+  }
+
+  /**
    * Keeps the local player visibly seated inside the vehicle cabin (never standing on the roof or T-posing)
    * with hips anchored to the per-vehicle interior seat cushion, legs tucked under the dash, and arms on
    * the steering wheel (driver) or resting comfortably on the lap (passenger).
@@ -699,8 +711,9 @@ export class PlayerOnFootController {
     this.seatedSteerAngle = steerAngle;
     this.shadowRing.visible = false;
 
-    this.root.visible = true;
-    this.bodyGroup.visible = true;
+    const hideForCockpit = isDriver && this.isFirstPersonCockpit && !this.state.active;
+    this.root.visible = !hideForCockpit;
+    this.bodyGroup.visible = !hideForCockpit;
     this.root.scale.set(1, 1, 1);
     this.root.position.copy(seatPos);
     this.root.quaternion.copy(vehicleQuat);
