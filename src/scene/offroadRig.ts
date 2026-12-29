@@ -1193,7 +1193,13 @@ export function createOffroadRig(
       );
 
       hideStockLicensePlates(alignGroup, finalBounds);
-      glbPlates = mountSaudiLicensePlates(stagedGroup, finalBounds, currentPlate, currentPaintHex);
+      glbPlates = mountSaudiLicensePlates(
+        stagedGroup,
+        finalBounds,
+        currentPlate,
+        currentPaintHex,
+        alignGroup,
+      );
 
       // For GLBs without named native cabin materials (e.g. suv_4x4.glb, land_cruiser_j200.glb),
       // mount our detailed cabin insert cleanly inside the greenhouse aligned with seat anchors
@@ -1263,18 +1269,18 @@ export function createOffroadRig(
 
         glbWheels = boundWheels;
       } else {
-        // Keep ORIGINAL GLB rims & tires on merged-wheel models (e.g. 2021 RAM 1500 TRX & Defender 130)
-        // by splitting the merged wheel meshes into 4 quadrant corners instead of replacing them with flat discs!
-        const splitCorners = splitMergedGlbWheelsIntoFourCorners(
+        // Keep ORIGINAL GLB rims, tires, spokes & bolts on merged-wheel models (e.g. 2021 RAM 1500 TRX & Defender 130)
+        // by splitting the merged wheel meshes into 4 centered driving pivots while preserving any tailgate spare wheel static!
+        const splitResult = splitMergedGlbWheelsIntoFourCorners(
           stagedGroup,
           alignGroup,
           finalBounds,
         );
 
-        if (splitCorners && splitCorners.length === 4) {
+        if (splitResult && splitResult.corners.length === 4) {
           const boundSplit: (GlbWheelVisual | null)[] = [null, null, null, null];
           for (let i = 0; i < 4; i++) {
-            const sc = splitCorners[i];
+            const sc = splitResult.corners[i];
             const size = sc.box.getSize(new THREE.Vector3());
             const radius = Math.max(0.34, size.y * 0.5);
 
@@ -1302,6 +1308,10 @@ export function createOffroadRig(
               wheelRadius: radius,
               isFront: i < 2,
             };
+          }
+          // Keep rear tailgate spare wheel parts (Defender spare rim/chrome/bolts/badge) 100% static on the tailgate!
+          for (const spareMesh of splitResult.staticMeshes) {
+            stagedGroup.add(spareMesh);
           }
           glbWheels = boundSplit;
         } else {

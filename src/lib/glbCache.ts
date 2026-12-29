@@ -185,6 +185,19 @@ export function computeRobustModelBounds(model: THREE.Object3D): THREE.Box3 {
 
   model.traverse((node) => {
     if (node instanceof THREE.Mesh) {
+      // Hide baked Sketchfab studio shadow cards (e.g. Defender `Shadow_64` / `Top_Shadow_83`) so they
+      // never float under/behind the vehicle or inflate rear bumper bounds past the tailgate!
+      const mats = Array.isArray(node.material) ? node.material : [node.material];
+      const isStudioShadowCard =
+        /^(?:top_)?shadow(?:_\d+)?$/i.test(node.name) ||
+        /^(?:top_)?shadow(?:_\d+)?$/i.test(node.parent?.name ?? '') ||
+        mats.some((m) => /^(?:top_)?shadow$/i.test(m.name));
+      if (isStudioShadowCard) {
+        node.visible = false;
+        return;
+      }
+      if (!node.visible) return;
+
       const box = new THREE.Box3().setFromObject(node);
       if (!box.isEmpty()) {
         const center = new THREE.Vector3();
@@ -243,7 +256,7 @@ const GLASS_AND_LIGHT_PATTERN =
 const CHROME_AND_HARDWARE_NODE_EXCLUDE =
   /\b(?:tire|tyre|wheel|rim|hub|caliper|calliper|brake|spare|glass|gls|window|windshield|sunroof|moonroof|headlight|taillight|brakelight|indicator|lamp|chrome|crome|crom|grille|grill|radiator|mirror|side_mirror|sidemirror|emblem|badge|logo|toyota|vxr|gxr|trd|trim|molding|moulding|roof_rail|roofbar|handle|bumper_trim|chrome_line|plate|wiper|steering|steeringwheel|interior|seat|dash|carpet|pedal|engine|ladder|rack|mudflap|bag|dials|suspension|headliner|roof_liner|ceiling|pillar_trim)\d*\b|(?:\s|^)t:w[1-4](?:\s|_|$)|__saudi_license_plate__|__cabin_detail__/i;
 
-const DETACH_MAP_PAINT_PATTERN = /bodypaint|paint_material|__paint_\d+|^white_part$/i;
+const DETACH_MAP_PAINT_PATTERN = /bodypaint|paint_material|__paint_\d+/i;
 
 const NON_PAINT_MAT_EXCLUDE =
   /glass|gls|window|windshield|sunroof|moonroof|tire|tyre|rubber|wheel|rim|alloy|brake|caliper|calliper|disc|light|lamp|indicator|reflector|lens|chrome|crome|crom|crm_frame|exhaust|grille|grill|radiator|mirror|side_mirror|trim|molding|moulding|roof_rail|roofbar|handle|bumper_trim|chrome_line|interior|cabin|leather|seat|dash|carpet|console|pedal|badge|logo|emblem|toyota|vxr|gxr|trd|symbol|wiper|engine|mudflap|shadow|suspension|screw|rivet|bolt|stitch|keyhole|black|blk|dark|goma|teker|undercarriage|carbon|phong|edge_color|defogger|camera|petro|housing|filmate|car_make|deng|lasluces|coban|genesis|mic|whelen|gliding|key_0|vpl|headliner|roof_liner|ceiling|pillar_trim/i;
@@ -406,7 +419,7 @@ export function applyVehicleCustomization(
       if (!(mat instanceof THREE.MeshStandardMaterial)) return mat;
 
       const isExplicitBodyMat =
-        /bodypaint|carpaint|car_paint|paint_material|__paint_\d+|tmi_1350010001_044|^body$|^white_part$/i.test(
+        /bodypaint|carpaint|car_paint|paint_material|__paint_\d+|tmi_1350010001_044|^body$/i.test(
           mat.name,
         );
       const isSharedAtlasPaint = /^texture$/i.test(mat.name);
@@ -472,9 +485,17 @@ export function applyVehicleCustomization(
         return cloned;
       }
 
-      // 2. Strictly protect & restore bright chrome/silver on grille, side mirrors, emblems, badges (VXR/Toyota), handles, roof rails & trim
+      // 2. Strictly protect & restore bright chrome/silver on true chrome grilles, side mirrors, emblems & trim,
+      //    while preserving intentionally dark/black/matte factory accessories (e.g. Defender black grille,
+      //    roof rack, side ladder, side gear carrier, matte black Defender lettering & wheel-rim chrome spokes).
+      const origLum = origColor.r * 0.299 + origColor.g * 0.587 + origColor.b * 0.114;
+      const isDarkOrMatteAccessory =
+        /\bblk|black|dark|hole|matte|gear|carrier|ladder|roofbar|defender_logo|20-?inch|style\s*5095/i.test(
+          `${mat.name} ${nodeChain}`,
+        ) || origLum < 0.22;
       const isChromeLike =
         !isExplicitPaint &&
+        !isDarkOrMatteAccessory &&
         (CHROME_TRIM_PATTERN.test(mat.name) ||
           CHROME_TRIM_PATTERN.test(nodeChain) ||
           (origMetalness >= 0.85 && origRoughness <= 0.25));

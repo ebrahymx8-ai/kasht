@@ -332,9 +332,55 @@ export function mountSaudiLicensePlates(
   vehicleBounds: THREE.Box3,
   initialPlate: SaudiPlateConfig,
   initialExteriorHex = '#c2a878',
+  modelRoot?: THREE.Object3D | null,
 ): MountedSaudiPlates {
   const size = vehicleBounds.getSize(new THREE.Vector3());
   const center = vehicleBounds.getCenter(new THREE.Vector3());
+
+  // Measure the actual lower rear bumper Z (below any tailgate-mounted spare tire such as on Defender 130)
+  // so the rear Saudi plate sits flush on the real bumper recess instead of floating behind the spare tire!
+  let resolvedRearZ = vehicleBounds.max.z;
+  let resolvedRearY = vehicleBounds.min.y + size.y * 0.36;
+  if (modelRoot) {
+    parent.updateMatrixWorld(true);
+    const invParent = new THREE.Matrix4().copy(parent.matrixWorld).invert();
+    const tmpM = new THREE.Matrix4();
+    const tmpV = new THREE.Vector3();
+    const bumperMinY = vehicleBounds.min.y + size.y * 0.14;
+    const bumperMaxY = vehicleBounds.min.y + size.y * 0.38;
+    const bumperHalfW = size.x * 0.24;
+    let measuredLowerRearZ = -Infinity;
+
+    modelRoot.traverse((node) => {
+      if (!(node instanceof THREE.Mesh) || !node.visible) return;
+      if (node.userData?.isLicensePlate || node.userData?.isTailgateSpare) return;
+      const posAttr = node.geometry?.getAttribute('position');
+      if (!posAttr || posAttr.count === 0) return;
+      tmpM.multiplyMatrices(invParent, node.matrixWorld);
+      const step = Math.max(1, Math.floor(posAttr.count / 1200));
+      for (let i = 0; i < posAttr.count; i += step) {
+        tmpV.fromBufferAttribute(posAttr, i).applyMatrix4(tmpM);
+        if (
+          Math.abs(tmpV.x - center.x) <= bumperHalfW &&
+          tmpV.y >= bumperMinY &&
+          tmpV.y <= bumperMaxY &&
+          tmpV.z > measuredLowerRearZ
+        ) {
+          measuredLowerRearZ = tmpV.z;
+        }
+      }
+    });
+
+    if (
+      Number.isFinite(measuredLowerRearZ) &&
+      measuredLowerRearZ > center.z + size.z * 0.2 &&
+      vehicleBounds.max.z - measuredLowerRearZ > 0.1
+    ) {
+      // Tailgate spare tire overhangs past the rear bumper -> seat plate cleanly on the lower bumper below spare!
+      resolvedRearZ = measuredLowerRearZ;
+      resolvedRearY = vehicleBounds.min.y + size.y * 0.29;
+    }
+  }
 
   // Authentic Saudi long-plate ratio (~520x138mm) scaled cleanly to vehicle width
   const plateW = Math.max(0.46, Math.min(0.56, size.x * 0.24));
@@ -410,8 +456,7 @@ export function mountSaudiLicensePlates(
 
   // Rear bumper plate (tail faces +Z -> plate faces +Z with rotation.y = 0)
   const rearPlate = buildPlateUnit();
-  const rearY = vehicleBounds.min.y + size.y * 0.36;
-  rearPlate.position.set(center.x, rearY, vehicleBounds.max.z + frameDepth * 0.5 + 0.008);
+  rearPlate.position.set(center.x, resolvedRearY, resolvedRearZ + frameDepth * 0.5 + 0.008);
   rearPlate.rotation.y = 0;
 
   group.add(frontPlate, rearPlate);

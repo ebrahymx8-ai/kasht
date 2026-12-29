@@ -29,50 +29,80 @@ export interface SplitWheelCorner {
   box: THREE.Box3;
 }
 
+export interface SplitMergedWheelsResult {
+  corners: SplitWheelCorner[];
+  /** Non-driving wheel parts preserved untouched (e.g. rear tailgate spare tire rim/chrome/bolts/badge on Defender 130) */
+  staticMeshes: THREE.Mesh[];
+}
+
 /**
  * Splits merged multi-wheel GLB meshes (such as `2021_ram_1500_trx.glb` and `defender_130.glb`
- * where all 4 tires & rims live inside shared geometries) into 4 independent corner meshes
- * `[FL, FR, RL, RR]` in `stagedGroup` space, preserving 100% of the ORIGINAL GLB rim/tire
- * geometry, normals, UVs, and materials (zero placeholder discs!).
+ * where all 4 tires & rims live inside shared geometries) into 4 independent centered corner pivots
+ * `[FL, FR, RL, RR]` in `stagedGroup` space, preserving 100% of the ORIGINAL GLB rim/tire/spoke/
+ * lug-bolt/center-cap geometry, normals, UVs, and materials (zero placeholder discs!).
+ *
+ * Explicitly excludes any rear-mounted tailgate spare tire (e.g. Defender `Tyre_71` + spare rim
+ * triangles inside merged `Blk_rim`/`wheel_rim`/`crome`/`bolt`/`badge`) and emits spare-wheel
+ * remainder geometry into `staticMeshes` so the tailgate spare stays 100% intact and stationary.
  */
 export function splitMergedGlbWheelsIntoFourCorners(
   stagedGroup: THREE.Group,
   alignGroup: THREE.Group,
   carBounds: THREE.Box3,
-): SplitWheelCorner[] | null {
+): SplitMergedWheelsResult | null {
   stagedGroup.updateMatrixWorld(true);
   const invStaged = new THREE.Matrix4().copy(stagedGroup.matrixWorld).invert();
   const carCenter = carBounds.getCenter(new THREE.Vector3());
   const carSize = carBounds.getSize(new THREE.Vector3());
 
+  const getAncestorChain = (node: THREE.Object3D): string => {
+    const parts: string[] = [];
+    let cur: THREE.Object3D | null = node;
+    while (cur && cur !== alignGroup) {
+      if (cur.name) parts.push(cur.name);
+      cur = cur.parent;
+    }
+    return parts.join(' ').toLowerCase();
+  };
+
   const candidateMeshes: THREE.Mesh[] = [];
+  const tmpMeshBox = new THREE.Box3();
+  const tmpMeshCenter = new THREE.Vector3();
+  const tmpMeshSize = new THREE.Vector3();
 
   alignGroup.traverse((node) => {
     if (!(node instanceof THREE.Mesh) || !node.visible) return;
     const name = node.name.toLowerCase();
+    const chain = getAncestorChain(node);
     if (
-      name.includes('spare') ||
-      name.includes('steering') ||
-      name.includes('arch') ||
-      name.includes('fender') ||
-      name.includes('body') ||
-      name.includes('bumper') ||
-      name.includes('door') ||
-      name.includes('window') ||
-      name.includes('caliper') ||
-      name.includes('calliper') ||
-      name.includes('mudflap') ||
-      name.includes('bonnet')
+      chain.includes('spare') ||
+      chain.includes('steering') ||
+      chain.includes('arch') ||
+      chain.includes('fender') ||
+      chain.includes('bodypaint') ||
+      chain.includes('bumper') ||
+      chain.includes('door') ||
+      chain.includes('window') ||
+      chain.includes('caliper') ||
+      chain.includes('calliper') ||
+      chain.includes('mudflap') ||
+      chain.includes('bonnet') ||
+      chain.includes('shadow') ||
+      chain.includes('roof') ||
+      chain.includes('ladder') ||
+      chain.includes('carrier') ||
+      chain.includes('plate')
     ) {
       return;
     }
 
+    const insideWheelAssembly = /20-?inch|diamond\s*turned|style\s*5095|wheel1a|3dwheel/i.test(chain);
     const nameMatches =
       /^(?:tyre|tire|blk_rim|wheel_rim)[_\-\s]?\d*$/i.test(node.name) ||
       /^\[?wheel[_\-\s]?[a-z0-9\]_]*$/i.test(node.name) ||
       /^hub_(?:lf|rf|lr|rr)/i.test(node.name) ||
-      /20-?inch|diamond\s*turned|style\s*5095/i.test(name) ||
-      /(?:_|^)(?:wheel\d*[a-z]?|3dwheel\d*[a-z]?|tire\d*|tyre\d*|rim\d*)(?:_|$)/i.test(name);
+      /(?:_|^)(?:wheel\d*[a-z]?|3dwheel\d*[a-z]?|tire\d*|tyre\d*|rim\d*)(?:_|$)/i.test(name) ||
+      insideWheelAssembly;
 
     const mats = Array.isArray(node.material) ? node.material : [node.material];
     const matMatches = mats.some((m) => {
@@ -82,16 +112,41 @@ export function splitMergedGlbWheelsIntoFourCorners(
         mn.includes('calliper') ||
         mn.includes('steering') ||
         mn.includes('spare') ||
-        mn.includes('arch')
+        mn.includes('arch') ||
+        mn.includes('shadow')
       ) {
         return false;
+      }
+      if (insideWheelAssembly && /^(?:tyre|tyre_0|tire|wheel_rim|blk_rim|crome|chrome|bolt|badge)$/i.test(mn)) {
+        return true;
       }
       return /(?:3dwheel|wheel\d*[a-z]?|tyrewall|tire|tyre|blk_rim|wheel_rim|rimmi)/i.test(mn);
     });
 
-    if (nameMatches || matMatches) {
-      candidateMeshes.push(node);
+    if (!nameMatches && !matMatches) return;
+
+    // Strictly detect and skip standalone rear tailgate spare tire meshes (e.g. Defender `Tyre_71` / `Tyre_0`)
+    // so they remain completely untouched and stationary on the rear tailgate!
+    if (node.geometry && !node.geometry.boundingBox) node.geometry.computeBoundingBox();
+    if (node.geometry?.boundingBox) {
+      tmpMeshBox
+        .copy(node.geometry.boundingBox)
+        .applyMatrix4(node.matrixWorld)
+        .applyMatrix4(invStaged);
+      tmpMeshBox.getCenter(tmpMeshCenter);
+      tmpMeshBox.getSize(tmpMeshSize);
+      const isCenteredInX =
+        Math.abs(tmpMeshCenter.x - carCenter.x) < carSize.x * 0.16 &&
+        tmpMeshSize.x < carSize.x * 0.62;
+      const isHighOrRearTailgate =
+        tmpMeshCenter.y > carBounds.min.y + carSize.y * 0.36 ||
+        tmpMeshCenter.z > carBounds.max.z - carSize.z * 0.14;
+      if (isCenteredInX && isHighOrRearTailgate) {
+        return;
+      }
     }
+
+    candidateMeshes.push(node);
   });
 
   if (candidateMeshes.length === 0) return null;
@@ -103,6 +158,7 @@ export function splitMergedGlbWheelsIntoFourCorners(
     new THREE.Box3(),
     new THREE.Box3(),
   ];
+  const staticMeshes: THREE.Mesh[] = [];
 
   const meshToStaged = new THREE.Matrix4();
   const normalMat = new THREE.Matrix3();
@@ -110,6 +166,12 @@ export function splitMergedGlbWheelsIntoFourCorners(
   const vB = new THREE.Vector3();
   const vC = new THREE.Vector3();
   const nA = new THREE.Vector3();
+
+  // Driving-wheel spatial envelope (strictly excludes center-mounted rear tailgate spare wheel parts
+  // while cleanly accommodating tall 35-inch off-road tires on RAM 1500 TRX and Defender 130!)
+  const minTrackOffsetX = carSize.x * 0.24;
+  const maxDrivingWheelY = carBounds.min.y + carSize.y * 0.56;
+  const maxDrivingWheelZ = carBounds.max.z - carSize.z * 0.08;
 
   for (const srcMesh of candidateMeshes) {
     const srcGeo = srcMesh.geometry;
@@ -130,13 +192,41 @@ export function splitMergedGlbWheelsIntoFourCorners(
         ? srcGeo.groups
         : [{ start: 0, count: triCount * 3, materialIndex: 0 }];
 
-    // Bucket triangles per [quadrant 0..3][materialIndex]
-    const buckets: Array<Map<number, { pos: number[]; norm: number[]; uv: number[] }>> = [
+    type TriBucket = { pos: number[]; norm: number[]; uv: number[] };
+    // Bucket triangles per [quadrant 0..3][materialIndex] + static remainder (tailgate spare rim/bolts/badge)
+    const buckets: Array<Map<number, TriBucket>> = [
       new Map(),
       new Map(),
       new Map(),
       new Map(),
     ];
+    const staticBuckets = new Map<number, TriBucket>();
+
+    const pushTriangle = (
+      targetMap: Map<number, TriBucket>,
+      matIdx: number,
+      i0: number,
+      i1: number,
+      i2: number,
+    ): void => {
+      let entry = targetMap.get(matIdx);
+      if (!entry) {
+        entry = { pos: [], norm: [], uv: [] };
+        targetMap.set(matIdx, entry);
+      }
+      entry.pos.push(vA.x, vA.y, vA.z, vB.x, vB.y, vB.z, vC.x, vC.y, vC.z);
+      if (normAttr) {
+        for (const vi of [i0, i1, i2]) {
+          nA.fromBufferAttribute(normAttr, vi).applyMatrix3(normalMat).normalize();
+          entry.norm.push(nA.x, nA.y, nA.z);
+        }
+      }
+      if (uvAttr) {
+        for (const vi of [i0, i1, i2]) {
+          entry.uv.push(uvAttr.getX(vi), uvAttr.getY(vi));
+        }
+      }
+    };
 
     for (const grp of groups) {
       const matIdx = grp.materialIndex ?? 0;
@@ -156,79 +246,88 @@ export function splitMergedGlbWheelsIntoFourCorners(
         const cy = (vA.y + vB.y + vC.y) / 3;
         const cz = (vA.z + vB.z + vC.z) / 3;
 
-        // Skip stray upper-body or center-mounted spare triangles if any crept in
-        if (cy > carCenter.y + carSize.y * 0.22) continue;
+        // Keep center-mounted or tailgate-mounted spare wheel triangles STATIC on the tailgate!
+        const isDrivingWheelTri =
+          Math.abs(cx - carCenter.x) >= minTrackOffsetX &&
+          cy <= maxDrivingWheelY &&
+          cz <= maxDrivingWheelZ;
+
+        if (!isDrivingWheelTri) {
+          pushTriangle(staticBuckets, matIdx, i0, i1, i2);
+          continue;
+        }
 
         const isRear = cz >= carCenter.z;
         const isRight = cx >= carCenter.x;
         const qi = (isRear ? 2 : 0) + (isRight ? 1 : 0);
-
-        let entry = buckets[qi].get(matIdx);
-        if (!entry) {
-          entry = { pos: [], norm: [], uv: [] };
-          buckets[qi].set(matIdx, entry);
-        }
-
-        entry.pos.push(vA.x, vA.y, vA.z, vB.x, vB.y, vB.z, vC.x, vC.y, vC.z);
+        pushTriangle(buckets[qi], matIdx, i0, i1, i2);
         cornerBoxes[qi].expandByPoint(vA);
         cornerBoxes[qi].expandByPoint(vB);
         cornerBoxes[qi].expandByPoint(vC);
-
-        if (normAttr) {
-          for (const vi of [i0, i1, i2]) {
-            nA.fromBufferAttribute(normAttr, vi).applyMatrix3(normalMat).normalize();
-            entry.norm.push(nA.x, nA.y, nA.z);
-          }
-        }
-        if (uvAttr) {
-          for (const vi of [i0, i1, i2]) {
-            entry.uv.push(uvAttr.getX(vi), uvAttr.getY(vi));
-          }
-        }
       }
     }
 
     const srcMats = Array.isArray(srcMesh.material) ? srcMesh.material : [srcMesh.material];
     let createdAnyForMesh = false;
 
+    const buildMeshFromBucket = (
+      data: TriBucket,
+      matIdx: number,
+      suffix: string,
+    ): THREE.Mesh | null => {
+      if (data.pos.length < 9) return null;
+      const slicedGeo = new THREE.BufferGeometry();
+      slicedGeo.setAttribute('position', new THREE.Float32BufferAttribute(data.pos, 3));
+      if (data.norm.length === data.pos.length) {
+        slicedGeo.setAttribute('normal', new THREE.Float32BufferAttribute(data.norm, 3));
+      } else {
+        slicedGeo.computeVertexNormals();
+      }
+      if (data.uv.length === (data.pos.length / 3) * 2) {
+        slicedGeo.setAttribute('uv', new THREE.Float32BufferAttribute(data.uv, 2));
+      }
+      const mat = srcMats[matIdx] ?? srcMats[0];
+      const slicedMesh = new THREE.Mesh(slicedGeo, mat);
+      slicedMesh.name = `${srcMesh.name}_${suffix}`;
+      slicedMesh.castShadow = true;
+      slicedMesh.receiveShadow = true;
+      return slicedMesh;
+    };
+
     for (let qi = 0; qi < 4; qi++) {
       for (const [matIdx, data] of buckets[qi].entries()) {
-        if (data.pos.length < 9) continue;
-        const slicedGeo = new THREE.BufferGeometry();
-        slicedGeo.setAttribute('position', new THREE.Float32BufferAttribute(data.pos, 3));
-        if (data.norm.length === data.pos.length) {
-          slicedGeo.setAttribute('normal', new THREE.Float32BufferAttribute(data.norm, 3));
-        } else {
-          slicedGeo.computeVertexNormals();
-        }
-        if (data.uv.length === (data.pos.length / 3) * 2) {
-          slicedGeo.setAttribute('uv', new THREE.Float32BufferAttribute(data.uv, 2));
-        }
-
-        const mat = srcMats[matIdx] ?? srcMats[0];
-        const slicedMesh = new THREE.Mesh(slicedGeo, mat);
-        slicedMesh.name = `${srcMesh.name}_corner_${qi}`;
-        slicedMesh.castShadow = true;
-        slicedMesh.receiveShadow = true;
+        const slicedMesh = buildMeshFromBucket(data, matIdx, `corner_${qi}`);
+        if (!slicedMesh) continue;
         cornerMeshes[qi].push(slicedMesh);
         createdAnyForMesh = true;
       }
     }
 
     if (createdAnyForMesh) {
+      for (const [matIdx, data] of staticBuckets.entries()) {
+        const spareMesh = buildMeshFromBucket(data, matIdx, 'spare_static');
+        if (spareMesh) {
+          spareMesh.userData.isTailgateSpare = true;
+          staticMeshes.push(spareMesh);
+        }
+      }
       srcMesh.visible = false;
     }
   }
 
   // Validate all 4 corners have valid original wheel geometry & proper axle/track separation
+  const rollback = (): null => {
+    for (const m of candidateMeshes) m.visible = true;
+    for (let k = 0; k < 4; k++) {
+      for (const sm of cornerMeshes[k]) sm.geometry.dispose();
+    }
+    for (const sm of staticMeshes) sm.geometry.dispose();
+    return null;
+  };
+
   for (let qi = 0; qi < 4; qi++) {
     if (cornerMeshes[qi].length === 0 || cornerBoxes[qi].isEmpty()) {
-      // Restore originals if split was incomplete
-      for (const m of candidateMeshes) m.visible = true;
-      for (let k = 0; k < 4; k++) {
-        for (const sm of cornerMeshes[k]) sm.geometry.dispose();
-      }
-      return null;
+      return rollback();
     }
   }
 
@@ -245,14 +344,10 @@ export function splitMergedGlbWheelsIntoFourCorners(
   const rearZ = (corners[2].center.z + corners[3].center.z) * 0.5;
   const trackFront = Math.abs(corners[1].center.x - corners[0].center.x);
   if (Math.abs(rearZ - frontZ) < carSize.z * 0.25 || trackFront < carSize.x * 0.35) {
-    for (const m of candidateMeshes) m.visible = true;
-    for (let k = 0; k < 4; k++) {
-      for (const sm of cornerMeshes[k]) sm.geometry.dispose();
-    }
-    return null;
+    return rollback();
   }
 
-  return corners;
+  return { corners, staticMeshes };
 }
 
 export interface VehicleLightsRig {
