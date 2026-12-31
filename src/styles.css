@@ -960,14 +960,17 @@ kbd {
 .garage-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(12, 10, 8, 0.72);
+  background: rgba(12, 10, 8, 0.76);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
-  z-index: 40;
+  padding: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right))
+    max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  z-index: 55;
+  touch-action: none;
+  overscroll-behavior: contain;
 }
 
 .garage-panel {
@@ -975,13 +978,16 @@ kbd {
   z-index: 2;
   pointer-events: auto;
   width: min(920px, 100%);
-  max-height: 86vh;
+  max-height: min(86vh, calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom)));
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
   border-radius: 16px;
   padding: 18px 20px;
-  background: rgba(22, 19, 15, 0.94);
-  border: 1px solid rgba(244, 198, 128, 0.3);
-  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.55);
+  background: rgba(22, 19, 15, 0.95);
+  border: 1px solid rgba(244, 198, 128, 0.34);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.58);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -2165,18 +2171,28 @@ html.is-touch-device .camera-mode-pill kbd {
   display: none !important;
 }
 
-/* Left-Side Mobile Hamburger Trigger & Collapsible Drawer (Mobile Touch Layer ONLY) */
-.mobile-menu-trigger {
+/* Left-Side Mobile Top Action Bar (Hamburger Trigger + Dedicated Garage Button) */
+.mobile-top-left-bar {
   position: fixed;
-  top: max(40px, calc(env(safe-area-inset-top) + 34px));
+  top: max(38px, calc(env(safe-area-inset-top) + 32px));
   left: max(10px, env(safe-area-inset-left));
   z-index: 36;
-  width: 42px;
-  height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.mobile-menu-trigger {
+  position: relative;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
   padding: 0;
-  border-radius: 11px;
-  border: 1px solid rgba(244, 198, 128, 0.45);
-  background: rgba(18, 15, 12, 0.8);
+  border-radius: 12px;
+  border: 1px solid rgba(244, 198, 128, 0.48);
+  background: rgba(18, 15, 12, 0.84);
   color: var(--text-primary);
   display: flex;
   align-items: center;
@@ -2185,7 +2201,7 @@ html.is-touch-device .camera-mode-pill kbd {
   cursor: pointer;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
   transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
 }
 
@@ -2193,7 +2209,78 @@ html.is-touch-device .camera-mode-pill kbd {
 .mobile-menu-trigger.is-open {
   transform: scale(0.95);
   border-color: rgba(244, 198, 128, 0.92);
-  background: rgba(34, 27, 19, 0.92);
+  background: rgba(34, 27, 19, 0.94);
+}
+
+.mobile-garage-btn {
+  position: relative;
+  appearance: none;
+  min-width: 44px;
+  min-height: 44px;
+  height: 44px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(244, 198, 128, 0.62);
+  background: linear-gradient(180deg, rgba(34, 26, 17, 0.9) 0%, rgba(18, 14, 10, 0.88) 100%);
+  color: #fef3c7;
+  font-family: var(--font-arabic);
+  font-size: 13px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  pointer-events: auto;
+  cursor: pointer;
+  touch-action: manipulation;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.mobile-garage-btn:active {
+  transform: scale(0.94);
+  background: rgba(240, 180, 84, 0.34);
+  border-color: #fde68a;
+  color: #ffffff;
+}
+
+.mobile-garage-btn.is-ready {
+  border-color: rgba(74, 222, 128, 0.85);
+  background: linear-gradient(180deg, rgba(22, 54, 34, 0.92) 0%, rgba(14, 34, 22, 0.9) 100%);
+  box-shadow: 0 0 0 1px rgba(74, 222, 128, 0.25), 0 4px 16px rgba(0, 0, 0, 0.46);
+}
+
+.mobile-garage-btn.is-active {
+  background: rgba(240, 180, 84, 0.32);
+  border-color: #fde68a;
+  color: #ffffff;
+}
+
+.mobile-garage-icon {
+  width: 17px;
+  height: 17px;
+  color: var(--accent-gold);
+  flex-shrink: 0;
+}
+
+.mobile-garage-btn.is-ready .mobile-garage-icon {
+  color: #86efac;
+}
+
+.mobile-garage-label {
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.mobile-garage-ready-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4ade80;
+  box-shadow: 0 0 8px rgba(74, 222, 128, 0.9);
+  flex-shrink: 0;
 }
 
 .mobile-menu-bars {
@@ -2563,20 +2650,92 @@ html.is-touch-device .camera-mode-pill {
     font-size: 10px;
   }
 
-  /* Dock top alerts cleanly clear of left hamburger button and top-right telemetry */
+  /* Dock top alerts cleanly below left top action bar and clear of top-right telemetry */
   .flip-alert,
   .trap-alert,
   .distress-banner,
   .rescue-toast,
   .workshop-banner {
-    top: max(6px, env(safe-area-inset-top));
-    left: max(62px, calc(env(safe-area-inset-left) + 56px));
+    top: max(88px, calc(env(safe-area-inset-top) + 84px));
+    left: max(10px, env(safe-area-inset-left));
     right: auto;
     transform: none;
-    max-width: calc(100dvw - 224px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    max-width: calc(100dvw - 176px - env(safe-area-inset-left) - env(safe-area-inset-right));
     padding: 5px 10px;
     font-size: 11px;
     gap: 7px;
+  }
+
+  /* Touch-friendly scrollable Garage modal on mobile screens */
+  .garage-backdrop {
+    padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+      max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  }
+
+  .garage-panel {
+    width: 100%;
+    max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    padding: 12px 13px 16px;
+    border-radius: 14px;
+    gap: 11px;
+  }
+
+  .garage-header {
+    position: sticky;
+    top: -12px;
+    z-index: 12;
+    margin: -12px -13px 0;
+    padding: 10px 13px;
+    background: rgba(22, 19, 15, 0.97);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    gap: 8px;
+  }
+
+  .garage-title {
+    font-size: 16px;
+  }
+
+  .garage-subtitle {
+    font-size: 11px;
+  }
+
+  .garage-header-meta {
+    width: 100%;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .garage-wallet {
+    padding: 4px 8px;
+    min-width: 68px;
+  }
+
+  .garage-close-btn {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 8px 14px;
+    font-size: 13px;
+    border-color: rgba(244, 198, 128, 0.55);
+    background: rgba(239, 68, 68, 0.18);
+  }
+
+  .garage-tab {
+    min-height: 40px;
+    flex: 1;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+
+  .garage-grid {
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 10px;
+  }
+
+  .garage-action-btn {
+    min-height: 42px;
+    padding: 9px 10px;
+    font-size: 12px;
   }
 
   .ride-offer-banner {

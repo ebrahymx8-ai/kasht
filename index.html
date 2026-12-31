@@ -177,8 +177,8 @@
                 <span class="hud-label">الإنقاذات</span>
                 <strong id="garage-rescues" class="hud-rescue-val" dir="ltr">0</strong>
               </div>
-              <button id="btn-garage-close" class="garage-close-btn" type="button" title="إغلاق (G / Esc)">
-                إغلاق ✕
+              <button id="btn-garage-close" class="garage-close-btn" type="button" title="إغلاق / رجوع (G / Esc)">
+                إغلاق / رجوع ✕
               </button>
             </div>
           </div>
@@ -429,22 +429,43 @@
 
       <!-- Dedicated Mobile / Touch Control Deck (coarse/touch devices ONLY; hidden on desktop) -->
       <div id="mobile-touch-controls" class="mobile-touch-controls" hidden aria-hidden="true" aria-label="أزرار اللمس للجوال">
-        <!-- Left-Side 3-Line Hamburger Menu Button (Mobile Only) -->
-        <button
-          type="button"
-          id="btn-mobile-menu"
-          class="mobile-menu-trigger"
-          aria-label="قائمة التحكم"
-          aria-expanded="false"
-          aria-controls="mobile-menu-drawer"
-        >
-          <span class="mobile-menu-bars" aria-hidden="true">
-            <span></span>
-            <span></span>
-            <span></span>
-          </span>
-          <span id="mobile-menu-online-dot" class="mobile-menu-online-dot hidden" aria-hidden="true"></span>
-        </button>
+        <!-- Top-Left Mobile Action Bar: Hamburger Menu + Dedicated Garage Button (Mobile Only) -->
+        <div class="mobile-top-left-bar" dir="ltr">
+          <button
+            type="button"
+            id="btn-mobile-menu"
+            class="mobile-menu-trigger"
+            aria-label="قائمة التحكم"
+            aria-expanded="false"
+            aria-controls="mobile-menu-drawer"
+          >
+            <span class="mobile-menu-bars" aria-hidden="true">
+              <span></span>
+              <span></span>
+              <span></span>
+            </span>
+            <span id="mobile-menu-online-dot" class="mobile-menu-online-dot hidden" aria-hidden="true"></span>
+          </button>
+
+          <button
+            type="button"
+            id="btn-mobile-garage"
+            class="mobile-garage-btn"
+            dir="rtl"
+            aria-label="الكراج"
+            aria-expanded="false"
+            aria-controls="garage-modal"
+          >
+            <svg class="mobile-garage-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 10.5L12 4l9 6.5" />
+              <path d="M5 9.5V20h14V9.5" />
+              <path d="M9 20v-6h6v6" />
+              <path d="M9 17h6" />
+            </svg>
+            <span class="mobile-garage-label">الكراج</span>
+            <span id="mobile-garage-ready-dot" class="mobile-garage-ready-dot hidden" aria-hidden="true"></span>
+          </button>
+        </div>
 
         <!-- Collapsible Left-Side Drawer Backdrop & Panel (Mobile Only) -->
         <div id="mobile-menu-backdrop" class="mobile-menu-backdrop hidden" aria-hidden="true"></div>

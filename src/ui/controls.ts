@@ -191,13 +191,22 @@ export class InputController {
     }
   }
 
+  public clearActiveInputs(): void {
+    this.keys.clear();
+    this.activeTouches.clear();
+    this.activePointers.clear();
+    this.syncPressedClasses();
+  }
+
   private readonly handleTouchStart = (e: TouchEvent): void => {
+    const modalOpen = this.callbacks.isModalOpen();
     let handled = false;
     for (let i = 0; i < e.changedTouches.length; i++) {
       const touch = e.changedTouches[i];
       const target = document.elementFromPoint(touch.clientX, touch.clientY) as HTMLElement | null;
       const holdBtn = target?.closest<HTMLElement>('[data-touch-hold]');
       if (holdBtn) {
+        if (modalOpen) continue;
         const action = holdBtn.dataset.touchHold as TouchHoldAction;
         this.activeTouches.set(touch.identifier, { action, el: holdBtn });
         this.triggerHoldInitialPress(action);
@@ -207,6 +216,7 @@ export class InputController {
       const tapBtn = target?.closest<HTMLElement>('[data-touch-tap]');
       if (tapBtn) {
         const action = tapBtn.dataset.touchTap as TouchTapAction;
+        if (modalOpen && action !== 'garage' && action !== 'multiplayer') continue;
         tapBtn.classList.add('is-pressed');
         window.setTimeout(() => tapBtn.classList.remove('is-pressed'), 130);
         this.triggerTapAction(action);
@@ -221,6 +231,13 @@ export class InputController {
   };
 
   private readonly handleTouchMove = (e: TouchEvent): void => {
+    if (this.callbacks.isModalOpen()) {
+      if (this.activeTouches.size > 0) {
+        this.activeTouches.clear();
+        this.syncPressedClasses();
+      }
+      return;
+    }
     let handled = false;
     for (let i = 0; i < e.changedTouches.length; i++) {
       const touch = e.changedTouches[i];
@@ -269,9 +286,11 @@ export class InputController {
   private readonly handlePointerDown = (e: PointerEvent): void => {
     // Touch events are handled with full multi-touch fidelity by handleTouchStart above
     if (e.pointerType === 'touch') return;
+    const modalOpen = this.callbacks.isModalOpen();
     const target = e.target as HTMLElement | null;
     const holdBtn = target?.closest<HTMLElement>('[data-touch-hold]');
     if (holdBtn) {
+      if (modalOpen) return;
       e.preventDefault();
       e.stopPropagation();
       const action = holdBtn.dataset.touchHold as TouchHoldAction;
@@ -282,9 +301,10 @@ export class InputController {
     }
     const tapBtn = target?.closest<HTMLElement>('[data-touch-tap]');
     if (tapBtn) {
+      const action = tapBtn.dataset.touchTap as TouchTapAction;
+      if (modalOpen && action !== 'garage' && action !== 'multiplayer') return;
       e.preventDefault();
       e.stopPropagation();
-      const action = tapBtn.dataset.touchTap as TouchTapAction;
       tapBtn.classList.add('is-pressed');
       window.setTimeout(() => tapBtn.classList.remove('is-pressed'), 130);
       this.triggerTapAction(action);
@@ -451,10 +471,14 @@ export class InputController {
   }
 
   public isInteractHeld(): boolean {
+    if (this.callbacks.isModalOpen()) return false;
     return this.keys.has('KeyE') || this.hasTouchHold('airup');
   }
 
   public getOnFootInput(): OnFootInput {
+    if (this.callbacks.isModalOpen()) {
+      return { moveZ: 0, moveX: 0, sprint: false };
+    }
     const fwd = this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.hasTouchHold('forward') ? 1 : 0;
     const back = this.keys.has('KeyS') || this.keys.has('ArrowDown') || this.hasTouchHold('backward') ? 1 : 0;
     const left = this.keys.has('KeyA') || this.keys.has('ArrowLeft') || this.hasTouchHold('left') ? 1 : 0;
@@ -468,6 +492,9 @@ export class InputController {
   }
 
   public getHorseInput(): HorseRideInput {
+    if (this.callbacks.isModalOpen()) {
+      return { moveZ: 0, steer: 0, sprint: false };
+    }
     const fwd =
       this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.hasTouchHold('forward') ? 1 : 0;
     const back =
@@ -490,6 +517,9 @@ export class InputController {
   }
 
   public getVehicleInput(): VehicleInput {
+    if (this.callbacks.isModalOpen()) {
+      return { throttle: 0, reverse: 0, steer: 0, brake: true, digging: false };
+    }
     const throttle =
       this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.hasTouchHold('forward') ? 1 : 0;
     const reverse =

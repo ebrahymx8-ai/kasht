@@ -364,6 +364,7 @@ function bootstrap(): void {
     { passive: false },
   );
   canvas.addEventListener('pointerdown', (e) => {
+    if (isAnyModalOpen()) return;
     if (e.button !== 0 && e.pointerType !== 'touch') return;
     if (isFreeOnFoot() && !isAnyModalOpen() && e.pointerType !== 'touch') {
       requestCanvasPointerLock();
@@ -394,6 +395,11 @@ function bootstrap(): void {
 
     // 2. Active canvas drag (driving/horseback/passenger orbit OR on-foot drag aim, multi-touch safe by pointerId)
     if (isDragging && (dragPointerId === null || e.pointerId === dragPointerId)) {
+      if (isAnyModalOpen()) {
+        isDragging = false;
+        dragPointerId = null;
+        return;
+      }
       const dx = e.clientX - lastPointerX;
       const dy = e.clientY - lastPointerY;
       lastPointerX = e.clientX;
@@ -710,12 +716,14 @@ function bootstrap(): void {
     },
   });
 
+  let inputControllerRef: InputController | null = null;
   let hudRef: HudController | null = null;
   const isAnyModalOpen = (): boolean => garage.isOpen() || Boolean(mpModal?.isOpen());
   const closeAllModals = (): void => {
     garage.close();
     mpModal?.close();
     hudRef?.closeMobileMenu();
+    hudRef?.syncGarageOpen(false);
   };
 
   const handleOpenMultiplayer = (): void => {
@@ -725,6 +733,9 @@ function bootstrap(): void {
       return;
     }
     closeAllModals();
+    inputControllerRef?.clearActiveInputs();
+    isDragging = false;
+    dragPointerId = null;
     exitCanvasPointerLock();
     exitBinoculars();
     mpModal.open(lastMultiplayerHud);
@@ -741,6 +752,7 @@ function bootstrap(): void {
   const handleToggleGarage = (): void => {
     if (garage.isOpen()) {
       garage.close();
+      hudRef?.syncGarageOpen(false);
       return;
     }
     if (!isPlayerInWorkshopBay()) {
@@ -749,9 +761,13 @@ function bootstrap(): void {
       return;
     }
     workshopHintTimer = 0;
+    inputControllerRef?.clearActiveInputs();
+    isDragging = false;
+    dragPointerId = null;
     exitCanvasPointerLock();
     exitBinoculars();
     garage.open();
+    hudRef?.syncGarageOpen(true);
   };
 
   const handleInteractKiosk = (): boolean => false;
@@ -852,6 +868,7 @@ function bootstrap(): void {
       !lastCanServiceBotOnFoot,
     isModalOpen: isAnyModalOpen,
   });
+  inputControllerRef = inputController;
 
   const hud = new HudController({
     onAirDown: () => physics.adjustTirePressure(-5),
@@ -1759,6 +1776,7 @@ function bootstrap(): void {
       const showCameraToggle =
         !onFoot.state.active && !horseSystem?.isMounted() && !activeRidingPose && !isAnyModalOpen();
       hud.syncCameraMode(isDrivingCockpitNow, showCameraToggle);
+      hud.syncGarageOpen(garage.isOpen());
       hud.update(
         state,
         physics.config,

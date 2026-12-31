@@ -152,9 +152,11 @@ export class HudController {
   private readonly graphicsBtns: Record<GraphicsQualityPreset, HTMLButtonElement | null>;
   private readonly cameraModeBtnEl: HTMLButtonElement | null;
   private readonly cameraModeLabelEl: HTMLElement | null;
-  // Left-side mobile hamburger menu elements
+  // Left-side mobile hamburger menu & dedicated mobile garage button elements
   private readonly mobileMenuTriggerEl: HTMLButtonElement | null;
   private readonly mobileMenuOnlineDotEl: HTMLElement | null;
+  private readonly mobileGarageBtnEl: HTMLButtonElement | null;
+  private readonly mobileGarageReadyDotEl: HTMLElement | null;
   private readonly mobileMenuBackdropEl: HTMLElement | null;
   private readonly mobileMenuDrawerEl: HTMLElement | null;
   private readonly mobileMenuCloseEl: HTMLButtonElement | null;
@@ -346,9 +348,11 @@ export class HudController {
       this.cameraModeBtnEl?.blur();
     });
 
-    // Left-side mobile hamburger menu elements & actions
+    // Left-side mobile hamburger menu & dedicated mobile garage button elements & actions
     this.mobileMenuTriggerEl = document.getElementById('btn-mobile-menu') as HTMLButtonElement | null;
     this.mobileMenuOnlineDotEl = document.getElementById('mobile-menu-online-dot');
+    this.mobileGarageBtnEl = document.getElementById('btn-mobile-garage') as HTMLButtonElement | null;
+    this.mobileGarageReadyDotEl = document.getElementById('mobile-garage-ready-dot');
     this.mobileMenuBackdropEl = document.getElementById('mobile-menu-backdrop');
     this.mobileMenuDrawerEl = document.getElementById('mobile-menu-drawer');
     this.mobileMenuCloseEl = document.getElementById('btn-mobile-menu-close') as HTMLButtonElement | null;
@@ -384,6 +388,12 @@ export class HudController {
     this.mobileMenuTriggerEl?.addEventListener('click', () => {
       this.toggleMobileMenu();
       this.mobileMenuTriggerEl?.blur();
+    });
+    this.mobileGarageBtnEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.closeMobileMenu();
+      actions.onToggleGarage();
+      this.mobileGarageBtnEl?.blur();
     });
     this.mobileMenuCloseEl?.addEventListener('click', () => {
       this.closeMobileMenu();
@@ -595,6 +605,14 @@ export class HudController {
 
   public isMobileMenuOpen(): boolean {
     return this.mobileMenuOpen;
+  }
+
+  public syncGarageOpen(isOpen: boolean): void {
+    this.mobileGarageBtnEl?.classList.toggle('is-active', isOpen);
+    this.mobileGarageBtnEl?.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    if (isOpen) {
+      this.closeMobileMenu();
+    }
   }
 
   public setInstallAvailable(available: boolean): void {
@@ -1159,6 +1177,10 @@ export class HudController {
           ? 'داخل الورشة'
           : `${workshop.distanceM} م`;
       }
+    }
+    if (workshop && this.mobileGarageBtnEl) {
+      this.mobileGarageBtnEl.classList.toggle('is-ready', workshop.inWorkshopBay);
+      this.mobileGarageReadyDotEl?.classList.toggle('hidden', !workshop.inWorkshopBay);
     }
   }
 
